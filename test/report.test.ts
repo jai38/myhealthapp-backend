@@ -579,7 +579,9 @@ describe('Phase 5: Medical PDF Reports & Secure Export API', () => {
       expect(text).toContain('Asha Test');
       expect(text).toContain('Ayoreni');
       expect(text).not.toContain('Test Patient');
-      expect(text).not.toMatch(/My\s*Health/);
+      // Any case: the header and running page title once said "MY HEALTH APP".
+      expect(text).not.toMatch(/my\s*health/i);
+      expect(text).toMatch(/^AYORENI /);
     });
 
     it('prints "Name not recorded" in the PDF when no name was given', async () => {

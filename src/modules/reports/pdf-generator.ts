@@ -235,7 +235,7 @@ class PdfPageManager {
 
     // Running Header for subsequent pages
     if (!isFirstPage) {
-      page.drawText('MY HEALTH APP -- ' + sanitizeAscii(this.headerTitle).toUpperCase(), {
+      page.drawText('AYORENI -- ' + sanitizeAscii(this.headerTitle).toUpperCase(), {
         x: this.margin,
         y: this.pageHeight - 25,
         size: 8,
@@ -377,7 +377,7 @@ export async function generateMedicalReportPdf(
 
   // 2. HEADER
   mgr.currentY -= 10;
-  mgr.drawText('MY HEALTH APP', mgr.margin, 15, { font: fontBold, color: C_TEAL });
+  mgr.drawText('AYORENI', mgr.margin, 15, { font: fontBold, color: C_TEAL });
   mgr.currentY += 2;
   mgr.drawText(sanitizeAscii(data.reportTitle).toUpperCase(), mgr.margin, 12, {
     font: fontBold,
