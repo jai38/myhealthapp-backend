@@ -13,7 +13,7 @@ export interface OtpRequestRow {
   ipHmac: string;
   termsVersion: string;
   expiresAt: Date;
-  wrongAttempts: number;
+  attempts: number;
   consumedAt: Date | null;
   cancelledAt: Date | null;
   delivery: OtpDelivery;
@@ -60,7 +60,7 @@ export interface ChallengeRow {
   installIdHmac: string;
   deviceName: string;
   devicePlatform: string;
-  wrongAttempts: number;
+  attempts: number;
   expiresAt: Date;
   consumedAt: Date | null;
 }
@@ -92,16 +92,22 @@ export type CountKey = { phoneHmac: string } | { installIdHmac: string } | { ipH
  */
 export interface PhoneAuthStore {
   // Codes
-  createOtpRequest(row: Omit<OtpRequestRow, 'id' | 'createdAt' | 'wrongAttempts' | 'consumedAt' | 'cancelledAt' | 'delivery' | 'providerMessageId'>, now: Date): Promise<OtpRequestRow>;
+  createOtpRequest(row: Omit<OtpRequestRow, 'id' | 'createdAt' | 'attempts' | 'consumedAt' | 'cancelledAt' | 'delivery' | 'providerMessageId'>, now: Date): Promise<OtpRequestRow>;
   cancelOpenOtpRequests(phoneHmac: string, now: Date): Promise<void>;
   countOtpRequests(key: CountKey, since: Date): Promise<number>;
   /** Creation times of this number's requests since `since`, oldest first. */
   otpRequestTimes(phoneHmac: string, since: Date): Promise<Date[]>;
   getOtpRequest(id: string): Promise<OtpRequestRow | null>;
-  /** Adds one wrong attempt if the code is still open; returns the new count, or null if it wasn't. */
-  addWrongAttempt(id: string): Promise<number | null>;
+  /**
+   * Reserves one try before the code is compared: adds 1 to attempts only while the code is open,
+   * unexpired and under the limit. Returns the new count, or null when no try is left. Parallel
+   * requests therefore can't compare more than the limit allows.
+   */
+  reserveAttempt(id: string, now: Date): Promise<number | null>;
   /** Marks the code used. True only for the single caller that consumed it. */
   consumeOtpRequest(id: string, now: Date): Promise<boolean>;
+  /** Creation times of this number's codes since `since` that were locked (every try used, never consumed). */
+  lockedOtpRequestTimes(phoneHmac: string, since: Date): Promise<Date[]>;
   setDelivery(id: string, delivery: OtpDelivery, providerMessageId?: string): Promise<void>;
   /** Webhook update. Never moves a request back from a final state to an earlier one. */
   setDeliveryByProviderId(providerMessageId: string, delivery: OtpDelivery): Promise<void>;
@@ -139,9 +145,10 @@ export interface PhoneAuthStore {
   revokeFamily(familyId: string, now: Date): Promise<void>;
 
   // Second factor (P2)
-  createChallenge(row: Omit<ChallengeRow, 'id' | 'wrongAttempts' | 'consumedAt'>): Promise<ChallengeRow>;
+  createChallenge(row: Omit<ChallengeRow, 'id' | 'attempts' | 'consumedAt'>): Promise<ChallengeRow>;
   findChallenge(tokenHash: string): Promise<ChallengeRow | null>;
-  addChallengeWrongAttempt(id: string): Promise<number | null>;
+  /** Reserves one recovery-code try before the compare; null when none is left. */
+  reserveChallengeAttempt(id: string, now: Date): Promise<number | null>;
   consumeChallenge(id: string, now: Date): Promise<boolean>;
 
   /** IDs, action codes and timestamps only (rule 8). */
@@ -169,7 +176,7 @@ export class InMemoryPhoneAuthStore implements PhoneAuthStore {
       ...row,
       id: crypto.randomUUID(),
       createdAt: now,
-      wrongAttempts: 0,
+      attempts: 0,
       consumedAt: null,
       cancelledAt: null,
       delivery: 'PENDING',
@@ -207,18 +214,25 @@ export class InMemoryPhoneAuthStore implements PhoneAuthStore {
     return r ? { ...r } : null;
   }
 
-  async addWrongAttempt(id: string): Promise<number | null> {
+  async reserveAttempt(id: string, now: Date): Promise<number | null> {
     const r = this.otpRequests.get(id);
-    if (!r || !isOpen(r)) return null;
-    r.wrongAttempts += 1;
-    return r.wrongAttempts;
+    if (!r || !isOpen(r) || r.expiresAt <= now || r.attempts >= PHONE_AUTH_LIMITS.maxAttemptsPerCode) return null;
+    r.attempts += 1;
+    return r.attempts;
   }
 
   async consumeOtpRequest(id: string, now: Date): Promise<boolean> {
     const r = this.otpRequests.get(id);
-    if (!r || !isOpen(r) || r.wrongAttempts >= PHONE_AUTH_LIMITS.maxWrongAttemptsPerCode) return false;
+    if (!r || !isOpen(r) || r.expiresAt <= now || r.attempts > PHONE_AUTH_LIMITS.maxAttemptsPerCode) return false;
     r.consumedAt = now;
     return true;
+  }
+
+  async lockedOtpRequestTimes(phoneHmac: string, since: Date): Promise<Date[]> {
+    return [...this.otpRequests.values()]
+      .filter((r) => r.phoneHmac === phoneHmac && r.createdAt >= since && r.consumedAt === null && r.attempts >= PHONE_AUTH_LIMITS.maxAttemptsPerCode)
+      .map((r) => r.createdAt)
+      .sort((a, b) => a.getTime() - b.getTime());
   }
 
   async setDelivery(id: string, delivery: OtpDelivery, providerMessageId?: string): Promise<void> {
@@ -382,8 +396,8 @@ export class InMemoryPhoneAuthStore implements PhoneAuthStore {
     for (const t of this.refreshTokens.values()) if (t.familyId === familyId && !t.revokedAt) t.revokedAt = now;
   }
 
-  async createChallenge(row: Omit<ChallengeRow, 'id' | 'wrongAttempts' | 'consumedAt'>): Promise<ChallengeRow> {
-    const c: ChallengeRow = { ...row, id: crypto.randomUUID(), wrongAttempts: 0, consumedAt: null };
+  async createChallenge(row: Omit<ChallengeRow, 'id' | 'attempts' | 'consumedAt'>): Promise<ChallengeRow> {
+    const c: ChallengeRow = { ...row, id: crypto.randomUUID(), attempts: 0, consumedAt: null };
     this.challenges.set(c.id, c);
     return { ...c };
   }
@@ -393,16 +407,16 @@ export class InMemoryPhoneAuthStore implements PhoneAuthStore {
     return c ? { ...c } : null;
   }
 
-  async addChallengeWrongAttempt(id: string): Promise<number | null> {
+  async reserveChallengeAttempt(id: string, now: Date): Promise<number | null> {
     const c = this.challenges.get(id);
-    if (!c || c.consumedAt) return null;
-    c.wrongAttempts += 1;
-    return c.wrongAttempts;
+    if (!c || c.consumedAt || c.expiresAt <= now || c.attempts >= PHONE_AUTH_LIMITS.maxSecondFactorAttempts) return null;
+    c.attempts += 1;
+    return c.attempts;
   }
 
   async consumeChallenge(id: string, now: Date): Promise<boolean> {
     const c = this.challenges.get(id);
-    if (!c || c.consumedAt || c.wrongAttempts >= PHONE_AUTH_LIMITS.maxSecondFactorAttempts) return false;
+    if (!c || c.consumedAt || c.expiresAt <= now || c.attempts > PHONE_AUTH_LIMITS.maxSecondFactorAttempts) return false;
     c.consumedAt = now;
     return true;
   }

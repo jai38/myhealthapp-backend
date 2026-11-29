@@ -7,11 +7,16 @@ export const PHONE_AUTH_LIMITS = {
   codeTtlSeconds: 10 * 60,
   /** No new code for the same number sooner than this after the last one. */
   resendAfterSeconds: 30,
-  /** The fourth wrong code locks that code. */
-  maxWrongAttemptsPerCode: 3,
+  /** Tries per code, counted before the compare; the third wrong one locks it. */
+  maxAttemptsPerCode: 3,
   /** The first code plus 3 resends; the next request waits for the window to clear. */
   maxCodesPerNumber: 4,
   numberWindowSeconds: 10 * 60,
+  /** Codes per number in any 24 hours, however many installs and IPs ask (review of PR #12). */
+  maxCodesPerNumberPerDay: 10,
+  /** Two locked codes in 24 hours lock the number for 24 hours after the latest one. */
+  maxLockedCodesPerNumberPerDay: 2,
+  numberDayWindowSeconds: 24 * 60 * 60,
   maxCodesPerInstallPerHour: 10,
   maxCodesPerIpPerHour: 20,
   /** Request rows (with the number) are deleted this long after they were made. */

@@ -94,14 +94,23 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
     return (await this.prisma.otpRequest.findUnique({ where: { id } })) as OtpRequestRow | null;
   }
 
-  async addWrongAttempt(id: string): Promise<number | null> {
-    const updated = await this.prisma.otpRequest.updateMany({
-      where: { id, consumedAt: null, cancelledAt: null },
-      data: { wrongAttempts: { increment: 1 } },
+  async reserveAttempt(id: string, now: Date): Promise<number | null> {
+    // One conditional UPDATE ... RETURNING: Postgres serialises concurrent tries on the row.
+    const rows = await this.prisma.$queryRaw<Array<{ attempts: number }>>`
+      UPDATE "otp_requests" SET "attempts" = "attempts" + 1
+      WHERE "id" = ${id}::uuid AND "consumed_at" IS NULL AND "cancelled_at" IS NULL
+        AND "expires_at" > ${now} AND "attempts" < ${PHONE_AUTH_LIMITS.maxAttemptsPerCode}
+      RETURNING "attempts"`;
+    return rows[0]?.attempts ?? null;
+  }
+
+  async lockedOtpRequestTimes(phoneHmac: string, since: Date): Promise<Date[]> {
+    const rows = await this.prisma.otpRequest.findMany({
+      where: { phoneHmac, createdAt: { gte: since }, consumedAt: null, attempts: { gte: PHONE_AUTH_LIMITS.maxAttemptsPerCode } },
+      select: { createdAt: true },
+      orderBy: { createdAt: 'asc' },
     });
-    if (updated.count !== 1) return null;
-    const row = await this.prisma.otpRequest.findUnique({ where: { id }, select: { wrongAttempts: true } });
-    return row?.wrongAttempts ?? null;
+    return rows.map((r) => r.createdAt);
   }
 
   async consumeOtpRequest(id: string, now: Date): Promise<boolean> {
@@ -111,7 +120,7 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
         consumedAt: null,
         cancelledAt: null,
         expiresAt: { gt: now },
-        wrongAttempts: { lt: PHONE_AUTH_LIMITS.maxWrongAttemptsPerCode },
+        attempts: { lte: PHONE_AUTH_LIMITS.maxAttemptsPerCode },
       },
       data: { consumedAt: now },
     });
@@ -286,7 +295,7 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
 
   // -- second factor ---------------------------------------------------------
 
-  async createChallenge(row: Omit<ChallengeRow, 'id' | 'wrongAttempts' | 'consumedAt'>): Promise<ChallengeRow> {
+  async createChallenge(row: Omit<ChallengeRow, 'id' | 'attempts' | 'consumedAt'>): Promise<ChallengeRow> {
     return this.prisma.secondFactorChallenge.create({ data: row });
   }
 
@@ -294,19 +303,18 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
     return this.prisma.secondFactorChallenge.findUnique({ where: { tokenHash } });
   }
 
-  async addChallengeWrongAttempt(id: string): Promise<number | null> {
-    const updated = await this.prisma.secondFactorChallenge.updateMany({
-      where: { id, consumedAt: null },
-      data: { wrongAttempts: { increment: 1 } },
-    });
-    if (updated.count !== 1) return null;
-    const row = await this.prisma.secondFactorChallenge.findUnique({ where: { id }, select: { wrongAttempts: true } });
-    return row?.wrongAttempts ?? null;
+  async reserveChallengeAttempt(id: string, now: Date): Promise<number | null> {
+    const rows = await this.prisma.$queryRaw<Array<{ attempts: number }>>`
+      UPDATE "second_factor_challenges" SET "attempts" = "attempts" + 1
+      WHERE "id" = ${id}::uuid AND "consumed_at" IS NULL
+        AND "expires_at" > ${now} AND "attempts" < ${PHONE_AUTH_LIMITS.maxSecondFactorAttempts}
+      RETURNING "attempts"`;
+    return rows[0]?.attempts ?? null;
   }
 
   async consumeChallenge(id: string, now: Date): Promise<boolean> {
     const updated = await this.prisma.secondFactorChallenge.updateMany({
-      where: { id, consumedAt: null, expiresAt: { gt: now }, wrongAttempts: { lt: PHONE_AUTH_LIMITS.maxSecondFactorAttempts } },
+      where: { id, consumedAt: null, expiresAt: { gt: now }, attempts: { lte: PHONE_AUTH_LIMITS.maxSecondFactorAttempts } },
       data: { consumedAt: now },
     });
     return updated.count === 1;

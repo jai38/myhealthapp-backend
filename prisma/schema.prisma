@@ -438,7 +438,8 @@ model OtpRequest {
   ipHmac            String      @map("ip_hmac")
   termsVersion      String      @map("terms_version")
   expiresAt         DateTime    @map("expires_at")
-  wrongAttempts     Int         @default(0) @map("wrong_attempts")
+  /// Tries used on this code, counted before the compare, so parallel guesses can't exceed the limit.
+  attempts          Int         @default(0)
   consumedAt        DateTime?   @map("consumed_at")
   cancelledAt       DateTime?   @map("cancelled_at")
   delivery          OtpDelivery @default(PENDING)
@@ -494,7 +495,8 @@ model SecondFactorChallenge {
   installIdHmac  String    @map("install_id_hmac")
   deviceName     String    @map("device_name")
   devicePlatform String    @map("device_platform")
-  wrongAttempts  Int       @default(0) @map("wrong_attempts")
+  /// Recovery-code tries used, counted before the compare.
+  attempts       Int       @default(0)
   expiresAt      DateTime  @map("expires_at")
   consumedAt     DateTime? @map("consumed_at")
   createdAt      DateTime  @default(now()) @map("created_at")

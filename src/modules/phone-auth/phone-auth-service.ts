@@ -46,7 +46,12 @@ export type RequestCodeResult =
   | { ok: true; requestId: string }
   | { ok: false; error: 'INVALID_PHONE' }
   | { ok: false; error: 'OTP_UNAVAILABLE' }
-  | { ok: false; error: 'RATE_LIMITED'; reason: 'RESEND_TOO_SOON' | 'TOO_MANY_CODES' | 'DAILY_LIMIT'; retryAfterSeconds: number };
+  | {
+      ok: false;
+      error: 'RATE_LIMITED';
+      reason: 'RESEND_TOO_SOON' | 'TOO_MANY_CODES' | 'NUMBER_LOCKED' | 'DAILY_LIMIT';
+      retryAfterSeconds: number;
+    };
 
 export type SignInResult =
   | { status: 'SIGNED_IN'; isNewUser: boolean; profileComplete: boolean; session: SessionTokens; recoveryCodeUsed?: boolean }
@@ -180,20 +185,8 @@ export class PhoneAuthService {
       return { ok: false, error: 'RATE_LIMITED', reason: 'DAILY_LIMIT', retryAfterSeconds: Math.ceil((nextDay - t) / 1000) };
     }
 
-    const times = await store.otpRequestTimes(phoneHmac, new Date(t - L.numberWindowSeconds * 1000 + 1));
-    const last = times[times.length - 1];
-    if (last && t - last.getTime() < L.resendAfterSeconds * 1000) {
-      return {
-        ok: false,
-        error: 'RATE_LIMITED',
-        reason: 'RESEND_TOO_SOON',
-        retryAfterSeconds: Math.ceil((last.getTime() + L.resendAfterSeconds * 1000 - t) / 1000),
-      };
-    }
-    if (times.length >= L.maxCodesPerNumber) {
-      const freesAt = times[times.length - L.maxCodesPerNumber]!.getTime() + L.numberWindowSeconds * 1000;
-      return { ok: false, error: 'RATE_LIMITED', reason: 'TOO_MANY_CODES', retryAfterSeconds: Math.max(1, Math.ceil((freesAt - t) / 1000)) };
-    }
+    const numberLimit = await this.numberLimit(phoneHmac, now);
+    if (numberLimit) return { ok: false, error: 'RATE_LIMITED', ...numberLimit };
 
     // Windows exclude their far edge: a request exactly a window old no longer counts.
     const hourAgo = new Date(t - 60 * 60 * 1000 + 1);
@@ -206,17 +199,52 @@ export class PhoneAuthService {
     return null;
   }
 
+  /**
+   * The per-number limits, keyed by the number's hash only, so rotating installs and IPs doesn't
+   * help: a 30 s gap, 4 codes in 10 minutes, 10 in 24 hours, and a 24-hour lock after 2 locked codes.
+   * Windows exclude their far edge: a request exactly a window old no longer counts.
+   */
+  private async numberLimit(
+    phoneHmac: string,
+    now: Date,
+  ): Promise<{ reason: 'RESEND_TOO_SOON' | 'TOO_MANY_CODES' | 'NUMBER_LOCKED'; retryAfterSeconds: number } | null> {
+    const { store } = this.opts;
+    const t = now.getTime();
+    const secs = (ms: number) => Math.max(1, Math.ceil(ms / 1000));
+    const daySince = new Date(t - L.numberDayWindowSeconds * 1000 + 1);
+
+    const locked = await store.lockedOtpRequestTimes(phoneHmac, daySince);
+    if (locked.length >= L.maxLockedCodesPerNumberPerDay) {
+      const latest = locked[locked.length - 1]!.getTime();
+      return { reason: 'NUMBER_LOCKED', retryAfterSeconds: secs(latest + L.numberDayWindowSeconds * 1000 - t) };
+    }
+
+    const day = await store.otpRequestTimes(phoneHmac, daySince);
+    const last = day[day.length - 1];
+    if (last && t - last.getTime() < L.resendAfterSeconds * 1000) {
+      return { reason: 'RESEND_TOO_SOON', retryAfterSeconds: secs(last.getTime() + L.resendAfterSeconds * 1000 - t) };
+    }
+    const windowStart = t - L.numberWindowSeconds * 1000 + 1;
+    const recent = day.filter((d) => d.getTime() >= windowStart);
+    if (recent.length >= L.maxCodesPerNumber) {
+      const freesAt = recent[recent.length - L.maxCodesPerNumber]!.getTime() + L.numberWindowSeconds * 1000;
+      return { reason: 'TOO_MANY_CODES', retryAfterSeconds: secs(freesAt - t) };
+    }
+    if (day.length >= L.maxCodesPerNumberPerDay) {
+      const freesAt = day[day.length - L.maxCodesPerNumberPerDay]!.getTime() + L.numberDayWindowSeconds * 1000;
+      return { reason: 'TOO_MANY_CODES', retryAfterSeconds: secs(freesAt - t) };
+    }
+    return null;
+  }
+
   /** Seconds until this number may ask for a new code (0 when it can now). */
   private async secondsUntilNextCode(phoneHmac: string, now: Date): Promise<number> {
-    const t = now.getTime();
-    const times = await this.opts.store.otpRequestTimes(phoneHmac, new Date(t - L.numberWindowSeconds * 1000 + 1));
-    let wait = 0;
-    const last = times[times.length - 1];
-    if (last) wait = Math.max(wait, last.getTime() + L.resendAfterSeconds * 1000 - t);
-    if (times.length >= L.maxCodesPerNumber) {
-      wait = Math.max(wait, times[times.length - L.maxCodesPerNumber]!.getTime() + L.numberWindowSeconds * 1000 - t);
-    }
-    return Math.max(0, Math.ceil(wait / 1000));
+    return (await this.numberLimit(phoneHmac, now))?.retryAfterSeconds ?? 0;
+  }
+
+  /** Deletes code requests (and the numbers in them) older than a day. Run hourly by the API. */
+  async purgeExpired(): Promise<void> {
+    await this.opts.store.purgeOtpRequestsBefore(new Date(this.now().getTime() - L.requestRetentionSeconds * 1000));
   }
 
   // -------------------------------------------------------------------------
@@ -243,17 +271,25 @@ export class PhoneAuthService {
     if (!row || row.consumedAt || row.cancelledAt || row.expiresAt.getTime() <= now.getTime()) {
       return { ok: false, error: 'CODE_EXPIRED' };
     }
-    if (row.wrongAttempts >= L.maxWrongAttemptsPerCode) {
-      return { ok: false, error: 'LOCKED', retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now) };
+    const locked = async (): Promise<VerifyCodeResult> => ({
+      ok: false,
+      error: 'LOCKED',
+      retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now),
+    });
+    if (row.attempts >= L.maxAttemptsPerCode) return locked();
+
+    // Reserve the try first, then compare: parallel requests can't get more than the limit.
+    const attempts = await store.reserveAttempt(row.id, now);
+    if (attempts === null) {
+      const fresh = await store.getOtpRequest(row.id);
+      return fresh && !fresh.consumedAt && !fresh.cancelledAt && fresh.attempts >= L.maxAttemptsPerCode
+        ? locked()
+        : { ok: false, error: 'CODE_EXPIRED' };
     }
 
     if (!this.hasher.matches('code', input.code, row.codeHmac)) {
-      const attempts = await store.addWrongAttempt(row.id);
-      if (attempts === null) return { ok: false, error: 'CODE_EXPIRED' };
-      if (attempts >= L.maxWrongAttemptsPerCode) {
-        return { ok: false, error: 'LOCKED', retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now) };
-      }
-      return { ok: false, error: 'WRONG_CODE', attemptsLeft: L.maxWrongAttemptsPerCode - attempts };
+      if (attempts >= L.maxAttemptsPerCode) return locked();
+      return { ok: false, error: 'WRONG_CODE', attemptsLeft: L.maxAttemptsPerCode - attempts };
     }
 
     if (!(await store.consumeOtpRequest(row.id, now))) return { ok: false, error: 'CODE_EXPIRED' };
@@ -322,16 +358,23 @@ export class PhoneAuthService {
     if (!challenge || challenge.consumedAt || challenge.expiresAt.getTime() <= now.getTime()) {
       return { ok: false, error: 'CHALLENGE_EXPIRED' };
     }
-    if (challenge.wrongAttempts >= L.maxSecondFactorAttempts) return { ok: false, error: 'LOCKED' };
+    if (challenge.attempts >= L.maxSecondFactorAttempts) return { ok: false, error: 'LOCKED' };
 
     const user = await store.getUser(challenge.userId);
     if (!user) return { ok: false, error: 'CHALLENGE_EXPIRED' };
 
+    // Reserve the try first, then compare (as for codes).
+    const attempts = await store.reserveChallengeAttempt(challenge.id, now);
+    if (attempts === null) {
+      const fresh = await store.findChallenge(challenge.tokenHash);
+      return fresh && !fresh.consumedAt && fresh.attempts >= L.maxSecondFactorAttempts
+        ? { ok: false, error: 'LOCKED' }
+        : { ok: false, error: 'CHALLENGE_EXPIRED' };
+    }
+
     const normalized = normalizeRecoveryCode(input.recoveryCode);
     const matches = Boolean(normalized && user.recoveryCodeHmac && this.hasher.matches('recovery', normalized, user.recoveryCodeHmac));
     if (!matches) {
-      const attempts = await store.addChallengeWrongAttempt(challenge.id);
-      if (attempts === null) return { ok: false, error: 'CHALLENGE_EXPIRED' };
       if (attempts >= L.maxSecondFactorAttempts) {
         await store.audit(user.id, 'SECOND_FACTOR_LOCKED', 'USER', user.id);
         return { ok: false, error: 'LOCKED' };
@@ -552,4 +595,17 @@ export function ageInYears(dateOfBirth: string, now: Date): number | null {
   const beforeBirthday = now.getUTCMonth() < mo - 1 || (now.getUTCMonth() === mo - 1 && now.getUTCDate() < d);
   if (beforeBirthday) age -= 1;
   return age;
+}
+
+/**
+ * Runs purgeExpired at start and then every hour inside the API, so numbers in code requests never
+ * outlive a day even when no new code is asked for. Failures are swallowed: no number or code is
+ * ever logged, and the next run tries again. Returns a stop function.
+ */
+export function startOtpPurge(service: Pick<PhoneAuthService, 'purgeExpired'>, intervalMs = 60 * 60 * 1000): () => void {
+  const run = () => void service.purgeExpired().catch(() => undefined);
+  run();
+  const timer = setInterval(run, intervalMs);
+  timer.unref();
+  return () => clearInterval(timer);
 }

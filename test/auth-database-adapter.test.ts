@@ -1,8 +1,10 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import request from 'supertest';
+import jwt from 'jsonwebtoken';
 import crypto from 'node:crypto';
 import type { PrismaClient } from '@prisma/client';
 import { createApp } from '../src/app.js';
+import { env } from '../src/config/env.js';
 import {
   DatabaseAuthProviderAdapter,
   hashToken,
@@ -340,6 +342,65 @@ describe('DatabaseAuthProviderAdapter (auth flows, fake Prisma)', () => {
 
       expect((await request(app).post('/api/v1/auth/logout').send({ refreshToken })).status).toBe(200);
       expect((await request(app).post('/api/v1/auth/refresh').send({ refreshToken })).status).toBe(401);
+    });
+  });
+
+  describe('phone accounts have no email (Phase 5, review of PR #12)', () => {
+    const PHONE_USER = crypto.randomUUID();
+    const FAMILY = crypto.randomUUID();
+    const PHONE_REFRESH = 'phone-refresh-token-value';
+
+    beforeEach(() => {
+      tables.user.push({
+        id: PHONE_USER, email: null, phoneE164: '+919876500001', passwordHash: null, passwordChangedAt: null,
+        authProvider: 'PHONE', isVerified: true, createdAt: new Date(), revokedAt: null,
+      });
+      tables.patientProfile.push({ id: crypto.randomUUID(), userId: PHONE_USER, fullName: 'Asha Test', isPrimaryAccountHolder: true });
+      tables.refreshToken.push({
+        id: crypto.randomUUID(), userId: PHONE_USER, tokenHash: hashToken(PHONE_REFRESH), familyId: FAMILY,
+        deviceId: crypto.randomUUID(), expiresAt: new Date(Date.now() + 86_400_000), revokedAt: null, createdAt: new Date(),
+      });
+    });
+
+    it('login, reset, resend and verify routes treat the phone account as absent and never crash', async () => {
+      const login = await request(app).post('/api/v1/auth/login').send({ email: 'asha@seed.ayoreni.test', password: PASSWORD });
+      expect(login.status).toBe(401);
+      for (const path of ['/api/v1/auth/request-password-reset', '/api/v1/auth/resend-verification']) {
+        const res = await request(app).post(path).send({ email: 'asha@seed.ayoreni.test' });
+        expect(res.status).toBe(200);
+      }
+      expect(sender.outbox).toHaveLength(0);
+      expect((await request(app).post('/api/v1/auth/reset-password').send({ token: 'nope', password: PASSWORD })).status).toBe(400);
+      expect((await request(app).post('/api/v1/auth/verify-email').send({ token: 'nope' })).status).toBe(400);
+      expect(tables.user.find((u) => u.id === PHONE_USER)).toMatchObject({ email: null, passwordHash: null });
+    });
+
+    it('an email signup alongside a phone account works (null emails never collide)', async () => {
+      await registerVerified('second@seed.ayoreni.test');
+      const login = await request(app).post('/api/v1/auth/login').send({ email: 'second@seed.ayoreni.test', password: PASSWORD });
+      expect(login.status).toBe(200);
+    });
+
+    it('the email adapter refuses a phone refresh token and revokes its family', async () => {
+      const res = await request(app).post('/api/v1/auth/refresh').send({ refreshToken: PHONE_REFRESH });
+      expect(res.status).toBe(401);
+      expect(tables.refreshToken.filter((t) => t.familyId === FAMILY).every((t) => t.revokedAt)).toBe(true);
+      await expect(adapter.refreshToken(PHONE_REFRESH)).rejects.toThrow();
+    });
+
+    it('the email adapter refuses phone-session access tokens', async () => {
+      const token = jwt.sign({ typ: 'phone', userId: PHONE_USER, patientProfileId: crypto.randomUUID(), did: crypto.randomUUID() }, env.JWT_SECRET);
+      await expect(adapter.verifySessionToken(token)).rejects.toThrow();
+      // And one with no typ and no email (a phone user forging the email shape) is refused too.
+      const noEmail = jwt.sign({ userId: PHONE_USER, patientProfileId: crypto.randomUUID() }, env.JWT_SECRET);
+      await expect(adapter.verifySessionToken(noEmail)).rejects.toThrow();
+      expect((await request(app).get('/api/v1/auth/me').set('Authorization', `Bearer ${noEmail}`)).status).toBe(401);
+    });
+
+    it('deleting the phone account works by user id', async () => {
+      await adapter.deleteAccount(PHONE_USER);
+      expect(tables.user.find((u) => u.id === PHONE_USER)).toBeUndefined();
+      expect(tables.refreshToken.filter((t) => t.userId === PHONE_USER)).toHaveLength(0);
     });
   });
 

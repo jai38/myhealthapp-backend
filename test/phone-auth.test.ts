@@ -5,7 +5,7 @@ import jwt from 'jsonwebtoken';
 import type { Express } from 'express';
 import { createApp } from '../src/app.js';
 import { env, validateProductionConfig } from '../src/config/env.js';
-import { PhoneAuthService, ageInYears } from '../src/modules/phone-auth/phone-auth-service.js';
+import { PhoneAuthService, ageInYears, startOtpPurge } from '../src/modules/phone-auth/phone-auth-service.js';
 import { InMemoryPhoneAuthStore } from '../src/modules/phone-auth/store.js';
 import { MemoryWhatsAppSender, MetaCloudWhatsAppSender, WhatsAppSendError } from '../src/modules/phone-auth/whatsapp-sender.js';
 import { normalizeIndianMobile } from '../src/modules/phone-auth/phone.js';
@@ -243,6 +243,144 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
     });
   });
 
+  describe('per-number limits over 24 hours (review of PR #12)', () => {
+    it('caps a number at 10 codes in 24 hours, however many installs and IPs ask', async () => {
+      for (let i = 0; i < 10; i++) {
+        const res = await requestCode(w, NUMBER, crypto.randomUUID(), `198.51.100.${i}`);
+        expect(res.status).toBe(200);
+        advance(w, 3 * 60); // never 4 in 10 minutes
+      }
+      const eleventh = await requestCode(w, NUMBER, crypto.randomUUID(), '198.51.100.200');
+      expect(eleventh.status).toBe(429);
+      expect(eleventh.body.error.details.reason).toBe('TOO_MANY_CODES');
+      // Frees when the first code leaves the 24-hour window (24 h after it, 30 min ago).
+      expect(eleventh.body.error.details.retryAfterSeconds).toBe(24 * 3600 - 30 * 60);
+      // Other numbers are not affected.
+      expect((await requestCode(w, OTHER)).status).toBe(200);
+      advance(w, eleventh.body.error.details.retryAfterSeconds);
+      expect((await requestCode(w, NUMBER)).status).toBe(200);
+    });
+
+    async function lockOneCode() {
+      const req = await requestCode(w, NUMBER, crypto.randomUUID());
+      const code = w.sender.lastCodeFor(E164)!;
+      const wrong = code === '000000' ? '111111' : '000000';
+      for (let i = 0; i < 3; i++) await verify(w, req.body.data.requestId, wrong);
+      advance(w, 31);
+      return req;
+    }
+
+    it('locks the number for 24 hours after two locked codes', async () => {
+      await lockOneCode();
+      expect((await requestCode(w)).status).toBe(200); // one locked code: still allowed
+      advance(w, 31);
+      await lockOneCode();
+      const res = await requestCode(w, NUMBER, crypto.randomUUID(), '198.51.100.9');
+      expect(res.status).toBe(429);
+      expect(res.body.error.details.reason).toBe('NUMBER_LOCKED');
+      expect(res.body.error.details.retryAfterSeconds).toBeGreaterThan(24 * 3600 - 120);
+      advance(w, res.body.error.details.retryAfterSeconds);
+      expect((await requestCode(w)).status).toBe(200);
+    });
+
+    it('a locked code reports how long until the number may ask again', async () => {
+      await lockOneCode();
+      const req = await lockOneCode();
+      const again = await verify(w, req.body.data.requestId, '123456');
+      expect(again.status).toBe(429);
+      expect(again.body.error.details.retryAfterSeconds).toBeGreaterThan(24 * 3600 - 120);
+    });
+
+    it('caps guesses: at most 2 locked codes, so about 8 wrong guesses a day on one number', async () => {
+      let guesses = 0;
+      for (let round = 0; round < 10; round++) {
+        const req = await requestCode(w, NUMBER, crypto.randomUUID(), `198.51.100.${round}`);
+        if (req.status !== 200) break;
+        for (let i = 0; i < 3; i++) {
+          const r = await verify(w, req.body.data.requestId, '999999');
+          if (r.status === 400 || (r.status === 429 && i === 2)) guesses++;
+        }
+        advance(w, 31);
+      }
+      expect(guesses).toBeLessThanOrEqual(6);
+    });
+  });
+
+  describe('parallel guesses (reserve the try before the compare)', () => {
+    it('ten parallel wrong codes use exactly three tries', async () => {
+      const req = await requestCode(w);
+      const code = w.sender.lastCodeFor(E164)!;
+      const wrong = code === '000000' ? '111111' : '000000';
+      const replies = await Promise.all(Array.from({ length: 10 }, () => verify(w, req.body.data.requestId, wrong)));
+      const statuses = replies.map((r) => `${r.status}:${r.body.error.code}`).sort();
+      expect(statuses.filter((s) => s === '400:WRONG_CODE')).toHaveLength(2);
+      expect(statuses.filter((s) => s === '429:LOCKED')).toHaveLength(8);
+      expect(w.store.otpRequests.get(req.body.data.requestId)!.attempts).toBe(3);
+    });
+
+    it('the right code among parallel guesses signs in at most once', async () => {
+      const req = await requestCode(w);
+      const code = w.sender.lastCodeFor(E164)!;
+      const wrong = code === '000000' ? '111111' : '000000';
+      const tries = [wrong, wrong, code, wrong, code, wrong];
+      const replies = await Promise.all(tries.map((c) => verify(w, req.body.data.requestId, c)));
+      expect(replies.filter((r) => r.status === 200).length).toBeLessThanOrEqual(1);
+      expect(w.store.users.size).toBeLessThanOrEqual(1);
+    });
+
+    it('ten parallel wrong recovery codes use exactly five tries', async () => {
+      const first = await signIn(w, NUMBER, device(undefined, 'Old phone'));
+      await request(w.app).post(`${API}/auth/recovery-code`).set('Authorization', `Bearer ${first.accessToken}`);
+      const req = await requestCode(w);
+      const v = await verify(w, req.body.data.requestId, w.sender.lastCodeFor(E164)!, device());
+      const token = v.body.data.secondFactorToken;
+      const replies = await Promise.all(
+        Array.from({ length: 10 }, () =>
+          request(w.app).post(`${API}/auth/second-factor`).send({ secondFactorToken: token, recoveryCode: 'AAAA-BBBB-CCCC-DDDD' }),
+        ),
+      );
+      expect(replies.filter((r) => r.status === 400)).toHaveLength(4);
+      expect(replies.filter((r) => r.status === 429)).toHaveLength(6);
+      expect([...w.store.challenges.values()][0]!.attempts).toBe(5);
+    });
+  });
+
+  describe('purge', () => {
+    it('purgeExpired deletes requests, and the numbers in them, older than a day', async () => {
+      const old = await requestCode(w);
+      advance(w, 23 * 3600);
+      const recent = await requestCode(w, OTHER);
+      advance(w, 3600 + 1);
+      await w.service.purgeExpired();
+      expect(w.store.otpRequests.has(old.body.data.requestId)).toBe(false);
+      expect(w.store.otpRequests.has(recent.body.data.requestId)).toBe(true);
+      expect(JSON.stringify([...w.store.otpRequests.values()])).not.toContain(E164);
+    });
+
+    it('the API runs the purge at start and then every hour, and survives a failed run', async () => {
+      vi.useFakeTimers();
+      try {
+        let runs = 0;
+        const stop = startOtpPurge({
+          purgeExpired: async () => {
+            runs++;
+            if (runs === 2) throw new Error('database unavailable');
+          },
+        });
+        expect(runs).toBe(1);
+        await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+        expect(runs).toBe(2);
+        await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+        expect(runs).toBe(3);
+        stop();
+        await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+        expect(runs).toBe(3);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   describe('same answer for known and unknown numbers', () => {
     it('the request call does not reveal who has an account', async () => {
       await signIn(w, NUMBER);
@@ -276,6 +414,18 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       expect(after.body.data).toMatchObject({ fullName: 'Asha Test', profileComplete: true, phone: E164 });
       expect(after.body.data).not.toHaveProperty('email');
       expect((await request(w.app).get(`${API}/medications`).set('Authorization', `Bearer ${s.accessToken}`)).status).toBe(200);
+    });
+
+    it('reports and the timeline work for a phone account with no email', async () => {
+      const s = await signIn(w);
+      await completeAccount(w, s.accessToken);
+      const auth = { Authorization: `Bearer ${s.accessToken}` };
+      const exportData = await request(w.app).post(`${API}/reports/export-data`).set(auth).send({ allowEmpty: true });
+      expect(exportData.status).toBe(200);
+      expect(exportData.body.data.patient.patientProfileId).toBe([...w.store.users.values()][0]!.patientProfileId);
+      expect((await request(w.app).post(`${API}/reports/generate-pdf`).set(auth).send({ allowEmpty: true })).status).toBe(200);
+      expect((await request(w.app).get(`${API}/timeline`).set(auth)).status).toBe(200);
+      expect((await request(w.app).get(`${API}/documents`).set(auth)).status).toBe(200);
     });
 
     it('a second sign-in on the same device is not a new user and needs no second factor', async () => {

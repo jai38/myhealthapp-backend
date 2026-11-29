@@ -158,6 +158,8 @@ export const createApp = (options?: AppOptions): Express => {
       metric: emitOtpMetric,
     });
 
+  app.locals.phoneAuthService = phoneAuth;
+
   // Meta's delivery webhook reads the raw body (its signature covers the bytes), so it sits before the JSON parser.
   app.use(
     `${env.API_PREFIX}/webhooks/whatsapp`,
