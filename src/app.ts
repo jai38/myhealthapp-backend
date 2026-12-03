@@ -3,6 +3,12 @@ import cors from 'cors';
 import helmet from 'helmet';
 import { env } from './config/env.js';
 import { createAuthMiddleware, requireCompletedAccount, requireOwnership } from './middleware/auth.js';
+import {
+  InMemoryPatientAccessRepository,
+  PrismaPatientAccessRepository,
+  requirePatientAccess,
+  type PatientAccessRepository,
+} from './modules/access/patient-access.js';
 import { PhoneAuthService } from './modules/phone-auth/phone-auth-service.js';
 import { InMemoryPhoneAuthStore, type PhoneAuthStore } from './modules/phone-auth/store.js';
 import { PrismaPhoneAuthStore } from './modules/phone-auth/prisma-store.js';
@@ -100,6 +106,8 @@ export interface AppOptions {
   phoneAuthService?: PhoneAuthService;
   phoneAuthStore?: PhoneAuthStore;
   whatsappSender?: WhatsAppSender;
+  /** The single access guard's store (Phase 6). Tests pass a memory one to grant or revoke. */
+  patientAccessRepo?: PatientAccessRepository;
 }
 
 function whatsappSenderFromEnv(): WhatsAppSender {
@@ -194,10 +202,21 @@ export const createApp = (options?: AppOptions): Express => {
 
   const authMiddleware = createAuthMiddleware(authAdapter, (token) => phoneAuth.verifyAccessToken(token));
 
+  // The single access guard every patient-data route goes through (Phase 6 task 2).
+  const patientAccessRepo =
+    options?.patientAccessRepo ??
+    (inMemoryStores
+      ? new InMemoryPatientAccessRepository(
+          // Memory mode: the mock sign-in maps user X to patient pat_X; phone sign-ins own their patient.
+          (userId, patientProfileId) => patientProfileId === `pat_${userId}` || phoneAuth.ownsPatient(userId, patientProfileId),
+        )
+      : new PrismaPatientAccessRepository(getPrismaClient()));
+  const patientGuard = [authMiddleware, requirePatientAccess(patientAccessRepo), requireCompletedAccount];
+
   // Foundation endpoint: Authenticated Patient Profile (derived server-side)
   app.get(
     `${env.API_PREFIX}/patient/profile`,
-    authMiddleware,
+    ...patientGuard,
     (req: Request, res: Response) => {
       res.status(200).json({
         data: {
@@ -214,7 +233,7 @@ export const createApp = (options?: AppOptions): Express => {
   // Cross-tenant verification endpoint for security tests
   app.get(
     `${env.API_PREFIX}/patient/:patientProfileId/records`,
-    authMiddleware,
+    ...patientGuard,
     requireOwnership('patientProfileId'),
     (req: Request, res: Response) => {
       res.status(200).json({
@@ -337,29 +356,25 @@ export const createApp = (options?: AppOptions): Express => {
   // Module routers mounted under API_PREFIX
   app.use(
     `${env.API_PREFIX}/documents`,
-    authMiddleware,
-    requireCompletedAccount,
+    ...patientGuard,
     createDocumentRouter(documentService)
   );
 
   app.use(
     `${env.API_PREFIX}/prescriptions`,
-    authMiddleware,
-    requireCompletedAccount,
+    ...patientGuard,
     createPrescriptionRouter(jobQueue, prescriptionService)
   );
 
   app.use(
     `${env.API_PREFIX}/timeline`,
-    authMiddleware,
-    requireCompletedAccount,
+    ...patientGuard,
     createTimelineRouter(timelineService)
   );
 
   app.use(
     `${env.API_PREFIX}/medications`,
-    authMiddleware,
-    requireCompletedAccount,
+    ...patientGuard,
     createMedicationRouter(medicationService)
   );
 
@@ -374,8 +389,7 @@ export const createApp = (options?: AppOptions): Express => {
 
   app.use(
     `${env.API_PREFIX}/reports`,
-    authMiddleware,
-    requireCompletedAccount,
+    ...patientGuard,
     createReportRouter(reportService)
   );
 

@@ -21,6 +21,7 @@ import {
 } from '../../src/modules/persistence/repositories.js';
 import { MemoryStorageProvider } from '../../src/modules/storage/storage-provider.js';
 import { MockPrescriptionExtractionProvider } from '../../src/modules/ai-extraction/provider.js';
+import { InMemoryPatientAccessRepository } from '../../src/modules/access/patient-access.js';
 
 export const API = '/api/v1';
 export const PATIENT_A = 'pat_userA';
@@ -47,6 +48,8 @@ export async function makePdf(label = 'Doctor Prescription Note'): Promise<Buffe
 
 export interface World {
   app: Express;
+  /** The single access guard's store: revoke to prove every data route goes through it. */
+  access: InMemoryPatientAccessRepository;
   storage: MemoryStorageProvider;
   repos: {
     docRepo: InMemoryDocumentRepository;
@@ -67,7 +70,9 @@ export function buildWorld(extractionProvider?: MockPrescriptionExtractionProvid
   const medicationRepo = new InMemoryMedicationRepository(prescriptionRepo, docRepo);
   prescriptionRepo.setMedicationRepository(medicationRepo);
   const storage = new MemoryStorageProvider(uploadIntentRepo);
+  const access = new InMemoryPatientAccessRepository((userId, patientProfileId) => patientProfileId === `pat_${userId}`);
   const app = createApp({
+    patientAccessRepo: access,
     storageProvider: storage,
     docRepo,
     jobRepo,
@@ -77,7 +82,7 @@ export function buildWorld(extractionProvider?: MockPrescriptionExtractionProvid
     uploadIntentRepo,
     extractionProvider: extractionProvider ?? new MockPrescriptionExtractionProvider({ mode: 'CLEAN' }),
   });
-  return { app, storage, repos: { docRepo, jobRepo, prescriptionRepo, uploadIntentRepo, timelineRepo, medicationRepo } };
+  return { app, access, storage, repos: { docRepo, jobRepo, prescriptionRepo, uploadIntentRepo, timelineRepo, medicationRepo } };
 }
 
 /** Uploads a real PDF for the given patient through the real intent/confirm endpoints. */

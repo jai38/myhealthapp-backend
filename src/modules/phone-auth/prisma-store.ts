@@ -161,16 +161,21 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
     const existing = await this.findUserByPhone(phoneE164);
     if (existing) return { user: existing, created: false };
     try {
-      const created = await this.prisma.user.create({
-        data: {
-          phoneE164,
-          phoneVerifiedAt: now,
-          lastActiveAt: now,
-          authProvider: 'PHONE',
-          isVerified: true,
-          patientProfile: { create: { fullName: PROFILE_NAME_PLACEHOLDER, isPrimaryAccountHolder: true } },
-        },
-        select: userSelect,
+      // User, patient and the owner's access row in one transaction: a user never exists without access.
+      const created = await this.prisma.$transaction(async (tx) => {
+        const user = await tx.user.create({
+          data: {
+            phoneE164,
+            phoneVerifiedAt: now,
+            lastActiveAt: now,
+            authProvider: 'PHONE',
+            isVerified: true,
+            patientProfile: { create: { fullName: PROFILE_NAME_PLACEHOLDER, isPrimaryAccountHolder: true } },
+          },
+          select: userSelect,
+        });
+        await tx.patientAccess.create({ data: { userId: user.id, patientProfileId: user.patientProfile!.id, role: 'OWNER' } });
+        return user;
       });
       return { user: toUser(created)!, created: true };
     } catch (err) {

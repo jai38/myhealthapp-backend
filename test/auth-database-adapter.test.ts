@@ -25,6 +25,7 @@ function createFakePrisma() {
     passwordResetToken: [],
     refreshToken: [],
     auditEvent: [],
+    patientAccess: [],
   };
 
   const matches = (row: Row, where: Row): boolean =>
@@ -86,6 +87,7 @@ function createFakePrisma() {
     passwordResetToken: delegate('passwordResetToken'),
     refreshToken: delegate('refreshToken'),
     auditEvent: delegate('auditEvent'),
+    patientAccess: delegate('patientAccess'),
     $transaction: async (fn: (tx: any) => Promise<any>) => {
       const snapshot = JSON.stringify(tables, (_k, v) => v);
       const dates = new Map<string, Row[]>();
@@ -126,6 +128,17 @@ describe('DatabaseAuthProviderAdapter (auth flows, fake Prisma)', () => {
     sender = new MemoryEmailSender();
     adapter = new DatabaseAuthProviderAdapter(fake.client, sender);
     app = createApp({ authAdapter: adapter });
+  });
+
+  describe('patient access (Phase 6)', () => {
+    it('signup creates the patient and its OWNER access row together', async () => {
+      await registerVerified('owner@seed.ayoreni.test');
+      const user = tables.user.find((u) => u.email === 'owner@seed.ayoreni.test')!;
+      const profile = tables.patientProfile.find((p) => p.userId === user.id)!;
+      expect(tables.patientAccess).toEqual([
+        expect.objectContaining({ userId: user.id, patientProfileId: profile.id, role: 'OWNER' }),
+      ]);
+    });
   });
 
   describe('token storage', () => {

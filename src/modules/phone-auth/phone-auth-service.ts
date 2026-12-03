@@ -113,6 +113,11 @@ export class PhoneAuthService {
     return this.opts.sender.enabled;
   }
 
+  /** True when the phone account is the patient's own (used by the in-memory access guard). */
+  async ownsPatient(userId: string, patientProfileId: string): Promise<boolean> {
+    return (await this.opts.store.getUser(userId))?.patientProfileId === patientProfileId;
+  }
+
   // -------------------------------------------------------------------------
   // POST /auth/otp/request
   // -------------------------------------------------------------------------
