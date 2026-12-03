@@ -1,6 +1,9 @@
-import { PrismaClient } from '@prisma/client';
+import { Prisma, PrismaClient } from '@prisma/client';
+import { currentPatientContext, rlsSettings, runInTransactionScope } from './patient-context.js';
 
 let prismaInstance: PrismaClient | null = null;
+let baseInstance: PrismaClient | null = null;
+const rlsClients = new WeakSet<object>();
 
 /** Default per-task pool in production. RDS db.t4g.micro allows about 80 connections in total. */
 export const DEFAULT_PRODUCTION_CONNECTION_LIMIT = 5;
@@ -29,15 +32,66 @@ export function resolveDatabaseUrl(
   return `${url}${url.includes('?') ? '&' : '?'}connection_limit=${limit}`;
 }
 
-export function getPrismaClient(): PrismaClient {
-  if (!prismaInstance) {
+/** The plain client, with no row-level-security scoping. Only for code that sets the scope itself. */
+export function getBasePrismaClient(): PrismaClient {
+  if (!baseInstance) {
     const datasourceUrl = resolveDatabaseUrl();
-    prismaInstance = new PrismaClient({
+    baseInstance = new PrismaClient({
       ...(datasourceUrl ? { datasourceUrl } : {}),
       log: process.env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
     });
   }
+  return baseInstance;
+}
+
+/**
+ * The client every repository uses. Each model query runs in a short transaction that first tells
+ * Postgres the current patient (or "system"), so the row-level security policies apply to it
+ * (Phase 6 task 3). Interactive transactions use runTransaction, which sets the scope once.
+ */
+export function getPrismaClient(): PrismaClient {
+  if (!prismaInstance) {
+    prismaInstance = withRowLevelSecurity(getBasePrismaClient());
+  }
   return prismaInstance;
+}
+
+export function withRowLevelSecurity(base: PrismaClient): PrismaClient {
+  const scoped = base.$extends({
+    query: {
+      $allModels: {
+        async $allOperations({ args, query }) {
+          if (currentPatientContext()?.inTransaction) return query(args);
+          const { patientId, bypass } = rlsSettings();
+          const [, result] = await base.$transaction([
+            base.$executeRaw`SELECT set_config('app.patient_id', ${patientId}, true), set_config('app.rls_bypass', ${bypass}, true)`,
+            query(args),
+          ]);
+          return result;
+        },
+      },
+    },
+  }) as unknown as PrismaClient;
+  rlsClients.add(scoped);
+  return scoped;
+}
+
+/**
+ * Interactive transaction that sets the row-level-security scope first. Use it instead of
+ * prisma.$transaction(async (tx) => ...) everywhere: the per-query wrapper can't join an open
+ * transaction. Test doubles without RLS just run the transaction.
+ */
+export async function runTransaction<T>(prisma: PrismaClient, fn: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+  const { patientId, bypass } = rlsSettings();
+  const scoped = rlsClients.has(prisma);
+  return runInTransactionScope(() =>
+    prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+      if (scoped) {
+        await tx.$executeRaw`SELECT set_config('app.patient_id', ${patientId}, true), set_config('app.rls_bypass', ${bypass}, true)`;
+      }
+      return fn(tx);
+    }),
+  );
 }
 
 export async function checkDatabaseHealth(): Promise<{ isConnected: boolean; error?: string }> {

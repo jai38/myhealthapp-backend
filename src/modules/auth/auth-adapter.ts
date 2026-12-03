@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { env } from '../../config/env.js';
 import { EmailSender, createEmailSender } from './email-service.js';
+import { runTransaction } from '../persistence/database.js';
 
 export interface AuthUser {
   userId: string;
@@ -191,7 +192,7 @@ export class DatabaseAuthProviderAdapter implements AuthProviderAdapter {
     const verificationToken = generateOpaqueToken();
 
     try {
-      const result = await this.prisma.$transaction(async (tx) => {
+      const result = await runTransaction(this.prisma, async (tx) => {
         const user = await tx.user.create({
           data: {
             email: normalizedEmail,
@@ -259,7 +260,7 @@ export class DatabaseAuthProviderAdapter implements AuthProviderAdapter {
     });
     if (!record) return false;
 
-    return this.prisma.$transaction(async (tx) => {
+    return runTransaction(this.prisma, async (tx) => {
       // Single-use: only one concurrent caller can delete the row.
       const consumed = await tx.emailVerificationToken.deleteMany({ where: { id: record.id } });
       if (consumed.count !== 1 || record.expiresAt.getTime() <= Date.now()) {
@@ -278,7 +279,7 @@ export class DatabaseAuthProviderAdapter implements AuthProviderAdapter {
     if (!user || user.isVerified) return;
 
     const token = generateOpaqueToken();
-    await this.prisma.$transaction(async (tx) => {
+    await runTransaction(this.prisma, async (tx) => {
       // One live link per user; older links stop working.
       await tx.emailVerificationToken.deleteMany({ where: { userId: user.id } });
       await tx.emailVerificationToken.create({
@@ -314,7 +315,7 @@ export class DatabaseAuthProviderAdapter implements AuthProviderAdapter {
 
     let profileId = user.patientProfile?.id;
     if (!profileId) {
-      const newProfile = await this.prisma.$transaction(async (tx) => {
+      const newProfile = await runTransaction(this.prisma, async (tx) => {
         const created = await tx.patientProfile.create({
           data: { userId: user.id, fullName: 'Patient Profile', isPrimaryAccountHolder: true },
         });
@@ -415,7 +416,7 @@ export class DatabaseAuthProviderAdapter implements AuthProviderAdapter {
     if (!user) return; // Same outward behaviour as a known address.
 
     const token = generateOpaqueToken();
-    await this.prisma.$transaction(async (tx) => {
+    await runTransaction(this.prisma, async (tx) => {
       // One live reset link per user; also limits token-table growth from repeated requests.
       await tx.passwordResetToken.deleteMany({ where: { userId: user.id } });
       await tx.passwordResetToken.create({
@@ -440,7 +441,7 @@ export class DatabaseAuthProviderAdapter implements AuthProviderAdapter {
 
     const passwordHash = await bcrypt.hash(newPassword, BCRYPT_COST);
 
-    await this.prisma.$transaction(async (tx) => {
+    await runTransaction(this.prisma, async (tx) => {
       const consumed = await tx.passwordResetToken.deleteMany({ where: { id: record.id } });
       if (consumed.count !== 1 || record.expiresAt.getTime() <= Date.now()) {
         throw new AuthError('INVALID_TOKEN');
@@ -463,7 +464,7 @@ export class DatabaseAuthProviderAdapter implements AuthProviderAdapter {
   // -- account deletion ------------------------------------------------------
 
   async deleteAccount(userId: string): Promise<void> {
-    await this.prisma.$transaction(async (tx) => {
+    await runTransaction(this.prisma, async (tx) => {
       await this.audit(tx, userId, 'ACCOUNT_DELETED', 'USER', userId);
       // Profile first: it cascades documents, upload intents, jobs, prescriptions, items, timeline,
       // medications, dose logs and preferences. Prescription.confirmedByUserId would otherwise

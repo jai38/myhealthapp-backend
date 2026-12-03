@@ -14,6 +14,7 @@ import {
   type ProfileView,
   type RefreshRow,
 } from './store.js';
+import { runTransaction } from '../persistence/database.js';
 
 const FINAL_DELIVERY: OtpDelivery[] = ['DELIVERED', 'WHATSAPP_UNAVAILABLE', 'FAILED'];
 
@@ -162,7 +163,7 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
     if (existing) return { user: existing, created: false };
     try {
       // User, patient and the owner's access row in one transaction: a user never exists without access.
-      const created = await this.prisma.$transaction(async (tx) => {
+      const created = await runTransaction(this.prisma, async (tx) => {
         const user = await tx.user.create({
           data: {
             phoneE164,
@@ -271,7 +272,7 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
 
   async revokeDevice(userId: string, deviceId: string, now: Date): Promise<boolean> {
     if (!isUuid(deviceId)) return false;
-    return this.prisma.$transaction(async (tx) => {
+    return runTransaction(this.prisma, async (tx) => {
       const updated = await tx.device.updateMany({ where: { id: deviceId, userId, revokedAt: null }, data: { revokedAt: now } });
       if (updated.count !== 1) return false;
       await tx.refreshToken.updateMany({ where: { deviceId, revokedAt: null }, data: { revokedAt: now } });

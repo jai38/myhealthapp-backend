@@ -1,5 +1,6 @@
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import type { PrismaClient } from '@prisma/client';
+import { runAsPatient } from '../persistence/patient-context.js';
 
 /**
  * The single access guard (Phase 6 task 2). Every patient-data route passes through
@@ -68,6 +69,8 @@ export function requirePatientAccess(repo: PatientAccessRepository): RequestHand
       next(err);
       return;
     }
-    next();
+    // Everything after the guard runs scoped to this patient: Postgres row-level security then
+    // returns only this patient's rows, even if a query forgets its patient filter (task 3).
+    runAsPatient(ctx.patientProfileId, () => next());
   };
 }

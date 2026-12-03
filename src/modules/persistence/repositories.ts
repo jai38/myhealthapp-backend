@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { PrismaClient } from '@prisma/client';
-import { getPrismaClient } from './database.js';
+import { getPrismaClient, runTransaction } from './database.js';
 
 export type DocumentStatus =
   | 'UPLOADED'
@@ -472,7 +472,7 @@ export class PrismaUploadIntentRepository implements UploadIntentRepository {
     const now = new Date();
     const leaseCutoff = new Date(now.getTime() - leaseTimeoutMs);
 
-    return this.prisma.$transaction(async (tx) => {
+    return runTransaction(this.prisma, async (tx) => {
       const existing = await tx.uploadIntent.findUnique({
         where: { storageKey },
       });
@@ -958,7 +958,7 @@ export class PrismaPrescriptionRepository implements PrescriptionRepository {
     const now = new Date();
 
     // STRICT ATOMIC TRANSACTION IN POSTGRESQL
-    return this.prisma.$transaction(async (tx) => {
+    return runTransaction(this.prisma, async (tx) => {
       // 1. Lock and verify extraction job
       const job = await tx.extractionJob.findUnique({
         where: { id: input.jobId },
