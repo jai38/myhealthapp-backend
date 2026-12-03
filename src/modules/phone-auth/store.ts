@@ -3,6 +3,7 @@ import { PHONE_AUTH_LIMITS } from './limits.js';
 
 export type OtpDelivery = 'PENDING' | 'SENT' | 'DELIVERED' | 'WHATSAPP_UNAVAILABLE' | 'FAILED';
 export type ConsentKind = 'TERMS' | 'HEALTH_DATA';
+export type OtpPurpose = 'SIGN_IN' | 'PHONE_CHANGE';
 
 export interface OtpRequestRow {
   id: string;
@@ -11,7 +12,11 @@ export interface OtpRequestRow {
   codeHmac: string;
   installIdHmac: string;
   ipHmac: string;
-  termsVersion: string;
+  /** SIGN_IN only. */
+  termsVersion: string | null;
+  purpose: OtpPurpose;
+  /** PHONE_CHANGE only: the account moving to this number. */
+  userId: string | null;
   expiresAt: Date;
   attempts: number;
   consumedAt: Date | null;
@@ -92,7 +97,11 @@ export type CountKey = { phoneHmac: string } | { installIdHmac: string } | { ipH
  */
 export interface PhoneAuthStore {
   // Codes
-  createOtpRequest(row: Omit<OtpRequestRow, 'id' | 'createdAt' | 'attempts' | 'consumedAt' | 'cancelledAt' | 'delivery' | 'providerMessageId'>, now: Date): Promise<OtpRequestRow>;
+  createOtpRequest(
+    row: Omit<OtpRequestRow, 'id' | 'createdAt' | 'attempts' | 'consumedAt' | 'cancelledAt' | 'delivery' | 'providerMessageId' | 'purpose' | 'userId'> &
+      Partial<Pick<OtpRequestRow, 'purpose' | 'userId'>>,
+    now: Date,
+  ): Promise<OtpRequestRow>;
   cancelOpenOtpRequests(phoneHmac: string, now: Date): Promise<void>;
   countOtpRequests(key: CountKey, since: Date): Promise<number>;
   /** Creation times of this number's requests since `since`, oldest first. */
@@ -119,6 +128,12 @@ export interface PhoneAuthStore {
   /** Creates the user and an empty profile; returns the existing user if the number won a race. */
   createPhoneUser(phoneE164: string, now: Date): Promise<{ user: PhoneUserRow; created: boolean }>;
   touchUser(userId: string, now: Date): Promise<void>;
+  /**
+   * Change of number, all or nothing in one transaction: the account moves to the new verified
+   * number, every other device is revoked with its refresh tokens, and a PHONE_CHANGED audit row
+   * (ids only) is written. 'taken' (and nothing changed) when another account has the number.
+   */
+  changePhone(userId: string, phoneE164: string, keepDeviceId: string, now: Date): Promise<{ status: 'taken' } | { status: 'ok'; signedOut: number }>;
   setRecoveryCode(userId: string, hmac: string | null, now: Date): Promise<void>;
   /** Clears the recovery code only if it is still the one given; true for the caller that cleared it. */
   consumeRecoveryCode(userId: string, hmac: string): Promise<boolean>;
@@ -173,6 +188,8 @@ export class InMemoryPhoneAuthStore implements PhoneAuthStore {
 
   async createOtpRequest(row: Parameters<PhoneAuthStore['createOtpRequest']>[0], now: Date): Promise<OtpRequestRow> {
     const full: OtpRequestRow = {
+      purpose: 'SIGN_IN',
+      userId: null,
       ...row,
       id: crypto.randomUUID(),
       createdAt: now,
@@ -294,6 +311,22 @@ export class InMemoryPhoneAuthStore implements PhoneAuthStore {
   async touchUser(userId: string, now: Date): Promise<void> {
     const u = this.users.get(userId);
     if (u) u.lastActiveAt = now;
+  }
+
+  async changePhone(userId: string, phoneE164: string, keepDeviceId: string, now: Date): Promise<{ status: 'taken' } | { status: 'ok'; signedOut: number }> {
+    if ([...this.users.values()].some((u) => u.phoneE164 === phoneE164 && u.id !== userId)) return { status: 'taken' };
+    const u = this.users.get(userId);
+    if (u) u.phoneE164 = phoneE164;
+    let n = 0;
+    for (const d of this.devices.values()) {
+      if (d.userId === userId && d.id !== keepDeviceId && !d.revokedAt) {
+        d.revokedAt = now;
+        n++;
+        for (const t of this.refreshTokens.values()) if (t.deviceId === d.id && !t.revokedAt) t.revokedAt = now;
+      }
+    }
+    this.auditEvents.push({ userId, action: 'PHONE_CHANGED', resourceType: 'USER', resourceId: userId, createdAt: now });
+    return { status: 'ok', signedOut: n };
   }
 
   async setRecoveryCode(userId: string, hmac: string | null, now: Date): Promise<void> {

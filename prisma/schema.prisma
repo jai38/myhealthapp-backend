@@ -60,6 +60,12 @@ enum AllergySeverity {
   NOT_SURE
 }
 
+/// What a code is for. A code only works for its own purpose.
+enum OtpPurpose {
+  SIGN_IN
+  PHONE_CHANGE
+}
+
 enum ConsentKind {
   TERMS
   HEALTH_DATA
@@ -477,7 +483,11 @@ model OtpRequest {
   codeHmac          String      @map("code_hmac")
   installIdHmac     String      @map("install_id_hmac")
   ipHmac            String      @map("ip_hmac")
-  termsVersion      String      @map("terms_version")
+  /// SIGN_IN codes record the terms version from S01; PHONE_CHANGE codes have none.
+  termsVersion      String?     @map("terms_version")
+  purpose           OtpPurpose  @default(SIGN_IN)
+  /// PHONE_CHANGE only: the signed-in account asking to move to this number.
+  userId            String?     @map("user_id") @db.Uuid
   expiresAt         DateTime    @map("expires_at")
   /// Tries used on this code, counted before the compare, so parallel guesses can't exceed the limit.
   attempts          Int         @default(0)

@@ -27,6 +27,13 @@ const VerifySchema = z.object({
   device: DeviceSchema,
 });
 
+const PhoneChangeRequestSchema = z.object({ newPhone: z.string().max(32), installId: uuid });
+const PhoneChangeConfirmSchema = z.object({
+  requestId: uuid,
+  code: z.string().regex(/^\d{6}$/, 'code must be 6 digits'),
+  recoveryCode: z.string().min(1).max(64).optional(),
+});
+
 const SecondFactorSchema = z.object({
   secondFactorToken: z.string().min(1).max(200),
   recoveryCode: z.string().min(1).max(64),
@@ -249,6 +256,70 @@ export function createPhoneAccountRouter(
         return;
       }
       res.status(200).json({ data: { revoked: true } });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Change of phone number (Phase 6 task 7): a code to the new number, then confirm with it.
+  router.post('/phone-change/request', authMiddleware, phoneOnly, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = PhoneChangeRequestSchema.safeParse(req.body);
+      if (!parsed.success) return validationError(res, parsed.error);
+      const result = await service.requestPhoneChange({ userId: req.authContext!.userId, newPhone: parsed.data.newPhone, installId: parsed.data.installId, ip: clientIp(req) });
+      if (result.ok) {
+        res.status(200).json({
+          data: { requestId: result.requestId, codeLength: L.codeLength, expiresInSeconds: L.codeTtlSeconds, resendAfterSeconds: L.resendAfterSeconds, channel: 'WHATSAPP' },
+        });
+        return;
+      }
+      if (result.error === 'SAME_NUMBER') {
+        res.status(400).json({ error: { code: 'SAME_NUMBER', message: 'That is already your number' } });
+        return;
+      }
+      if (result.error === 'INVALID_PHONE') {
+        res.status(400).json({ error: { code: 'INVALID_PHONE', message: 'Enter a 10-digit Indian mobile number' } });
+        return;
+      }
+      if (result.error === 'OTP_UNAVAILABLE') {
+        res.status(503).json({ error: { code: 'OTP_UNAVAILABLE', message: 'Sign-in codes are not available yet' } });
+        return;
+      }
+      res.setHeader('Retry-After', String(result.retryAfterSeconds));
+      res.status(429).json({
+        error: { code: 'RATE_LIMITED', message: 'Too many codes. Try again later.', details: { reason: result.reason, retryAfterSeconds: result.retryAfterSeconds } },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/phone-change/confirm', authMiddleware, phoneOnly, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = PhoneChangeConfirmSchema.safeParse(req.body);
+      if (!parsed.success) return validationError(res, parsed.error);
+      const ctx = req.authContext!;
+      const result = await service.confirmPhoneChange({ userId: ctx.userId, deviceId: ctx.deviceId!, ...parsed.data });
+      if (result.ok) {
+        res.status(200).json({ data: { phone: result.phone, otherDevicesSignedOut: result.otherDevicesSignedOut } });
+        return;
+      }
+      if (result.error === 'WRONG_CODE' || result.error === 'WRONG_RECOVERY_CODE') {
+        res.status(400).json({
+          error: { code: result.error, message: result.error === 'WRONG_CODE' ? 'That code is not right' : 'That recovery code doesn’t match', details: { attemptsLeft: result.attemptsLeft } },
+        });
+        return;
+      }
+      if (result.error === 'LOCKED') {
+        res.setHeader('Retry-After', String(result.retryAfterSeconds));
+        res.status(429).json({ error: { code: 'LOCKED', message: 'Too many tries. Ask for a new code.', details: { retryAfterSeconds: result.retryAfterSeconds } } });
+        return;
+      }
+      if (result.error === 'PHONE_IN_USE') {
+        res.status(409).json({ error: { code: 'PHONE_IN_USE', message: 'Another account uses this number' } });
+        return;
+      }
+      res.status(410).json({ error: { code: 'CODE_EXPIRED', message: 'This code has expired. Ask for a new one.' } });
     } catch (err) {
       next(err);
     }

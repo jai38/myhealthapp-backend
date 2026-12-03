@@ -125,6 +125,18 @@ export class PhoneAuthService {
   async requestCode(input: { phone: unknown; installId: string; ip: string; termsVersion: string }): Promise<RequestCodeResult> {
     const phoneE164 = normalizeIndianMobile(input.phone);
     if (!phoneE164) return { ok: false, error: 'INVALID_PHONE' };
+    return this.issueCode(phoneE164, input, { purpose: 'SIGN_IN', termsVersion: input.termsVersion, userId: null });
+  }
+
+  /**
+   * Sends a code to a number, under every limit (by the number's keyed hash, install, IP, daily cap).
+   * The number is never looked up here, so the reply is the same for known and unknown numbers.
+   */
+  private async issueCode(
+    phoneE164: string,
+    input: { installId: string; ip: string },
+    meta: { purpose: 'SIGN_IN' | 'PHONE_CHANGE'; termsVersion: string | null; userId: string | null },
+  ): Promise<RequestCodeResult> {
     if (!this.opts.sender.enabled) return { ok: false, error: 'OTP_UNAVAILABLE' };
 
     const now = this.now();
@@ -149,7 +161,9 @@ export class PhoneAuthService {
         codeHmac: this.hasher.hash('code', code),
         installIdHmac,
         ipHmac,
-        termsVersion: input.termsVersion,
+        termsVersion: meta.termsVersion,
+        purpose: meta.purpose,
+        userId: meta.userId,
         expiresAt: new Date(now.getTime() + L.codeTtlSeconds * 1000),
       },
       now,
@@ -273,7 +287,8 @@ export class PhoneAuthService {
     const { store } = this.opts;
     const now = this.now();
     const row = await store.getOtpRequest(input.requestId);
-    if (!row || row.consumedAt || row.cancelledAt || row.expiresAt.getTime() <= now.getTime()) {
+    // A phone-change code never signs anyone in.
+    if (!row || row.purpose !== 'SIGN_IN' || row.consumedAt || row.cancelledAt || row.expiresAt.getTime() <= now.getTime()) {
       return { ok: false, error: 'CODE_EXPIRED' };
     }
     const locked = async (): Promise<VerifyCodeResult> => ({
@@ -304,7 +319,7 @@ export class PhoneAuthService {
 
     // Terms were accepted on S01, before the code was sent. Record each new version once.
     const terms = await store.latestConsent(user.id, 'TERMS');
-    if (!terms || terms.version !== row.termsVersion) await store.addConsent(user.id, 'TERMS', row.termsVersion, now);
+    if (row.termsVersion && (!terms || terms.version !== row.termsVersion)) await store.addConsent(user.id, 'TERMS', row.termsVersion, now);
 
     if (created) {
       await store.audit(user.id, 'USER_SIGNED_UP', 'USER', user.id);
@@ -508,6 +523,79 @@ export class PhoneAuthService {
       throw new Error('Invalid or expired session token');
     }
     return { userId: user.id, patientProfileId: user.patientProfileId, deviceId: device.id, profileComplete: user.profileCompletedAt !== null };
+  }
+
+  // -------------------------------------------------------------------------
+  // Change of phone number (Phase 6 task 7, decision R3)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Sends a code to the new number, for the signed-in account only. Same limits as sign-in, keyed
+   * on the new number. It doesn't say whether another account has the number: that only shows at
+   * confirm, to someone who proved they hold it.
+   */
+  async requestPhoneChange(input: { userId: string; newPhone: unknown; installId: string; ip: string }): Promise<RequestCodeResult | { ok: false; error: 'SAME_NUMBER' }> {
+    const phoneE164 = normalizeIndianMobile(input.newPhone);
+    if (!phoneE164) return { ok: false, error: 'INVALID_PHONE' };
+    const user = await this.opts.store.getUser(input.userId);
+    if (!user) return { ok: false, error: 'INVALID_PHONE' };
+    if (user.phoneE164 === phoneE164) return { ok: false, error: 'SAME_NUMBER' };
+    return this.issueCode(phoneE164, input, { purpose: 'PHONE_CHANGE', termsVersion: null, userId: input.userId });
+  }
+
+  /**
+   * Moves the account to the new number: the code sent to it, plus the recovery code when the
+   * account has one (R3). Each try, right or wrong, uses one of the code's 3 tries, so the recovery
+   * code can't be guessed either. On success every other device is signed out.
+   */
+  async confirmPhoneChange(input: {
+    userId: string;
+    deviceId: string;
+    requestId: string;
+    code: string;
+    recoveryCode?: string;
+  }): Promise<
+    | { ok: true; phone: string; otherDevicesSignedOut: number }
+    | { ok: false; error: 'CODE_EXPIRED' | 'PHONE_IN_USE' }
+    | { ok: false; error: 'WRONG_CODE' | 'WRONG_RECOVERY_CODE'; attemptsLeft: number }
+    | { ok: false; error: 'LOCKED'; retryAfterSeconds: number }
+  > {
+    const { store } = this.opts;
+    const now = this.now();
+    const row = await store.getOtpRequest(input.requestId);
+    // Someone else's change request, or a sign-in code, is "expired": nothing to learn from it.
+    if (
+      !row || row.purpose !== 'PHONE_CHANGE' || row.userId !== input.userId ||
+      row.consumedAt || row.cancelledAt || row.expiresAt.getTime() <= now.getTime()
+    ) {
+      return { ok: false, error: 'CODE_EXPIRED' };
+    }
+    const locked = async () => ({ ok: false as const, error: 'LOCKED' as const, retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now) });
+    if (row.attempts >= L.maxAttemptsPerCode) return locked();
+    const attempts = await store.reserveAttempt(row.id, now);
+    if (attempts === null) {
+      const fresh = await store.getOtpRequest(row.id);
+      return fresh && !fresh.consumedAt && !fresh.cancelledAt && fresh.attempts >= L.maxAttemptsPerCode ? locked() : { ok: false, error: 'CODE_EXPIRED' };
+    }
+
+    const user = await store.getUser(input.userId);
+    if (!user) return { ok: false, error: 'CODE_EXPIRED' };
+    const codeOk = this.hasher.matches('code', input.code, row.codeHmac);
+    const normalized = input.recoveryCode ? normalizeRecoveryCode(input.recoveryCode) : null;
+    const recoveryOk = !user.recoveryCodeHmac || Boolean(normalized && this.hasher.matches('recovery', normalized, user.recoveryCodeHmac));
+    if (!codeOk || !recoveryOk) {
+      if (attempts >= L.maxAttemptsPerCode) {
+        await store.audit(user.id, 'PHONE_CHANGE_LOCKED', 'USER', user.id);
+        return locked();
+      }
+      return { ok: false, error: codeOk ? 'WRONG_RECOVERY_CODE' : 'WRONG_CODE', attemptsLeft: L.maxAttemptsPerCode - attempts };
+    }
+
+    if (!(await store.consumeOtpRequest(row.id, now))) return { ok: false, error: 'CODE_EXPIRED' };
+    // One transaction: the number, the other devices' sign-out and the audit row (review M3).
+    const changed = await store.changePhone(user.id, row.phoneE164, input.deviceId, now);
+    if (changed.status === 'taken') return { ok: false, error: 'PHONE_IN_USE' };
+    return { ok: true, phone: row.phoneE164, otherDevicesSignedOut: changed.signedOut };
   }
 
   // -------------------------------------------------------------------------

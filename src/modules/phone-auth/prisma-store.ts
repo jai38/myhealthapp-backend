@@ -191,6 +191,27 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
     await this.prisma.user.updateMany({ where: { id: userId }, data: { lastActiveAt: now } });
   }
 
+  async changePhone(userId: string, phoneE164: string, keepDeviceId: string, now: Date): Promise<{ status: 'taken' } | { status: 'ok'; signedOut: number }> {
+    try {
+      const signedOut = await runTransaction(this.prisma, async (tx) => {
+        await tx.user.update({ where: { id: userId }, data: { phoneE164, phoneVerifiedAt: now } });
+        const others = await tx.device.findMany({ where: { userId, revokedAt: null, NOT: { id: keepDeviceId } }, select: { id: true } });
+        const ids = others.map((d) => d.id);
+        if (ids.length > 0) {
+          await tx.device.updateMany({ where: { id: { in: ids } }, data: { revokedAt: now } });
+          await tx.refreshToken.updateMany({ where: { deviceId: { in: ids }, revokedAt: null }, data: { revokedAt: now } });
+        }
+        await tx.auditEvent.create({ data: { userId, action: 'PHONE_CHANGED', resourceType: 'USER', resourceId: userId } });
+        return ids.length;
+      });
+      return { status: 'ok', signedOut };
+    } catch (err) {
+      // The unique number belongs to someone else: the whole transaction rolled back.
+      if (isUniqueViolation(err)) return { status: 'taken' };
+      throw err;
+    }
+  }
+
   async setRecoveryCode(userId: string, hmac: string | null, now: Date): Promise<void> {
     await this.prisma.user.update({
       where: { id: userId },
