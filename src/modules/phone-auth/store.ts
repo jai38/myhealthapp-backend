@@ -128,10 +128,12 @@ export interface PhoneAuthStore {
   /** Creates the user and an empty profile; returns the existing user if the number won a race. */
   createPhoneUser(phoneE164: string, now: Date): Promise<{ user: PhoneUserRow; created: boolean }>;
   touchUser(userId: string, now: Date): Promise<void>;
-  /** Moves the account to a new verified number. 'taken' when another account has it. */
-  updateUserPhone(userId: string, phoneE164: string, now: Date): Promise<'ok' | 'taken'>;
-  /** Revokes every device of the user except one, with their refresh tokens. */
-  revokeOtherDevices(userId: string, keepDeviceId: string, now: Date): Promise<number>;
+  /**
+   * Change of number, all or nothing in one transaction: the account moves to the new verified
+   * number, every other device is revoked with its refresh tokens, and a PHONE_CHANGED audit row
+   * (ids only) is written. 'taken' (and nothing changed) when another account has the number.
+   */
+  changePhone(userId: string, phoneE164: string, keepDeviceId: string, now: Date): Promise<{ status: 'taken' } | { status: 'ok'; signedOut: number }>;
   setRecoveryCode(userId: string, hmac: string | null, now: Date): Promise<void>;
   /** Clears the recovery code only if it is still the one given; true for the caller that cleared it. */
   consumeRecoveryCode(userId: string, hmac: string): Promise<boolean>;
@@ -311,14 +313,10 @@ export class InMemoryPhoneAuthStore implements PhoneAuthStore {
     if (u) u.lastActiveAt = now;
   }
 
-  async updateUserPhone(userId: string, phoneE164: string, _now: Date): Promise<'ok' | 'taken'> {
-    if ([...this.users.values()].some((u) => u.phoneE164 === phoneE164 && u.id !== userId)) return 'taken';
+  async changePhone(userId: string, phoneE164: string, keepDeviceId: string, now: Date): Promise<{ status: 'taken' } | { status: 'ok'; signedOut: number }> {
+    if ([...this.users.values()].some((u) => u.phoneE164 === phoneE164 && u.id !== userId)) return { status: 'taken' };
     const u = this.users.get(userId);
     if (u) u.phoneE164 = phoneE164;
-    return 'ok';
-  }
-
-  async revokeOtherDevices(userId: string, keepDeviceId: string, now: Date): Promise<number> {
     let n = 0;
     for (const d of this.devices.values()) {
       if (d.userId === userId && d.id !== keepDeviceId && !d.revokedAt) {
@@ -327,7 +325,8 @@ export class InMemoryPhoneAuthStore implements PhoneAuthStore {
         for (const t of this.refreshTokens.values()) if (t.deviceId === d.id && !t.revokedAt) t.revokedAt = now;
       }
     }
-    return n;
+    this.auditEvents.push({ userId, action: 'PHONE_CHANGED', resourceType: 'USER', resourceId: userId, createdAt: now });
+    return { status: 'ok', signedOut: n };
   }
 
   async setRecoveryCode(userId: string, hmac: string | null, now: Date): Promise<void> {

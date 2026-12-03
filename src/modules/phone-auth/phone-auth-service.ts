@@ -592,10 +592,10 @@ export class PhoneAuthService {
     }
 
     if (!(await store.consumeOtpRequest(row.id, now))) return { ok: false, error: 'CODE_EXPIRED' };
-    if ((await store.updateUserPhone(user.id, row.phoneE164, now)) === 'taken') return { ok: false, error: 'PHONE_IN_USE' };
-    const signedOut = await store.revokeOtherDevices(user.id, input.deviceId, now);
-    await store.audit(user.id, 'PHONE_CHANGED', 'USER', user.id);
-    return { ok: true, phone: row.phoneE164, otherDevicesSignedOut: signedOut };
+    // One transaction: the number, the other devices' sign-out and the audit row (review M3).
+    const changed = await store.changePhone(user.id, row.phoneE164, input.deviceId, now);
+    if (changed.status === 'taken') return { ok: false, error: 'PHONE_IN_USE' };
+    return { ok: true, phone: row.phoneE164, otherDevicesSignedOut: changed.signedOut };
   }
 
   // -------------------------------------------------------------------------

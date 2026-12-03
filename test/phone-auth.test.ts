@@ -715,6 +715,17 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       expect(c.body.error.code).toBe('PHONE_IN_USE');
     });
 
+    it('a refused change (number in use) changes nothing: no sign-outs, no audit row', async () => {
+      const here = await signIn(w, NUMBER, device());
+      const otherDevice = await signIn(w, NUMBER, device());
+      await signIn(w, OTHER, device());
+      const r = await ask(here.accessToken, OTHER);
+      const c = await confirm(here.accessToken, { requestId: r.body.data.requestId, code: w.sender.lastCodeFor('+919876500002') });
+      expect(c.status).toBe(409);
+      expect((await request(w.app).get(`${API}/auth/me`).set(auth(otherDevice.accessToken))).status).toBe(200);
+      expect(w.store.auditEvents.map((e) => e.action)).not.toContain('PHONE_CHANGED');
+    });
+
     it('uses the same limits as sign-in, keyed on the new number', async () => {
       const s = await signIn(w, NUMBER, device());
       expect((await ask(s.accessToken)).status).toBe(200);

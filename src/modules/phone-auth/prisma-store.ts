@@ -191,25 +191,25 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
     await this.prisma.user.updateMany({ where: { id: userId }, data: { lastActiveAt: now } });
   }
 
-  async updateUserPhone(userId: string, phoneE164: string, now: Date): Promise<'ok' | 'taken'> {
+  async changePhone(userId: string, phoneE164: string, keepDeviceId: string, now: Date): Promise<{ status: 'taken' } | { status: 'ok'; signedOut: number }> {
     try {
-      await this.prisma.user.update({ where: { id: userId }, data: { phoneE164, phoneVerifiedAt: now } });
-      return 'ok';
+      const signedOut = await runTransaction(this.prisma, async (tx) => {
+        await tx.user.update({ where: { id: userId }, data: { phoneE164, phoneVerifiedAt: now } });
+        const others = await tx.device.findMany({ where: { userId, revokedAt: null, NOT: { id: keepDeviceId } }, select: { id: true } });
+        const ids = others.map((d) => d.id);
+        if (ids.length > 0) {
+          await tx.device.updateMany({ where: { id: { in: ids } }, data: { revokedAt: now } });
+          await tx.refreshToken.updateMany({ where: { deviceId: { in: ids }, revokedAt: null }, data: { revokedAt: now } });
+        }
+        await tx.auditEvent.create({ data: { userId, action: 'PHONE_CHANGED', resourceType: 'USER', resourceId: userId } });
+        return ids.length;
+      });
+      return { status: 'ok', signedOut };
     } catch (err) {
-      if (isUniqueViolation(err)) return 'taken';
+      // The unique number belongs to someone else: the whole transaction rolled back.
+      if (isUniqueViolation(err)) return { status: 'taken' };
       throw err;
     }
-  }
-
-  async revokeOtherDevices(userId: string, keepDeviceId: string, now: Date): Promise<number> {
-    return runTransaction(this.prisma, async (tx) => {
-      const others = await tx.device.findMany({ where: { userId, revokedAt: null, NOT: { id: keepDeviceId } }, select: { id: true } });
-      const ids = others.map((d) => d.id);
-      if (ids.length === 0) return 0;
-      await tx.device.updateMany({ where: { id: { in: ids } }, data: { revokedAt: now } });
-      await tx.refreshToken.updateMany({ where: { deviceId: { in: ids }, revokedAt: null }, data: { revokedAt: now } });
-      return ids.length;
-    });
   }
 
   async setRecoveryCode(userId: string, hmac: string | null, now: Date): Promise<void> {
