@@ -81,6 +81,8 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`GET ${API}/auth/devices`]: { kind: 'self' },
   [`DELETE ${API}/auth/devices/:deviceId`]: { kind: 'self', params: { deviceId: 'patientProfileId' } },
   [`POST ${API}/auth/recovery-code`]: { kind: 'self' },
+  [`POST ${API}/auth/phone-change/request`]: { kind: 'self' },
+  [`POST ${API}/auth/phone-change/confirm`]: { kind: 'self' },
   [`GET ${API}/auth/account`]: { kind: 'self' },
   [`PUT ${API}/auth/account`]: { kind: 'self' },
   [`DELETE ${API}/auth/account`]: { kind: 'self' },

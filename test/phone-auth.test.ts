@@ -632,6 +632,103 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
     });
   });
 
+  describe('change of phone number (Phase 6 task 7, R3)', () => {
+    const NEW = '9876500009';
+    const NEW_E164 = '+919876500009';
+    const auth = (t: string) => ({ Authorization: `Bearer ${t}` });
+    const ask = (t: string, newPhone = NEW) =>
+      request(w.app).post(`${API}/auth/phone-change/request`).set(auth(t)).send({ newPhone, installId: crypto.randomUUID() });
+    const confirm = (t: string, body: object) => request(w.app).post(`${API}/auth/phone-change/confirm`).set(auth(t)).send(body);
+
+    it('moves the account to the new number with its code, and signs out every other device', async () => {
+      const here = await signIn(w, NUMBER, device(undefined, 'This phone'));
+      const other = await signIn(w, NUMBER, device(undefined, 'Old phone'));
+      const r = await ask(here.accessToken);
+      expect(r.status).toBe(200);
+      expect(w.sender.lastCodeFor(NEW_E164)).toMatch(/^\d{6}$/);
+      const c = await confirm(here.accessToken, { requestId: r.body.data.requestId, code: w.sender.lastCodeFor(NEW_E164) });
+      expect(c.status).toBe(200);
+      expect(c.body.data).toEqual({ phone: NEW_E164, otherDevicesSignedOut: 1 });
+      // This device stays signed in; the other one is out at once.
+      expect((await request(w.app).get(`${API}/auth/me`).set(auth(here.accessToken))).body.data.phone).toBe(NEW_E164);
+      expect((await request(w.app).get(`${API}/auth/me`).set(auth(other.accessToken))).status).toBe(401);
+      expect((await request(w.app).post(`${API}/auth/refresh`).send({ refreshToken: other.refreshToken })).status).toBe(401);
+      // The old number no longer reaches the account; the new one does.
+      const viaOld = await signIn(w, NUMBER, device());
+      expect(viaOld.isNewUser).toBe(true);
+      expect(w.store.auditEvents.map((e) => e.action)).toContain('PHONE_CHANGED');
+    });
+
+    it('needs the recovery code too when the account has one', async () => {
+      const s = await signIn(w, NUMBER, device());
+      const rc = (await request(w.app).post(`${API}/auth/recovery-code`).set(auth(s.accessToken))).body.data.recoveryCode;
+      const r = await ask(s.accessToken);
+      const code = w.sender.lastCodeFor(NEW_E164);
+      const without = await confirm(s.accessToken, { requestId: r.body.data.requestId, code });
+      expect(without.status).toBe(400);
+      expect(without.body.error).toMatchObject({ code: 'WRONG_RECOVERY_CODE', details: { attemptsLeft: 2 } });
+      const wrong = await confirm(s.accessToken, { requestId: r.body.data.requestId, code, recoveryCode: 'AAAA-BBBB-CCCC-DDDD' });
+      expect(wrong.body.error.details.attemptsLeft).toBe(1);
+      const ok = await confirm(s.accessToken, { requestId: r.body.data.requestId, code, recoveryCode: rc });
+      expect(ok.status).toBe(200);
+    });
+
+    it('three wrong tries lock the code; a wrong code keeps the old number', async () => {
+      const s = await signIn(w, NUMBER, device());
+      const r = await ask(s.accessToken);
+      const right = w.sender.lastCodeFor(NEW_E164)!;
+      const wrong = right === '000000' ? '111111' : '000000';
+      for (let i = 0; i < 2; i++) expect((await confirm(s.accessToken, { requestId: r.body.data.requestId, code: wrong })).status).toBe(400);
+      expect((await confirm(s.accessToken, { requestId: r.body.data.requestId, code: wrong })).status).toBe(429);
+      expect((await confirm(s.accessToken, { requestId: r.body.data.requestId, code: right })).status).toBe(429);
+      expect((await request(w.app).get(`${API}/auth/me`).set(auth(s.accessToken))).body.data.phone).toBe(E164);
+    });
+
+    it("can't be confirmed by another account, or with a sign-in code (takeover attempts)", async () => {
+      const victim = await signIn(w, NUMBER, device());
+      const attacker = await signIn(w, OTHER, device());
+      // The attacker asks to move onto a number, then tries to use the victim's request.
+      const victimReq = await ask(victim.accessToken);
+      const code = w.sender.lastCodeFor(NEW_E164);
+      const stolen = await confirm(attacker.accessToken, { requestId: victimReq.body.data.requestId, code });
+      expect(stolen.status).toBe(410);
+      // A sign-in code for the new number can't confirm a change, and a change code can't sign in.
+      advance(w, 31);
+      const signInReq = await requestCode(w, NEW);
+      const signInCode = w.sender.lastCodeFor(NEW_E164)!;
+      expect((await confirm(victim.accessToken, { requestId: signInReq.body.data.requestId, code: signInCode })).status).toBe(410);
+      advance(w, 31);
+      const changeReq = await ask(victim.accessToken);
+      const changeCode = w.sender.lastCodeFor(NEW_E164)!;
+      expect((await verify(w, changeReq.body.data.requestId, changeCode)).status).toBe(410);
+      expect((await request(w.app).get(`${API}/auth/me`).set(auth(victim.accessToken))).body.data.phone).toBe(E164);
+    });
+
+    it('refuses the same number, and a number another account already has (after proving it)', async () => {
+      const a = await signIn(w, NUMBER, device());
+      await signIn(w, OTHER, device());
+      expect((await ask(a.accessToken, NUMBER)).body.error.code).toBe('SAME_NUMBER');
+      const r = await ask(a.accessToken, OTHER);
+      expect(r.status).toBe(200);
+      const c = await confirm(a.accessToken, { requestId: r.body.data.requestId, code: w.sender.lastCodeFor('+919876500002') });
+      expect(c.status).toBe(409);
+      expect(c.body.error.code).toBe('PHONE_IN_USE');
+    });
+
+    it('uses the same limits as sign-in, keyed on the new number', async () => {
+      const s = await signIn(w, NUMBER, device());
+      expect((await ask(s.accessToken)).status).toBe(200);
+      const soon = await ask(s.accessToken);
+      expect(soon.status).toBe(429);
+      expect(soon.body.error.details.reason).toBe('RESEND_TOO_SOON');
+    });
+
+    it('is for phone sessions only', async () => {
+      const res = await request(w.app).post(`${API}/auth/phone-change/request`).set('Authorization', 'Bearer mock-access-jwt-userA').send({ newPhone: NEW, installId: crypto.randomUUID() });
+      expect(res.status).toBe(404);
+    });
+  });
+
   describe('delivery and the Meta webhook', () => {
     const APP_SECRET = 'test-app-secret';
     function hookApp() {
