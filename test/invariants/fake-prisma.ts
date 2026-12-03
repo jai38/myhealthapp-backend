@@ -19,6 +19,7 @@ export function createFakePrisma() {
     passwordResetToken: [],
     refreshToken: [],
     auditEvent: [],
+    patientAccess: [],
   };
 
   const matches = (row: Row, where: Row): boolean =>
@@ -78,6 +79,7 @@ export function createFakePrisma() {
     passwordResetToken: delegate('passwordResetToken'),
     refreshToken: delegate('refreshToken'),
     auditEvent: delegate('auditEvent'),
+    patientAccess: delegate('patientAccess'),
     $transaction: async (fn: (tx: any) => Promise<any>) => {
       const snapshot = new Map<string, Row[]>();
       for (const [k, v] of Object.entries(tables)) snapshot.set(k, v.map((r) => ({ ...r })));

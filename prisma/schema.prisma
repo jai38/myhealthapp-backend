@@ -23,6 +23,11 @@ enum OtpDelivery {
   FAILED
 }
 
+/// What an account may do with a patient's records. OWNER only for now; family roles come later.
+enum PatientAccessRole {
+  OWNER
+}
+
 enum ConsentKind {
   TERMS
   HEALTH_DATA
@@ -122,6 +127,7 @@ model User {
   refreshTokens           RefreshToken[]
   devices                 Device[]
   consents                ConsentRecord[]
+  patientAccess           PatientAccess[]
   secondFactorChallenges  SecondFactorChallenge[]
 
   @@map("users")
@@ -145,6 +151,7 @@ model PatientProfile {
   updatedAt              DateTime  @updatedAt @map("updated_at")
 
   user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  access          PatientAccess[]
   userPreferences UserPreferences?
   documents       Document[]
   uploadIntents   UploadIntent[]
@@ -519,4 +526,24 @@ model AuditEvent {
 
   @@index([userId])
   @@map("audit_events")
+}
+
+/// Which account may reach which patient. Every data route checks this one table through the single
+/// access guard; the patient comes from the verified token, never the client (rules 3 and 4).
+/// users = accounts, patient_profiles = patients. patient_profiles.user_id stays as the account that
+/// created the patient until family access lands.
+model PatientAccess {
+  id               String            @id @default(uuid()) @db.Uuid
+  userId           String            @map("user_id") @db.Uuid
+  patientProfileId String            @map("patient_profile_id") @db.Uuid
+  role             PatientAccessRole @default(OWNER)
+  createdAt        DateTime          @default(now()) @map("created_at")
+  revokedAt        DateTime?         @map("revoked_at")
+
+  user           User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, patientProfileId])
+  @@index([patientProfileId])
+  @@map("patient_access")
 }

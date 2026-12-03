@@ -307,6 +307,31 @@ describe('Invariant: every registered route is isolated per patient', () => {
     expect(failures).toEqual([]);
   });
 
+  /**
+   * Phase 6 task 2/4: the single access guard. With User A's access to their own patient revoked,
+   * every patient-data route answers 404 to User A's valid token, so no route skips the guard.
+   */
+  it('every patient-data route goes through the access guard (revoked access is 404 everywhere)', async () => {
+    const DATA = /^\/api\/v1\/(documents|prescriptions|timeline|medications|reports|patient)\b/;
+    const dataRoutes = entries().filter(([key]) => DATA.test(key.split(' ')[1]!));
+    expect(dataRoutes.length).toBeGreaterThan(25);
+    w.access.revoke('userA', PATIENT_A);
+    const failures: string[] = [];
+    try {
+      for (const [key, policy] of dataRoutes) {
+        const [method, path] = key.split(' ');
+        const body = policy.body ? policy.body(a) : method === 'POST' ? defaultCollectionBody(path!) : undefined;
+        const res = await send(w.app, method!, fill(path!, policy, a), TOKEN_A, body);
+        if (res.status !== 404) failures.push(`${key} -> ${res.status}`);
+      }
+    } finally {
+      w.access.grant('userA', PATIENT_A);
+    }
+    expect(failures).toEqual([]);
+    // Access back: A reads their own medicine again.
+    expect((await request(w.app).get(`${API}/medications/${a.manualMedicationId}`).set('Authorization', TOKEN_A)).status).toBe(200);
+  });
+
   it("User B's failed attempts leave User A's resources untouched", async () => {
     const med = await request(w.app).get(`${API}/medications/${a.manualMedicationId}`).set('Authorization', TOKEN_A);
     expect(med.status).toBe(200);

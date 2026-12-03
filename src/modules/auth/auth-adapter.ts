@@ -208,6 +208,7 @@ export class DatabaseAuthProviderAdapter implements AuthProviderAdapter {
             isPrimaryAccountHolder: true,
           },
         });
+        await tx.patientAccess.create({ data: { userId: user.id, patientProfileId: profile.id, role: 'OWNER' } });
 
         if (this.requireEmailVerification) {
           await tx.emailVerificationToken.create({
@@ -313,8 +314,12 @@ export class DatabaseAuthProviderAdapter implements AuthProviderAdapter {
 
     let profileId = user.patientProfile?.id;
     if (!profileId) {
-      const newProfile = await this.prisma.patientProfile.create({
-        data: { userId: user.id, fullName: 'Patient Profile', isPrimaryAccountHolder: true },
+      const newProfile = await this.prisma.$transaction(async (tx) => {
+        const created = await tx.patientProfile.create({
+          data: { userId: user.id, fullName: 'Patient Profile', isPrimaryAccountHolder: true },
+        });
+        await tx.patientAccess.create({ data: { userId: user.id, patientProfileId: created.id, role: 'OWNER' } });
+        return created;
       });
       profileId = newProfile.id;
     }
