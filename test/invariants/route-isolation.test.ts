@@ -70,6 +70,13 @@ const ROUTE_POLICY: Record<string, Policy> = {
 
   // ---- authenticated, token-scoped only ----
   [`GET ${API}/auth/me`]: { kind: 'self' },
+  // Phase 6: health profile and allergies, always the token's patient.
+  [`GET ${API}/patient/health-profile`]: { kind: 'collection' },
+  [`PUT ${API}/patient/health-profile`]: { kind: 'collection', body: () => ({ bloodGroup: 'O_NEG' }) },
+  [`GET ${API}/patient/allergies/suggestions`]: { kind: 'collection', query: '?q=pen' },
+  [`POST ${API}/patient/allergies`]: { kind: 'collection', body: () => ({ allergenAsTyped: 'Testallergen B' }) },
+  [`PATCH ${API}/patient/allergies/:id`]: { kind: 'owned', params: { id: 'allergyId' }, body: () => ({ reaction: 'changed by B' }) },
+  [`DELETE ${API}/patient/allergies/:id`]: { kind: 'owned', params: { id: 'allergyId' } },
   // Phone sessions only; any other token gets 404. Cross-user cases are in test/phone-auth.test.ts.
   [`GET ${API}/auth/devices`]: { kind: 'self' },
   [`DELETE ${API}/auth/devices/:deviceId`]: { kind: 'self', params: { deviceId: 'patientProfileId' } },
@@ -291,6 +298,8 @@ describe('Invariant: every registered route is isolated per patient', () => {
       PLANTED.diagnosis,
       PLANTED.clinic,
       PLANTED.filename,
+      PLANTED.allergen,
+      PLANTED.reaction,
       'Manual-A-Med',
     ];
     const failures: string[] = [];

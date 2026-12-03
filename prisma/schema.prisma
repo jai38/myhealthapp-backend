@@ -28,6 +28,38 @@ enum PatientAccessRole {
   OWNER
 }
 
+enum BloodGroup {
+  A_POS
+  A_NEG
+  B_POS
+  B_NEG
+  AB_POS
+  AB_NEG
+  O_POS
+  O_NEG
+  /// "I don't know": counts as answered, never guessed (rule 13).
+  UNKNOWN
+}
+
+enum AllergyStatus {
+  HAS_ALLERGIES
+  NONE_KNOWN
+  NOT_SURE
+}
+
+enum AllergyCategory {
+  MEDICINE
+  FOOD
+  ENVIRONMENT
+}
+
+enum AllergySeverity {
+  MILD
+  MODERATE
+  SEVERE
+  NOT_SURE
+}
+
 enum ConsentKind {
   TERMS
   HEALTH_DATA
@@ -152,6 +184,8 @@ model PatientProfile {
 
   user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
   access          PatientAccess[]
+  healthProfile   HealthProfile?
+  allergies       Allergy[]
   userPreferences UserPreferences?
   documents       Document[]
   uploadIntents   UploadIntent[]
@@ -546,4 +580,42 @@ model PatientAccess {
   @@unique([userId, patientProfileId])
   @@index([patientProfileId])
   @@map("patient_access")
+}
+
+/// S04 answers. Height is stored in centimetres and weight in kilograms, exactly (decimal), with the
+/// unit the person typed kept for display (hard rule 6). Every field is empty until answered.
+model HealthProfile {
+  patientProfileId String         @id @map("patient_profile_id") @db.Uuid
+  heightCm         Decimal?       @map("height_cm") @db.Decimal(7, 3)
+  heightUnit       String?        @map("height_unit")
+  weightKg         Decimal?       @map("weight_kg") @db.Decimal(12, 9)
+  weightUnit       String?        @map("weight_unit")
+  bloodGroup       BloodGroup?    @map("blood_group")
+  allergyStatus    AllergyStatus? @map("allergy_status")
+  updatedAt        DateTime       @updatedAt @map("updated_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+
+  @@map("health_profiles")
+}
+
+/// One allergy, stored only: nothing warns, blocks or highlights from it until Phase 16 (hard rule 4).
+/// allergenAsTyped is exactly what the person typed; matchedName is set only when they picked a
+/// suggestion. Deleting sets deletedAt and keeps the row (hard rule 5).
+model Allergy {
+  id               String           @id @default(uuid()) @db.Uuid
+  patientProfileId String           @map("patient_profile_id") @db.Uuid
+  allergenAsTyped  String           @map("allergen_as_typed")
+  matchedName      String?          @map("matched_name")
+  category         AllergyCategory?
+  reaction         String?
+  severity         AllergySeverity?
+  createdAt        DateTime         @default(now()) @map("created_at")
+  updatedAt        DateTime         @updatedAt @map("updated_at")
+  deletedAt        DateTime?        @map("deleted_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+
+  @@index([patientProfileId, deletedAt])
+  @@map("allergies")
 }
