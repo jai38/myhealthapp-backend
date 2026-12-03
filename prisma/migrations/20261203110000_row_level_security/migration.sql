@@ -4,15 +4,17 @@
 -- trusted system code such as sign-in and background jobs (app.rls_bypass = 'on'). The policies
 -- below return and accept only that patient's rows. FORCE makes them apply to the table owner too,
 -- so the API's own database user (which owns these tables) can't skip them.
--- A connection that sets neither (migrations, the dev seed, a DBA session) is treated as system.
+--
+-- Fail closed: a connection that sets neither sees and writes no patient rows. Code that must reach
+-- every patient sets the bypass explicitly: the API's system paths, the dev seed, and any later SQL
+-- migration that reads or writes these tables (SELECT set_config('app.rls_bypass', 'on', true) first).
+-- Superusers skip RLS by Postgres design; the API refuses to start as one in production.
 
 CREATE OR REPLACE FUNCTION app_rls_allows(row_patient uuid) RETURNS boolean
 LANGUAGE sql STABLE AS $$
   SELECT
     COALESCE(current_setting('app.rls_bypass', true), '') = 'on'
-    OR COALESCE(current_setting('app.patient_id', true), '') = ''
-       AND COALESCE(current_setting('app.rls_bypass', true), '') = ''
-    OR row_patient::text = current_setting('app.patient_id', true)
+    OR row_patient::text = NULLIF(current_setting('app.patient_id', true), '')
 $$;
 
 -- Tables keyed by patient_profile_id.
