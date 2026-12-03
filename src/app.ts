@@ -10,6 +10,13 @@ import {
   type PatientAccessRepository,
 } from './modules/access/patient-access.js';
 import { PhoneAuthService } from './modules/phone-auth/phone-auth-service.js';
+import { HealthProfileService, type IdentityFacts } from './modules/health-profile/service.js';
+import {
+  InMemoryHealthProfileStore,
+  PrismaHealthProfileStore,
+  type HealthProfileStore,
+} from './modules/health-profile/store.js';
+import { createHealthProfileRouter } from './modules/health-profile/routes.js';
 import { InMemoryPhoneAuthStore, type PhoneAuthStore } from './modules/phone-auth/store.js';
 import { PrismaPhoneAuthStore } from './modules/phone-auth/prisma-store.js';
 import {
@@ -108,6 +115,8 @@ export interface AppOptions {
   whatsappSender?: WhatsAppSender;
   /** The single access guard's store (Phase 6). Tests pass a memory one to grant or revoke. */
   patientAccessRepo?: PatientAccessRepository;
+  /** S04 health profile and allergies (Phase 6). */
+  healthProfileStore?: HealthProfileStore;
 }
 
 function whatsappSenderFromEnv(): WhatsAppSender {
@@ -392,6 +401,21 @@ export const createApp = (options?: AppOptions): Express => {
     ...patientGuard,
     createReportRouter(reportService)
   );
+
+  // S04 health profile and allergies (Phase 6 tasks 5 and 6), behind the access guard.
+  const healthProfileService = new HealthProfileService(
+    options?.healthProfileStore ?? (useInMemoryDb ? new InMemoryHealthProfileStore() : new PrismaHealthProfileStore(getPrismaClient())),
+    async (userId, patientProfileId): Promise<IdentityFacts> => {
+      const phone = await phoneAuth.accountSummary(userId);
+      if (phone) {
+        const p = phone.profileComplete ? phone.profile : null;
+        return { fullName: p?.fullName ?? null, dateOfBirth: p?.dateOfBirth ?? null, gender: p?.gender ?? null, phone: phone.phone };
+      }
+      // Email accounts: the name only (no S03 date of birth or gender, and no verified phone).
+      return { fullName: (await patientProfileRepo.findFullName(patientProfileId)) ?? null, dateOfBirth: null, gender: null, phone: null };
+    },
+  );
+  app.use(`${env.API_PREFIX}/patient`, ...patientGuard, createHealthProfileRouter(healthProfileService));
 
   app.use(errorHandler);
 

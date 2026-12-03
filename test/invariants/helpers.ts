@@ -38,6 +38,8 @@ export const PLANTED = {
   instructions: 'planted-instructions-plugh',
   clinic: 'Planted Clinic of Frobnitz',
   filename: 'planted-filename-grault.pdf',
+  allergen: 'Planted-Allergen-Waldo',
+  reaction: 'planted-reaction-fred',
 } as const;
 
 export async function makePdf(label = 'Doctor Prescription Note'): Promise<Buffer> {
@@ -146,6 +148,7 @@ export interface PatientAResources {
   manualMedicationId: string;
   doseId: string;
   reportId: string;
+  allergyId: string;
 }
 
 /** Builds a full set of resources owned by Patient A. */
@@ -190,6 +193,17 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
     .send({ title: 'A report', includeTimeline: true, includeMedications: true });
   if (report.status !== 201) throw new Error(`report failed: ${report.status}`);
 
+  const allergy = await request(w.app)
+    .post(`${API}/patient/allergies`)
+    .set('Authorization', TOKEN_A)
+    .send({ allergenAsTyped: PLANTED.allergen, reaction: PLANTED.reaction, severity: 'MODERATE' });
+  if (allergy.status !== 201) throw new Error(`allergy failed: ${allergy.status}`);
+  const profile = await request(w.app)
+    .put(`${API}/patient/health-profile`)
+    .set('Authorization', TOKEN_A)
+    .send({ height: { value: 163, unit: 'cm' }, weight: { value: 58.5, unit: 'kg' }, bloodGroup: 'B_POS' });
+  if (profile.status !== 200) throw new Error(`health profile failed: ${profile.status}`);
+
   return {
     documentId,
     storageKey,
@@ -201,5 +215,6 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
     manualMedicationId: manual.body.data.id,
     doseId: doses.body.data[0].id,
     reportId: report.body.data.reportId,
+    allergyId: allergy.body.data.id,
   };
 }

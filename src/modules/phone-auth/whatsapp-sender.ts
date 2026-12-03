@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 /**
  * Sends one-time codes on WhatsApp. The Meta Cloud API is the chosen route (Phase 5 task 6).
  * Nothing here logs; errors carry no phone number or code.
@@ -38,7 +39,8 @@ export class MemoryWhatsAppSender implements WhatsAppSender {
       this.failNextSend = false;
       throw new WhatsAppSendError('FAILED');
     }
-    const providerMessageId = `wamid.memory.${this.sent.length + 1}`;
+    // Unique across processes, like Meta's ids, so a reused test database never collides.
+    const providerMessageId = `wamid.memory.${crypto.randomUUID()}`;
     this.sent.push({ phoneE164, code, providerMessageId });
     return { providerMessageId };
   }
