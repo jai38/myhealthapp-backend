@@ -22,17 +22,24 @@ import { MedicationService } from '../src/modules/medications/medication-service
 import { ReportService } from '../src/modules/reports/report-service.js';
 import { patientNameForPdf } from '../src/modules/reports/pdf-generator.js';
 
-/** The text drawn in a pdf-lib PDF: inflates each content stream and decodes its hex strings. */
+/**
+ * The text drawn in a pdf-lib PDF: inflates each content stream and decodes its hex strings.
+ * Each stream is sliced by its /Length, not found by regex: compressed bytes can end in a CR, which
+ * a `\r?\nendstream` pattern would swallow (the PDF holds the generation time, so that happened
+ * about once in 256 runs).
+ */
 function pdfText(pdf: Buffer): string {
   const raw = pdf.toString('latin1');
   const parts: string[] = [];
-  const streamRe = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
-  for (let m = streamRe.exec(raw); m; m = streamRe.exec(raw)) {
+  const headerRe = /\/Length (\d+)\s*>>\s*stream\r?\n/g;
+  for (let m = headerRe.exec(raw); m; m = headerRe.exec(raw)) {
+    const start = m.index + m[0].length;
+    const data = pdf.subarray(start, start + Number(m[1]));
     let content: string;
     try {
-      content = zlib.inflateSync(Buffer.from(m[1], 'latin1')).toString('latin1');
+      content = zlib.inflateSync(data).toString('latin1');
     } catch {
-      content = m[1];
+      content = data.toString('latin1');
     }
     for (const hex of content.match(/<([0-9A-Fa-f]+)>\s*Tj/g) ?? []) {
       parts.push(Buffer.from(hex.replace(/[<>\sTj]/g, ''), 'hex').toString('latin1'));
