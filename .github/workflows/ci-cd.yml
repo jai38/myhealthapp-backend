@@ -79,5 +79,18 @@ jobs:
       - name: Run Automated Test Suite
         run: npm test
 
+      # Phase 6 task 3: prove row-level security on a real Postgres. A throwaway database, migrated,
+      # then the suite connects as a non-superuser that owns the tables (as the API does on RDS).
+      - name: Row-level security on Postgres
+        env:
+          TEST_RLS_DATABASE_URL: postgresql://healthuser:healthpassword@localhost:5433/rls_test
+        run: |
+          PGPASSWORD=healthpassword psql -h localhost -p 5433 -U healthuser -d myhealthapp_dev -c 'DROP DATABASE IF EXISTS rls_test' -c 'CREATE DATABASE rls_test'
+          DATABASE_URL="$TEST_RLS_DATABASE_URL" npx prisma migrate deploy
+          npx vitest run test/rls.postgres.test.ts
+          # Guard against a skipped suite counting as a pass.
+          npx vitest run test/rls.postgres.test.ts --reporter=json --outputFile=rls.json > /dev/null
+          node -e "const r=require('./rls.json'); if (r.numPassedTests < 8 || r.numPendingTests > 0) { console.error('RLS suite did not run'); process.exit(1); }"
+
       - name: Verify Production Build
         run: npm run build

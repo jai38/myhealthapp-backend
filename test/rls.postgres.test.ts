@@ -113,6 +113,28 @@ describe.skipIf(!ADMIN_URL)('row-level security on Postgres', () => {
     expect(ids).toEqual([A.med]);
   });
 
+  it('fails closed: a connection that sets nothing sees and writes no patient rows', async () => {
+    const seen = await appBase.$queryRawUnsafe<Array<{ id: string }>>(`SELECT id FROM medications WHERE id IN ('${A.med}', '${B.med}')`);
+    expect(seen).toEqual([]);
+    const profiles = await appBase.$queryRawUnsafe<Array<{ id: string }>>(`SELECT id FROM patient_profiles WHERE id IN ('${A.patient}', '${B.patient}')`);
+    expect(profiles).toEqual([]);
+    // The base client (no scoping wrapper) is refused too.
+    expect(await appBase.medication.findMany({ where: { id: { in: [A.med, B.med] } } })).toEqual([]);
+    await expect(appBase.medication.create({ data: { patientProfileId: A.patient, nameAsWritten: 'x', dosageForm: 'TABLET' } })).rejects.toThrow();
+  });
+
+  it('every patient table has row-level security on and forced', async () => {
+    const rows = await admin.$queryRawUnsafe<Array<{ table: string; rls: boolean; forced: boolean }>>(`
+      SELECT c.relname AS table, c.relrowsecurity AS rls, c.relforcerowsecurity AS forced
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = current_schema() AND c.relkind = 'r'
+        AND (c.relname = 'prescription_items' OR c.relname = 'patient_profiles' OR EXISTS (
+          SELECT 1 FROM information_schema.columns col
+          WHERE col.table_schema = n.nspname AND col.table_name = c.relname AND col.column_name = 'patient_profile_id'))`);
+    expect(rows.length).toBeGreaterThanOrEqual(11);
+    expect(rows.filter((r) => !r.rls || !r.forced).map((r) => r.table)).toEqual([]);
+  });
+
   it('system code (no patient request) sees both, as sign-in and background jobs need', async () => {
     const meds = await app.medication.findMany({ where: { id: { in: [A.med, B.med] } } });
     expect(meds.map((m) => m.id).sort()).toEqual([A.med, B.med].sort());
