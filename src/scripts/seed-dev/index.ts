@@ -29,6 +29,7 @@ import { DEFAULT_SEED, generateWorld, worldCounts } from './generate.js';
 import { assertDevSeedTarget } from './guard.js';
 import { ImageSource, SeedStorage, removeSeedUsers, writeWorld } from './write.js';
 import { SEED_EMAIL_DOMAIN } from './builder.js';
+import { withRowLevelSecurity } from '../../modules/persistence/database.js';
 
 /** Local Docker only. The AWS dev seed task reads SEED_USER_PASSWORD from Parameter Store instead. */
 export const LOCAL_DEFAULT_PASSWORD = 'Ayoreni-Local-Seed-2026';
@@ -133,7 +134,9 @@ async function main(): Promise<void> {
   const storage = args.files ? new SeedStorage() : null;
   const images: ImageSource | null = args.images ? dirImageSource(args.images) : storage ? (id) => storage.getSeedAsset(id) : null;
 
-  const prisma = new PrismaClient();
+  // Row-level security fails closed, so the seed runs as trusted system code: the scoped client sets
+  // app.rls_bypass on every query it makes outside a patient request.
+  const prisma = withRowLevelSecurity(new PrismaClient());
   try {
     if (args.remove) {
       await removeSeedUsers(prisma, storage, log);
