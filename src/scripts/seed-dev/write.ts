@@ -94,7 +94,11 @@ export async function removeSeedUsers(prisma: PrismaClient, storage: SeedStorage
   }
   const ids = users.map((u) => u.id);
   await prisma.auditEvent.deleteMany({ where: { userId: { in: ids } } });
-  // Cascades through profiles, documents, prescriptions, medications, doses and tokens.
+  // Profiles first: deleting them cascades documents, prescriptions, medications and doses. Deleting
+  // the users first fails once any prescription exists, because prescriptions.confirmed_by_user_id
+  // is ON DELETE RESTRICT and Postgres checks it before the cascade through the profile removes the
+  // row. That broke every re-seed (--reset) on a database that already held seed data.
+  await prisma.patientProfile.deleteMany({ where: { userId: { in: ids } } });
   await prisma.user.deleteMany({ where: { id: { in: ids } } });
   log(`Removed ${users.length} seeded accounts.`);
   return users.length;
