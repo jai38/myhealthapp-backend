@@ -15,7 +15,7 @@ concurrency:
 
 env:
   # Non-secret values, set as repository variables (Settings > Secrets and variables > Actions > Variables).
-  # infra/README.md lists the Terraform outputs to copy into each one.
+  # The Terraform outputs in the infra repo give the value for each one.
   AWS_REGION: ${{ vars.AWS_REGION }}
   AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
   ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}

@@ -4,10 +4,9 @@
  * Already proven elsewhere (not repeated here):
  *   - AI draft absent from /timeline and /prescriptions/timeline: timeline.test.ts,
  *     extraction-pipeline.test.ts
- *   - AI draft absent from reports: report.test.ts ("unreviewed AI extraction drafts are NEVER included")
  *   - Confirmed items start INACTIVE with no reminderTimes: medication.test.ts RULE A
  *
- * Added here: a succeeded-but-unconfirmed AI draft creates no medication, no dose, no report row
+ * Added here: a succeeded-but-unconfirmed AI draft creates no medication, no dose
  * and no stored prescription; a confirmed historical prescription creates no dose occurrences at
  * all (not only "inactive"); and omitting is_active_medication defaults to inactive.
  */
@@ -37,15 +36,11 @@ describe('Invariant: AI output is a draft until the patient confirms', () => {
     jobId = job.body.data.id;
   });
 
-  it('an unconfirmed SUCCEEDED extraction creates no medication, no dose and no report record', async () => {
+  it('an unconfirmed SUCCEEDED extraction creates no medication and no dose', async () => {
     const meds = await request(w.app).get(`${API}/medications`).set('Authorization', TOKEN_A);
     expect(meds.body.data).toEqual([]);
     const doses = await request(w.app).get(`${API}/medications/doses`).set('Authorization', TOKEN_A);
     expect(doses.body.data).toEqual([]);
-    const exp = await request(w.app).post(`${API}/reports/export-data`).set('Authorization', TOKEN_A)
-      .send({ includeTimeline: true, includeMedications: true });
-    expect(exp.status).toBe(200);
-    expect(exp.body.data.summary.totalRecords).toBe(0);
     const timeline = await request(w.app).get(`${API}/timeline`).set('Authorization', TOKEN_A);
     expect(timeline.body.data).toEqual([]);
   });

@@ -2,7 +2,7 @@ import express, { Express, Request, Response } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import { env } from './config/env.js';
-import { createAuthMiddleware, requireCompletedAccount, requireOwnership } from './middleware/auth.js';
+import { createAuthMiddleware, requireCompletedAccount } from './middleware/auth.js';
 import {
   InMemoryPatientAccessRepository,
   PrismaPatientAccessRepository,
@@ -78,8 +78,6 @@ import { TimelineService } from './modules/timeline/timeline-service.js';
 import { createTimelineRouter } from './modules/timeline/routes.js';
 import { MedicationService } from './modules/medications/medication-service.js';
 import { createMedicationRouter } from './modules/medications/routes.js';
-import { ReportService } from './modules/reports/report-service.js';
-import { createReportRouter } from './modules/reports/routes.js';
 import {
   AuthProviderAdapter,
   MockAuthProviderAdapter,
@@ -102,7 +100,6 @@ export interface AppOptions {
   prescriptionService?: PrescriptionService;
   timelineService?: TimelineService;
   medicationService?: MedicationService;
-  reportService?: ReportService;
   docRepo?: DocumentRepository;
   jobRepo?: ExtractionJobRepository;
   prescriptionRepo?: PrescriptionRepository;
@@ -222,38 +219,6 @@ export const createApp = (options?: AppOptions): Express => {
         )
       : asSystem(new PrismaPatientAccessRepository(getPrismaClient())));
   const patientGuard = [authMiddleware, requirePatientAccess(patientAccessRepo), requireCompletedAccount];
-
-  // Foundation endpoint: Authenticated Patient Profile (derived server-side)
-  app.get(
-    `${env.API_PREFIX}/patient/profile`,
-    ...patientGuard,
-    (req: Request, res: Response) => {
-      res.status(200).json({
-        data: {
-          patientProfileId: req.authContext!.patientProfileId,
-          userId: req.authContext!.userId,
-          email: req.authContext!.email,
-          fullName: 'Test Patient',
-          createdAt: new Date().toISOString(),
-        },
-      });
-    }
-  );
-
-  // Cross-tenant verification endpoint for security tests
-  app.get(
-    `${env.API_PREFIX}/patient/:patientProfileId/records`,
-    ...patientGuard,
-    requireOwnership('patientProfileId'),
-    (req: Request, res: Response) => {
-      res.status(200).json({
-        data: {
-          patientProfileId: req.authContext!.patientProfileId,
-          records: [],
-        },
-      });
-    }
-  );
 
   // Repositories initialization (PostgreSQL Prisma default in prod/dev, In-Memory test double in unit test mode)
   const useInMemoryDb = process.env.NODE_ENV === 'test' && !process.env.TEST_USE_POSTGRES;
@@ -387,21 +352,6 @@ export const createApp = (options?: AppOptions): Express => {
     `${env.API_PREFIX}/medications`,
     ...patientGuard,
     createMedicationRouter(medicationService)
-  );
-
-  const reportService =
-    options?.reportService ??
-    new ReportService(
-      timelineRepo,
-      medicationRepo,
-      documentService,
-      patientProfileRepo
-    );
-
-  app.use(
-    `${env.API_PREFIX}/reports`,
-    ...patientGuard,
-    createReportRouter(reportService)
   );
 
   // S04 health profile and allergies (Phase 6 tasks 5 and 6), behind the access guard.

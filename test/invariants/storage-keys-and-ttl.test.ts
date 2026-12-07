@@ -233,15 +233,6 @@ describe('Invariant: signed URL lifetime is at most 15 minutes', () => {
     expect(Number(new URL(res.body.data.signedUrl).searchParams.get('expires'))).toBeLessThanOrEqual(MAX_TTL_SECONDS);
   });
 
-  it('report downloadUrl', async () => {
-    const res = await request(w.app)
-      .post(`${API}/reports/generate`)
-      .set('Authorization', TOKEN_A)
-      .send({ includeTimeline: true, includeMedications: true });
-    expect(res.status).toBe(201);
-    expect(Number(new URL(res.body.data.downloadUrl).searchParams.get('expires'))).toBeLessThanOrEqual(MAX_TTL_SECONDS);
-  });
-
   /**
    * Guard for future code: any numeric signed-URL lifetime written in src/ must be <= 900.
    * Catches a new `expiresIn: 3600` before it has a route to be tested through.

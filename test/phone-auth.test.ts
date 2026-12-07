@@ -416,18 +416,6 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       expect((await request(w.app).get(`${API}/medications`).set('Authorization', `Bearer ${s.accessToken}`)).status).toBe(200);
     });
 
-    it('reports and the timeline work for a phone account with no email', async () => {
-      const s = await signIn(w);
-      await completeAccount(w, s.accessToken);
-      const auth = { Authorization: `Bearer ${s.accessToken}` };
-      const exportData = await request(w.app).post(`${API}/reports/export-data`).set(auth).send({ allowEmpty: true });
-      expect(exportData.status).toBe(200);
-      expect(exportData.body.data.patient.patientProfileId).toBe([...w.store.users.values()][0]!.patientProfileId);
-      expect((await request(w.app).post(`${API}/reports/generate-pdf`).set(auth).send({ allowEmpty: true })).status).toBe(200);
-      expect((await request(w.app).get(`${API}/timeline`).set(auth)).status).toBe(200);
-      expect((await request(w.app).get(`${API}/documents`).set(auth)).status).toBe(200);
-    });
-
     it('a second sign-in on the same device is not a new user and needs no second factor', async () => {
       const dev = device();
       await signIn(w, NUMBER, dev);

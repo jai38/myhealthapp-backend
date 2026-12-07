@@ -30,7 +30,6 @@ describe('Error shapes', () => {
       ['POST', `${API}/auth/login`, undefined],
       ['POST', `${API}/medications`, TOKEN],
       ['POST', `${API}/documents/confirm-upload`, TOKEN],
-      ['POST', `${API}/reports/export-data`, TOKEN],
     ];
 
     it.each(cases)('%s %s answers 400 INVALID_JSON, not 500, and echoes nothing', async (_m, path, token) => {
@@ -93,33 +92,6 @@ describe('Error shapes', () => {
       expect(res.body.error.fields[0].path).toBe('limit');
     });
 
-    it('reports schema failure (details kept as the zod errors array)', async () => {
-      const res = await request(app).post(`${API}/reports/export-data`).set('Authorization', TOKEN).send({ includeTimeline: 'yes' });
-      expect(res.status).toBe(400);
-      expect(res.body.error.code).toBe('VALIDATION_ERROR');
-      expect(Array.isArray(res.body.error.details)).toBe(true);
-      expectFields(res.body);
-      expect(res.body.error.fields[0].path).toBe('includeTimeline');
-    });
-
-    it.each(['export-data', 'generate', 'generate-pdf'])(
-      'reports/%s: a bad date range is VALIDATION_ERROR on startDate, never EMPTY_REPORT_ERROR',
-      async (route) => {
-        const res = await request(app)
-          .post(`${API}/reports/${route}`)
-          .set('Authorization', TOKEN)
-          .send({ startDate: '2026-05-01', endDate: '2026-01-01', allowEmpty: true });
-        expect(res.status).toBe(400);
-        expect(res.body.error.code).toBe('VALIDATION_ERROR');
-        expect(res.body.error.fields).toEqual([{ path: 'startDate', message: expect.any(String) }]);
-      }
-    );
-
-    it('reports/generate with no records still answers EMPTY_REPORT_ERROR', async () => {
-      const res = await request(app).post(`${API}/reports/generate`).set('Authorization', TOKEN).send({});
-      expect(res.status).toBe(400);
-      expect(res.body.error.code).toBe('EMPTY_REPORT_ERROR');
-    });
   });
 
   describe('the global handler', () => {

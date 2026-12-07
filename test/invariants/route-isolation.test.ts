@@ -86,13 +86,6 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`GET ${API}/auth/account`]: { kind: 'self' },
   [`PUT ${API}/auth/account`]: { kind: 'self' },
   [`DELETE ${API}/auth/account`]: { kind: 'self' },
-  [`GET ${API}/patient/profile`]: { kind: 'self' },
-
-  // ---- ownership route that names the patient in the path ----
-  [`GET ${API}/patient/:patientProfileId/records`]: {
-    kind: 'owned',
-    params: { patientProfileId: 'patientProfileId' },
-  },
 
   // ---- documents ----
   [`POST ${API}/documents/upload-intent`]: { kind: 'collection' },
@@ -150,20 +143,6 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`POST ${API}/medications/:id/complete`]: { kind: 'owned', params: { id: 'manualMedicationId' }, body: () => ({}) },
   [`POST ${API}/medications/:id/discontinue`]: { kind: 'owned', params: { id: 'manualMedicationId' }, body: () => ({}) },
 
-  // ---- reports ----
-  [`POST ${API}/reports/export-data`]: {
-    kind: 'collection',
-    body: (r) => ({ includeTimeline: true, includeMedications: true, selectedEventIds: [r.eventId], allowEmpty: true }),
-  },
-  [`POST ${API}/reports/generate`]: {
-    kind: 'collection',
-    body: (r) => ({ includeTimeline: true, includeMedications: true, selectedMedicationIds: [r.medicationId], allowEmpty: true }),
-  },
-  [`POST ${API}/reports/generate-pdf`]: {
-    kind: 'collection',
-    body: (r) => ({ includeTimeline: true, includeMedications: true, selectedEventIds: [r.eventId], allowEmpty: true }),
-  },
-  [`GET ${API}/reports/:id/download`]: { kind: 'owned', params: { id: 'reportId' } },
 };
 
 // ---------------------------------------------------------------------------
@@ -323,7 +302,7 @@ describe('Invariant: every registered route is isolated per patient', () => {
    * every patient-data route answers 404 to User A's valid token, so no route skips the guard.
    */
   it('every patient-data route goes through the access guard (revoked access is 404 everywhere)', async () => {
-    const DATA = /^\/api\/v1\/(documents|prescriptions|timeline|medications|reports|patient)\b/;
+    const DATA = /^\/api\/v1\/(documents|prescriptions|timeline|medications|patient)\b/;
     const dataRoutes = entries().filter(([key]) => DATA.test(key.split(' ')[1]!));
     expect(dataRoutes.length).toBeGreaterThan(25);
     w.access.revoke('userA', PATIENT_A);

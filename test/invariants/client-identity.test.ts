@@ -103,32 +103,4 @@ describe('Invariant: a client-supplied patientProfileId is ignored', () => {
     });
     expect(res.status).toBe(404);
   });
-
-  it('reports: a spoofed id and A record ids in the body export nothing of User A', async () => {
-    const res = await asB('post', `${API}/reports/export-data`).send({
-      patientProfileId: PATIENT_A,
-      includeTimeline: true,
-      includeMedications: true,
-      selectedEventIds: [a.eventId],
-      selectedMedicationIds: [a.medicationId],
-    });
-    expect(res.status).toBeLessThan(500);
-    const text = JSON.stringify(res.body);
-    for (const v of [PLANTED.drug, PLANTED.doctor, a.eventId, a.medicationId]) expect(text).not.toContain(v);
-  });
-
-  it('GET /patient/profile returns the token identity even when a spoofed id is supplied', async () => {
-    const res = await asB('get', `${API}/patient/profile?patientProfileId=${PATIENT_A}`);
-    expect(res.status).toBe(200);
-    expect(res.body.data.patientProfileId).toBe(PATIENT_B);
-  });
-
-  it('ownership route: a spoofed id in the query or body still cannot select another patient', async () => {
-    // Path id is B's own; a conflicting query id must not be honoured (it is rejected as 404).
-    const own = await request(w.app).get(`${API}/patient/${PATIENT_B}/records`).set('Authorization', TOKEN_B);
-    expect(own.status).toBe(200);
-    expect(own.body.data.patientProfileId).toBe(PATIENT_B);
-    const other = await request(w.app).get(`${API}/patient/${PATIENT_A}/records`).set('Authorization', TOKEN_B);
-    expect(other.status).toBe(404);
-  });
 });

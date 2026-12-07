@@ -31,7 +31,7 @@ Starts:
 npm test
 npm run typecheck
 ```
-*Current test suite: 25 passing unit, integration, and benchmark tests (0 failures).*
+*Current test suite: passing unit, integration and invariant tests (0 failures).*
 
 ### 4. Start Development Server
 ```bash
@@ -57,15 +57,14 @@ myhealthapp-backend/
 │       ├── storage/           # S3/MinIO storage provider, magic byte verification, 15m TTL URLs
 │       ├── documents/         # Document metadata, upload intents, preview signed URLs
 │       ├── prescriptions/     # Zod domain schemas, review confirmation, timeline ingestion
-│       └── ai-extraction/     # Provider abstraction, job state machine, 32-case Indian benchmark
+│       └── ai-extraction/     # Provider abstraction, job state machine
 ├── prisma/
 │   └── schema.prisma          # PostgreSQL relational schema
 ├── test/                      # Vitest integration and security regression tests
 │   ├── health.test.ts
 │   ├── auth-middleware.test.ts
 │   ├── storage-and-upload.test.ts
-│   ├── extraction-pipeline.test.ts
-│   └── ai-benchmark.test.ts
+│   └── extraction-pipeline.test.ts
 ├── docker-compose.yml         # Local development containers (PostgreSQL & MinIO)
 └── .env.example               # Template environment configuration
 ```

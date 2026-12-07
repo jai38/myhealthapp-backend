@@ -75,8 +75,6 @@ describe('Invariant: no health data in logs', () => {
         .send({ nameAsWritten: 'Manual-Planted-Med', notes: PLANTED.note, prescribedInstructions: PLANTED.instructions });
       await request(w.app).post(`${API}/medications/${a.manualMedicationId}/discontinue`).set('Authorization', TOKEN_A)
         .send({ reason: PLANTED.note });
-      await request(w.app).post(`${API}/reports/generate`).set('Authorization', TOKEN_A)
-        .send({ title: PLANTED.diagnosis, includeTimeline: true, includeMedications: true });
 
       // Failure paths with planted text in the payload
       await request(w.app).post(`${API}/prescriptions/${a.jobId}/confirm`).set('Authorization', TOKEN_A).send(reviewBody());
