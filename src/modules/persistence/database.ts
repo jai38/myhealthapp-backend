@@ -36,10 +36,19 @@ export function resolveDatabaseUrl(
 export function getBasePrismaClient(): PrismaClient {
   if (!baseInstance) {
     const datasourceUrl = resolveDatabaseUrl();
-    baseInstance = new PrismaClient({
+    const client = new PrismaClient({
       ...(datasourceUrl ? { datasourceUrl } : {}),
-      log: process.env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
+      // Events, not Prisma's own stdout: its text quotes the query and can hold values.
+      log: [
+        { emit: 'event', level: 'error' },
+        { emit: 'event', level: 'warn' },
+      ],
     });
+    const quiet = (level: 'error' | 'warn') => (e: { target: string }) =>
+      console.error(JSON.stringify({ level, event: 'prisma', target: e.target }));
+    client.$on('error', quiet('error'));
+    client.$on('warn', quiet('warn'));
+    baseInstance = client;
   }
   return baseInstance;
 }
