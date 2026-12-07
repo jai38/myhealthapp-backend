@@ -1,6 +1,6 @@
 export type OtpDelivery = 'PENDING' | 'SENT' | 'DELIVERED' | 'WHATSAPP_UNAVAILABLE' | 'FAILED';
 export type ConsentKind = 'TERMS' | 'HEALTH_DATA';
-export type OtpPurpose = 'SIGN_IN' | 'PHONE_CHANGE';
+export type OtpPurpose = 'SIGN_IN' | 'PHONE_CHANGE' | 'CURRENT_NUMBER' | 'RECOVERY';
 export type OtpChannel = 'WHATSAPP' | 'SMS';
 
 export interface OtpRequestRow {
@@ -33,6 +33,8 @@ export interface PhoneUserRow {
   lastActiveAt: Date | null;
   recoveryCodeHmac: string | null;
   recoveryCodeCreatedAt: Date | null;
+  recoveryCodeConfirmedAt: Date | null;
+  recoveryCodeUsedAt: Date | null;
   profileCompletedAt: Date | null;
 }
 
@@ -42,6 +44,8 @@ export interface DeviceRow {
   installIdHmac: string;
   name: string;
   platform: string;
+  /** The phone's model name (label only), or null. */
+  model: string | null;
   createdAt: Date;
   lastSeenAt: Date;
   revokedAt: Date | null;
@@ -64,9 +68,36 @@ export interface ChallengeRow {
   installIdHmac: string;
   deviceName: string;
   devicePlatform: string;
+  deviceModel: string | null;
   attempts: number;
   expiresAt: Date;
   consumedAt: Date | null;
+}
+
+export type ProofKind = 'PHONE_CHANGE' | 'RECOVERY';
+export type ProofMethod = 'CURRENT_NUMBER_CODE' | 'RECOVERY_CODE';
+
+export interface ProofRow {
+  id: string;
+  userId: string;
+  kind: ProofKind;
+  method: ProofMethod;
+  tokenHash: string;
+  deviceId: string | null;
+  /** RECOVERY_CODE proofs: the keyed hash of the code that was proven. */
+  recoveryHmac: string | null;
+  expiresAt: Date;
+  consumedAt: Date | null;
+}
+
+/** What a recovery-code try reserved, or when the key unlocks. */
+export type AttemptReservation = { ok: true; attempts: number } | { ok: false; retryAfterSeconds: number };
+
+/** The refresh token a recovery sign-in starts with (the store links it to the new device). */
+export interface NewRefreshToken {
+  tokenHash: string;
+  familyId: string;
+  expiresAt: Date;
 }
 
 export interface ProfileUpdate {
@@ -135,10 +166,55 @@ export interface PhoneAuthStore {
    * number, every other device is revoked with its refresh tokens, and a PHONE_CHANGED audit row
    * (ids only) is written. 'taken' (and nothing changed) when another account has the number.
    */
-  changePhone(userId: string, phoneE164: string, keepDeviceId: string, now: Date): Promise<{ status: 'taken' } | { status: 'ok'; signedOut: number }>;
+  changePhone(
+    userId: string,
+    phoneE164: string,
+    keepDeviceId: string,
+    now: Date,
+    /**
+     * P01: the proof the change rests on is consumed in the same transaction ('expired' when it no longer can be, and
+     * nothing changes). With a recovery-code proof the old recovery code is used up and `newRecoveryHmac` stored
+     * (unconfirmed) in the same transaction.
+     */
+    proof?: { proofId: string; consumeRecoveryHmac?: string; newRecoveryHmac?: string },
+  ): Promise<{ status: 'taken' } | { status: 'expired' } | { status: 'ok'; signedOut: number }>;
+  /**
+   * P02, all or nothing: consumes the recovery proof, moves the account to the new number, signs out EVERY device,
+   * uses up the old recovery code and stores the new one (unconfirmed), adds the new phone's device and its first
+   * refresh token, and writes the audit rows (ids only). 'taken' or 'expired' change nothing.
+   */
+  recoverAccount(input: {
+    userId: string;
+    proofId: string;
+    phoneE164: string;
+    oldRecoveryHmac: string;
+    newRecoveryHmac: string;
+    device: { installIdHmac: string; name: string; platform: string; model: string | null };
+    refresh: NewRefreshToken;
+    now: Date;
+  }): Promise<{ status: 'taken' } | { status: 'expired' } | { status: 'ok'; device: DeviceRow; signedOut: number }>;
+  /** Makes a new recovery code the current one: unconfirmed, and no longer "used". `null` removes it. */
   setRecoveryCode(userId: string, hmac: string | null, now: Date): Promise<void>;
-  /** Clears the recovery code only if it is still the one given; true for the caller that cleared it. */
-  consumeRecoveryCode(userId: string, hmac: string): Promise<boolean>;
+  /** Uses the code up only if it is still the one given (state "used"); true for the caller that did it. */
+  consumeRecoveryCode(userId: string, hmac: string, now: Date): Promise<boolean>;
+  /** The patient ticked "I've saved my recovery code". 'none' when no code is set. */
+  confirmRecoveryCode(userId: string, now: Date): Promise<'confirmed' | 'none'>;
+
+  // Recovery-code try counters (P01, P02, new-device sign-in)
+  /**
+   * Reserves one try on a counter before the code is compared, in one conditional write, so parallel guesses
+   * can't exceed `max`. The try that reaches `max` is still compared, and locks the key for `lockSeconds`.
+   * A counter idle for `windowSeconds` or past its lock starts again.
+   */
+  reserveRecoveryAttempt(keyHmac: string, now: Date, max: number, lockSeconds: number, windowSeconds: number): Promise<AttemptReservation>;
+  /** Forgets a counter after a right code. */
+  clearRecoveryAttempts(keyHmac: string): Promise<void>;
+  purgeRecoveryAttemptsBefore(cutoff: Date): Promise<void>;
+
+  // Proofs
+  createProof(row: Omit<ProofRow, 'id' | 'consumedAt'>, now: Date): Promise<ProofRow>;
+  findProof(tokenHash: string): Promise<ProofRow | null>;
+  purgeProofsBefore(cutoff: Date): Promise<void>;
   getProfile(userId: string): Promise<ProfileView | null>;
   updateProfile(userId: string, update: ProfileUpdate): Promise<void>;
 
@@ -149,11 +225,15 @@ export interface PhoneAuthStore {
   // Devices
   findActiveDevice(userId: string, installIdHmac: string): Promise<DeviceRow | null>;
   getDevice(deviceId: string): Promise<DeviceRow | null>;
-  createDevice(row: { userId: string; installIdHmac: string; name: string; platform: string }, now: Date): Promise<DeviceRow>;
+  createDevice(row: { userId: string; installIdHmac: string; name: string; platform: string; model: string | null }, now: Date): Promise<DeviceRow>;
+  /** Keeps the model fresh when a known phone signs in again. */
+  setDeviceModel(deviceId: string, model: string): Promise<void>;
   listActiveDevices(userId: string): Promise<DeviceRow[]>;
   touchDevice(deviceId: string, now: Date): Promise<void>;
   /** Revokes the device and its refresh tokens. False if it wasn't the user's active device. */
   revokeDevice(userId: string, deviceId: string, now: Date): Promise<boolean>;
+  /** Revokes every other active device of the user with its refresh tokens, never `keepDeviceId`; returns how many. */
+  revokeOtherDevices(userId: string, keepDeviceId: string, now: Date): Promise<number>;
 
   // Refresh tokens
   createRefreshToken(row: Omit<RefreshRow, 'id' | 'revokedAt'>): Promise<void>;

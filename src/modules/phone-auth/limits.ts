@@ -36,6 +36,20 @@ export const PHONE_AUTH_LIMITS = {
   accessTokenTtlSeconds: 15 * 60,
   refreshTokenTtlSeconds: 30 * 24 * 60 * 60,
 
+  /** Wrong recovery-code tries per number, per account and per phone before a lock (P01, P02, A03): 5 tries, then 30 minutes. */
+  maxRecoveryAttempts: 5,
+  recoveryLockSeconds: 30 * 60,
+  /** A counter nobody has touched for this long starts again. */
+  recoveryAttemptWindowSeconds: 24 * 60 * 60,
+  /** Across numbers: tries per install and per IP before a one-hour lock. */
+  maxRecoveryAttemptsPerInstall: 10,
+  maxRecoveryAttemptsPerIp: 20,
+  recoveryWideLockSeconds: 60 * 60,
+  /** P01: the proof that opens a change of number. P02: the recovery token. Single use, 10 minutes. */
+  proofTtlSeconds: 10 * 60,
+  /** The phone model label (PR-04): control characters removed, then cut to this many characters. */
+  maxDeviceModelLength: 64,
+
   secondFactorTtlSeconds: 10 * 60,
   maxSecondFactorAttempts: 5,
   /** P2: a new device, no passkey or recovery code, and no use for this long: records are hidden. */

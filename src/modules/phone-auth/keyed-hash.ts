@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
  * can't be replayed as another. A plain hash of a 6-digit code or a phone number is reversible by
  * trying every value; a keyed hash is not without the secret.
  */
-export type HashPurpose = 'code' | 'phone' | 'install' | 'ip' | 'recovery';
+export type HashPurpose = 'code' | 'phone' | 'install' | 'ip' | 'recovery' | 'recovery_limit';
 
 export class KeyedHasher {
   constructor(private readonly secret: string) {

@@ -70,6 +70,10 @@ enum OtpChannel {
 enum OtpPurpose {
   SIGN_IN
   PHONE_CHANGE
+  /// P01: a code to the account's current number, the first step of a change of number.
+  CURRENT_NUMBER
+  /// P02: a code to the new number while recovering an account with the recovery code.
+  RECOVERY
 }
 
 enum ConsentKind {
@@ -145,24 +149,28 @@ enum MedicationStatus {
 }
 
 model User {
-  id                    String       @id @default(uuid()) @db.Uuid
+  id                      String       @id @default(uuid()) @db.Uuid
   /// Login email of the older email accounts. Phone accounts have none (their optional email is
   /// PatientProfile.contactEmail, which is never a login).
-  email                 String?      @unique
+  email                   String?      @unique
   /// E.164, for example +919876543210. Set only once a code sent to it was verified.
-  phoneE164             String?      @unique @map("phone_e164")
-  phoneVerifiedAt       DateTime?    @map("phone_verified_at")
+  phoneE164               String?      @unique @map("phone_e164")
+  phoneVerifiedAt         DateTime?    @map("phone_verified_at")
   /// Last sign-in or refresh. Drives the 90-day rule for new devices (P2).
-  lastActiveAt          DateTime?    @map("last_active_at")
+  lastActiveAt            DateTime?    @map("last_active_at")
   /// Keyed hash (HMAC-SHA256) of the recovery code (P3). The code itself is shown once and never stored.
-  recoveryCodeHmac      String?      @map("recovery_code_hmac")
-  recoveryCodeCreatedAt DateTime?    @map("recovery_code_created_at")
-  passwordHash          String?      @map("password_hash")
-  passwordChangedAt     DateTime?    @map("password_changed_at")
-  authProvider          AuthProvider @default(EMAIL) @map("auth_provider")
-  isVerified            Boolean      @default(false) @map("is_verified")
-  createdAt             DateTime     @default(now()) @map("created_at")
-  updatedAt             DateTime     @updatedAt @map("updated_at")
+  recoveryCodeHmac        String?      @map("recovery_code_hmac")
+  recoveryCodeCreatedAt   DateTime?    @map("recovery_code_created_at")
+  /// Set when the patient ticks "I've saved my recovery code" (A02). A code made but never confirmed is "unconfirmed".
+  recoveryCodeConfirmedAt DateTime?    @map("recovery_code_confirmed_at")
+  /// Set when the code was used up (new-device sign-in, change of number, recovery); cleared when a new one is made.
+  recoveryCodeUsedAt      DateTime?    @map("recovery_code_used_at")
+  passwordHash            String?      @map("password_hash")
+  passwordChangedAt       DateTime?    @map("password_changed_at")
+  authProvider            AuthProvider @default(EMAIL) @map("auth_provider")
+  isVerified              Boolean      @default(false) @map("is_verified")
+  createdAt               DateTime     @default(now()) @map("created_at")
+  updatedAt               DateTime     @updatedAt @map("updated_at")
 
   patientProfile         PatientProfile?
   confirmedPrescriptions Prescription[]          @relation("ConfirmedPrescriptions")
@@ -171,6 +179,7 @@ model User {
   consents               ConsentRecord[]
   patientAccess          PatientAccess[]
   secondFactorChallenges SecondFactorChallenge[]
+  proofTokens            ProofToken[]
 
   @@map("users")
 }
@@ -474,6 +483,8 @@ model Device {
   installIdHmac String    @map("install_id_hmac")
   name          String
   platform      String
+  /// The phone's model name for the devices list ("Pixel 7"). A label only: control characters stripped, 64 characters at most.
+  model         String?
   createdAt     DateTime  @default(now()) @map("created_at")
   lastSeenAt    DateTime  @default(now()) @map("last_seen_at")
   revokedAt     DateTime? @map("revoked_at")
@@ -509,6 +520,7 @@ model SecondFactorChallenge {
   installIdHmac  String    @map("install_id_hmac")
   deviceName     String    @map("device_name")
   devicePlatform String    @map("device_platform")
+  deviceModel    String?   @map("device_model")
   /// Recovery-code tries used, counted before the compare.
   attempts       Int       @default(0)
   expiresAt      DateTime  @map("expires_at")
@@ -519,6 +531,44 @@ model SecondFactorChallenge {
 
   @@index([userId])
   @@map("second_factor_challenges")
+}
+
+/// A single-use proof that one step of a sensitive flow was passed. PHONE_CHANGE: the signed-in phone proved
+/// it holds the current number (or the recovery code) and may now move the account. RECOVERY: a recovery
+/// code matched the account found by the old number (P02), so a new number may be verified. Only a hash of the
+/// token is stored.
+model ProofToken {
+  id         String    @id @default(uuid()) @db.Uuid
+  userId     String    @map("user_id") @db.Uuid
+  /// PHONE_CHANGE or RECOVERY.
+  kind       String
+  /// CURRENT_NUMBER_CODE or RECOVERY_CODE.
+  method     String
+  tokenHash  String    @unique @map("token_hash")
+  /// PHONE_CHANGE only: the device that passed the step; nobody else may use the token.
+  deviceId   String?   @map("device_id") @db.Uuid
+  /// RECOVERY_CODE proofs: the keyed hash of the code that was proven, so a code made since can't be swapped away by it.
+  recoveryHmac String? @map("recovery_hmac")
+  expiresAt  DateTime  @map("expires_at")
+  consumedAt DateTime? @map("consumed_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("proof_tokens")
+}
+
+/// Wrong-try counters for recovery-code guesses, keyed by a keyed hash (of a number, install, IP or user),
+/// so unknown numbers are counted exactly like known ones and nothing readable is stored.
+model RecoveryAttempt {
+  keyHmac     String    @id @map("key_hmac")
+  attempts    Int       @default(0)
+  lockedUntil DateTime? @map("locked_until")
+  updatedAt   DateTime  @map("updated_at")
+
+  @@index([updatedAt])
+  @@map("recovery_attempts")
 }
 
 // Audit trail: IDs, action codes and timestamps only (no PHI, no IP, no free text).

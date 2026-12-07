@@ -53,6 +53,10 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`GET ${API}/auth/otp/request/:requestId`]: { kind: 'public', params: { requestId: 'patientProfileId' } },
   [`POST ${API}/auth/otp/verify`]: { kind: 'public' },
   [`POST ${API}/auth/second-factor`]: { kind: 'public' },
+  // P02 recovery: public, held together by a single-use token and per-number limits; cross-account cases are in test/recovery-devices.test.ts.
+  [`POST ${API}/auth/recover/start`]: { kind: 'public' },
+  [`POST ${API}/auth/recover/request`]: { kind: 'public' },
+  [`POST ${API}/auth/recover/confirm`]: { kind: 'public' },
   [`GET ${API}/webhooks/whatsapp/`]: { kind: 'public' },
   [`POST ${API}/webhooks/whatsapp/`]: { kind: 'public' },
 
@@ -69,6 +73,10 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`GET ${API}/auth/devices`]: { kind: 'self' },
   [`DELETE ${API}/auth/devices/:deviceId`]: { kind: 'self', params: { deviceId: 'patientProfileId' } },
   [`POST ${API}/auth/recovery-code`]: { kind: 'self' },
+  [`POST ${API}/auth/devices/revoke-others`]: { kind: 'self' },
+  [`POST ${API}/auth/recovery-code/confirm`]: { kind: 'self' },
+  [`POST ${API}/auth/phone-change/current/request`]: { kind: 'self' },
+  [`POST ${API}/auth/phone-change/current/verify`]: { kind: 'self' },
   [`POST ${API}/auth/phone-change/request`]: { kind: 'self' },
   [`POST ${API}/auth/phone-change/confirm`]: { kind: 'self' },
   [`GET ${API}/auth/account`]: { kind: 'self' },

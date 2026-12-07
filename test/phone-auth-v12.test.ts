@@ -236,11 +236,21 @@ describe('Phone sign-in v1.2: country, channel and SMS backup', () => {
         .send({ requestId: signedIn.body.data.requestId, code: w.wa.lastCodeFor(IN1), device: device(install) });
       expect(v.status).toBe(200);
       advance(w, 31);
+      // P01: a code to the current number first.
+      const auth = { Authorization: `Bearer ${v.body.data.accessToken}` };
+      const cur = await request(w.app).post(`${API}/auth/phone-change/current/request`).set(auth).send({ installId: install });
+      expect(cur.status).toBe(200);
+      const proof = await request(w.app)
+        .post(`${API}/auth/phone-change/current/verify`)
+        .set(auth)
+        .send({ requestId: cur.body.data.requestId, code: w.wa.lastCodeFor(IN1) });
+      expect(proof.status).toBe(200);
+      advance(w, 31);
       const change = (channel: 'WHATSAPP' | 'SMS') =>
         request(w.app)
           .post(`${API}/auth/phone-change/request`)
-          .set('Authorization', `Bearer ${v.body.data.accessToken}`)
-          .send({ newPhone: IN2, installId: install, channel });
+          .set(auth)
+          .send({ changeToken: proof.body.data.changeToken, newPhone: IN2, installId: install, channel });
       const early = await change('SMS');
       expect(early.status).toBe(422);
       expect(early.body.error.code).toBe('SMS_UNAVAILABLE');
