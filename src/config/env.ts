@@ -5,6 +5,10 @@ dotenv.config();
 
 const semver = z.string().regex(/^\d+\.\d+\.\d+$/, 'must be a semantic version like 1.2.3');
 
+const COUNTRY_LIST = /^\s*([A-Za-z]{2}\s*(,\s*[A-Za-z]{2}\s*)*)?$/;
+const countryList = (value: string | undefined): string[] =>
+  (value ?? '').split(',').map((c) => c.trim().toUpperCase()).filter(Boolean);
+
 export const envSchema = z.object({
   PORT: z.string().default('4000').transform((val) => parseInt(val, 10)),
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -66,11 +70,33 @@ export const envSchema = z.object({
   OTP_DAILY_CAP: z.string().default('2000').transform((v) => parseInt(v, 10)).refine((v) => Number.isInteger(v) && v > 0, {
     message: 'OTP_DAILY_CAP must be a positive integer',
   }),
+  // Phone sign-in v1.2: countries whose numbers may sign in (ISO codes, comma-separated). India at least.
+  OTP_ALLOWED_COUNTRIES: z.string().regex(COUNTRY_LIST, 'Use comma-separated ISO country codes, like IN,GB').default('IN'),
+  // SMS backup: the per-country switch (default off everywhere), the provider settings and the daily cap.
+  // SMS_PROVIDER names the provider (owner task O1); 'memory' is local and tests only.
+  SMS_ENABLED_COUNTRIES: z.string().regex(COUNTRY_LIST, 'Use comma-separated ISO country codes, like IN,GB').default(''),
+  SMS_PROVIDER: z.string().trim().min(1).default(process.env.NODE_ENV === 'production' ? 'disabled' : 'memory'),
+  SMS_SENDER_ID: z.string().optional(),
+  SMS_DLT_ENTITY_ID: z.string().optional(),
+  SMS_DLT_TEMPLATE_ID: z.string().optional(),
+  SMS_PROVIDER_API_KEY: z.string().optional(),
+  SMS_PROVIDER_API_SECRET: z.string().optional(),
+  SMS_DAILY_CAP: z.string().default('500').transform((v) => parseInt(v, 10)).refine((v) => Number.isInteger(v) && v > 0, {
+    message: 'SMS_DAILY_CAP must be a positive integer',
+  }),
   // Local and test only (refused in production): numbers in OTP_TEST_NUMBERS (comma-separated E.164)
   // get OTP_FIXED_CODE and nothing is sent.
   OTP_FIXED_CODE: z.string().regex(/^\d{6}$/).optional(),
   OTP_TEST_NUMBERS: z.string().optional(),
 }).superRefine((cfg, ctx) => {
+  const allowed = countryList(cfg.OTP_ALLOWED_COUNTRIES);
+  if (countryList(cfg.SMS_ENABLED_COUNTRIES).some((c) => !allowed.includes(c))) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['SMS_ENABLED_COUNTRIES'],
+      message: 'SMS_ENABLED_COUNTRIES must only list countries in OTP_ALLOWED_COUNTRIES',
+    });
+  }
   const a = cfg.APP_MIN_VERSION.split('.').map(Number);
   const b = cfg.APP_LATEST_VERSION.split('.').map(Number);
   for (let i = 0; i < 3; i++) {
@@ -218,6 +244,40 @@ export function validateProductionConfig(
     }
     if (config.OTP_HMAC_SECRET === config.JWT_SECRET) {
       violations.push('OTP_HMAC_SECRET must differ from JWT_SECRET.');
+    }
+  }
+  // SMS backup (phone sign-in v1.2): off unless a country is switched on; then it needs a real provider.
+  const smsProvider = (config.SMS_PROVIDER ?? 'disabled').trim() || 'disabled';
+  const smsCountries = countryList(config.SMS_ENABLED_COUNTRIES);
+  if (smsProvider === 'memory') {
+    violations.push('SMS_PROVIDER cannot be "memory" in production. Use the real provider, or "disabled" while SMS is off.');
+  }
+  if (smsCountries.length > 0) {
+    if (smsProvider === 'disabled') {
+      violations.push('SMS_ENABLED_COUNTRIES switches SMS on, but SMS_PROVIDER is "disabled".');
+    }
+    if (whatsappSender === 'disabled') {
+      violations.push('SMS_ENABLED_COUNTRIES needs WHATSAPP_SENDER: SMS is only offered after WhatsApp was tried.');
+    }
+    const allowedCountries = countryList(config.OTP_ALLOWED_COUNTRIES ?? 'IN');
+    if (smsCountries.some((c) => !allowedCountries.includes(c))) {
+      violations.push('SMS_ENABLED_COUNTRIES must only list countries in OTP_ALLOWED_COUNTRIES.');
+    }
+    const needed: Array<[string, string | undefined]> = [
+      ['SMS_SENDER_ID', config.SMS_SENDER_ID],
+      ['SMS_PROVIDER_API_KEY', config.SMS_PROVIDER_API_KEY],
+      ['SMS_PROVIDER_API_SECRET', config.SMS_PROVIDER_API_SECRET],
+    ];
+    if (smsCountries.includes('IN')) {
+      needed.push(['SMS_DLT_ENTITY_ID', config.SMS_DLT_ENTITY_ID], ['SMS_DLT_TEMPLATE_ID', config.SMS_DLT_TEMPLATE_ID]);
+    }
+    for (const [name, value] of needed) {
+      if (!value || value.trim() === '' || value.includes('REPLACE_ME')) {
+        violations.push(`${name} must be set when SMS is switched on in production.`);
+      }
+    }
+    if (!config.OTP_HMAC_SECRET || config.OTP_HMAC_SECRET.length < 32 || config.OTP_HMAC_SECRET.includes('dev-insecure')) {
+      violations.push('OTP_HMAC_SECRET must be at least 32 random characters in production.');
     }
   }
   if (whatsappSender === 'meta') {

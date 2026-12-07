@@ -61,6 +61,12 @@ enum AllergySeverity {
 }
 
 /// What a code is for. A code only works for its own purpose.
+/// How a code was sent. WhatsApp is always tried first; SMS is the backup (S01/S02 v1.2).
+enum OtpChannel {
+  WHATSAPP
+  SMS
+}
+
 enum OtpPurpose {
   SIGN_IN
   PHONE_CHANGE
@@ -441,6 +447,8 @@ model OtpRequest {
   /// SIGN_IN codes record the terms version from S01; PHONE_CHANGE codes have none.
   termsVersion      String?     @map("terms_version")
   purpose           OtpPurpose  @default(SIGN_IN)
+  /// Limits count codes across both channels; SMS also has its own, stricter limits.
+  channel           OtpChannel  @default(WHATSAPP)
   /// PHONE_CHANGE only: the signed-in account asking to move to this number.
   userId            String?     @map("user_id") @db.Uuid
   expiresAt         DateTime    @map("expires_at")

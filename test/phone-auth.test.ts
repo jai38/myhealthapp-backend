@@ -156,6 +156,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
         expiresInSeconds: 600,
         resendAfterSeconds: 30,
         channel: 'WHATSAPP',
+        smsAvailable: false,
       });
     });
 
@@ -775,12 +776,12 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       const { app, sender } = hookApp();
       const req = await request(app).post(`${API}/auth/otp/request`).send({ phone: NUMBER, installId: crypto.randomUUID(), termsVersion: TERMS });
       const id = req.body.data.requestId;
-      expect((await request(app).get(`${API}/auth/otp/request/${id}`)).body.data).toEqual({ delivery: 'SENT' });
+      expect((await request(app).get(`${API}/auth/otp/request/${id}`)).body.data).toEqual({ delivery: 'SENT', channel: 'WHATSAPP', smsAvailable: false });
 
       const body = failedPayload(sender.sent[0]!.providerMessageId, 131026);
       const hook = await request(app).post(`${API}/webhooks/whatsapp`).set('Content-Type', 'application/json').set('X-Hub-Signature-256', sign(body)).send(body);
       expect(hook.status).toBe(200);
-      expect((await request(app).get(`${API}/auth/otp/request/${id}`)).body.data).toEqual({ delivery: 'WHATSAPP_UNAVAILABLE' });
+      expect((await request(app).get(`${API}/auth/otp/request/${id}`)).body.data).toEqual({ delivery: 'WHATSAPP_UNAVAILABLE', channel: 'WHATSAPP', smsAvailable: false });
     });
 
     it('refuses a webhook with a bad or missing signature and changes nothing', async () => {

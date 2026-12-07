@@ -9,10 +9,14 @@ import type { OtpDelivery } from './phone-auth-store.js';
 const uuid = z.string().uuid();
 const version = z.string().trim().min(1).max(40);
 
+const channel = z.enum(['WHATSAPP', 'SMS']);
+
 const RequestSchema = z.object({
   phone: z.string().max(32),
   installId: uuid,
   termsVersion: version,
+  /** Optional; WhatsApp when left out (the earlier contract). SMS only as the backup. */
+  channel: channel.optional(),
 });
 
 const DeviceSchema = z.object({
@@ -27,7 +31,7 @@ const VerifySchema = z.object({
   device: DeviceSchema,
 });
 
-const PhoneChangeRequestSchema = z.object({ newPhone: z.string().max(32), installId: uuid });
+const PhoneChangeRequestSchema = z.object({ newPhone: z.string().max(32), installId: uuid, channel: channel.optional() });
 const PhoneChangeConfirmSchema = z.object({
   requestId: uuid,
   code: z.string().regex(/^\d{6}$/, 'code must be 6 digits'),
@@ -73,6 +77,41 @@ export function clientIp(req: Request): string {
   return last || req.socket.remoteAddress || 'unknown';
 }
 
+
+type CodeRequestFailure = Exclude<Awaited<ReturnType<PhoneAuthService['requestCode']>>, { ok: true }>;
+
+/** Sends the error reply shared by sign-in and phone-change code requests. */
+function sendCodeFailure(res: Response, result: CodeRequestFailure): void {
+  switch (result.error) {
+    case 'INVALID_PHONE':
+      res.status(400).json({ error: { code: 'INVALID_PHONE', message: 'Enter a valid mobile number' } });
+      return;
+    case 'UNSUPPORTED_COUNTRY':
+      res.status(422).json({ error: { code: 'COUNTRY_NOT_SUPPORTED', message: 'Numbers from this country are not supported yet' } });
+      return;
+    case 'OTP_UNAVAILABLE':
+      res.status(503).json({ error: { code: 'OTP_UNAVAILABLE', message: 'Sign-in codes are not available yet' } });
+      return;
+    case 'WHATSAPP_UNAVAILABLE':
+      res.status(422).json({
+        error: { code: 'WHATSAPP_UNAVAILABLE', message: 'This number is not on WhatsApp', details: { smsAvailable: result.smsAvailable } },
+      });
+      return;
+    case 'SMS_UNAVAILABLE':
+      res.status(422).json({ error: { code: 'SMS_UNAVAILABLE', message: 'SMS codes are not available for this number', details: { smsAvailable: false } } });
+      return;
+    default:
+      res.setHeader('Retry-After', String(result.retryAfterSeconds));
+      res.status(429).json({
+        error: {
+          code: 'RATE_LIMITED',
+          message: 'Too many codes. Try again later.',
+          details: { reason: result.reason, retryAfterSeconds: result.retryAfterSeconds },
+        },
+      });
+  }
+}
+
 function signInBody(result: SignInResult) {
   if (result.status === 'SIGNED_IN') {
     return {
@@ -110,32 +149,15 @@ export function createPhoneAuthRouter(service: PhoneAuthService): Router {
       if (!parsed.success) return validationError(res, parsed.error);
 
       const result = await service.requestCode({ ...parsed.data, ip: clientIp(req) });
-      if (result.ok) {
-        res.status(200).json({
-          data: {
-            requestId: result.requestId,
-            codeLength: L.codeLength,
-            expiresInSeconds: L.codeTtlSeconds,
-            resendAfterSeconds: L.resendAfterSeconds,
-            channel: 'WHATSAPP',
-          },
-        });
-        return;
-      }
-      if (result.error === 'INVALID_PHONE') {
-        res.status(400).json({ error: { code: 'INVALID_PHONE', message: 'Enter a 10-digit Indian mobile number' } });
-        return;
-      }
-      if (result.error === 'OTP_UNAVAILABLE') {
-        res.status(503).json({ error: { code: 'OTP_UNAVAILABLE', message: 'Sign-in codes are not available yet' } });
-        return;
-      }
-      res.setHeader('Retry-After', String(result.retryAfterSeconds));
-      res.status(429).json({
-        error: {
-          code: 'RATE_LIMITED',
-          message: 'Too many codes. Try again later.',
-          details: { reason: result.reason, retryAfterSeconds: result.retryAfterSeconds },
+      if (!result.ok) return sendCodeFailure(res, result);
+      res.status(200).json({
+        data: {
+          requestId: result.requestId,
+          codeLength: L.codeLength,
+          expiresInSeconds: L.codeTtlSeconds,
+          resendAfterSeconds: L.resendAfterSeconds,
+          channel: result.channel,
+          smsAvailable: result.smsAvailable,
         },
       });
     } catch (err) {
@@ -146,12 +168,12 @@ export function createPhoneAuthRouter(service: PhoneAuthService): Router {
   router.get('/otp/request/:requestId', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const requestId = String(req.params.requestId ?? '');
-      const delivery = uuid.safeParse(requestId).success ? await service.deliveryStatus(requestId) : null;
-      if (!delivery) {
+      const status = uuid.safeParse(requestId).success ? await service.deliveryStatus(requestId) : null;
+      if (!status) {
         res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Code request not found' } });
         return;
       }
-      res.status(200).json({ data: { delivery } });
+      res.status(200).json({ data: status });
     } catch (err) {
       next(err);
     }
@@ -266,10 +288,23 @@ export function createPhoneAccountRouter(
     try {
       const parsed = PhoneChangeRequestSchema.safeParse(req.body);
       if (!parsed.success) return validationError(res, parsed.error);
-      const result = await service.requestPhoneChange({ userId: req.authContext!.userId, newPhone: parsed.data.newPhone, installId: parsed.data.installId, ip: clientIp(req) });
+      const result = await service.requestPhoneChange({
+        userId: req.authContext!.userId,
+        newPhone: parsed.data.newPhone,
+        installId: parsed.data.installId,
+        channel: parsed.data.channel,
+        ip: clientIp(req),
+      });
       if (result.ok) {
         res.status(200).json({
-          data: { requestId: result.requestId, codeLength: L.codeLength, expiresInSeconds: L.codeTtlSeconds, resendAfterSeconds: L.resendAfterSeconds, channel: 'WHATSAPP' },
+          data: {
+            requestId: result.requestId,
+            codeLength: L.codeLength,
+            expiresInSeconds: L.codeTtlSeconds,
+            resendAfterSeconds: L.resendAfterSeconds,
+            channel: result.channel,
+            smsAvailable: result.smsAvailable,
+          },
         });
         return;
       }
@@ -277,18 +312,7 @@ export function createPhoneAccountRouter(
         res.status(400).json({ error: { code: 'SAME_NUMBER', message: 'That is already your number' } });
         return;
       }
-      if (result.error === 'INVALID_PHONE') {
-        res.status(400).json({ error: { code: 'INVALID_PHONE', message: 'Enter a 10-digit Indian mobile number' } });
-        return;
-      }
-      if (result.error === 'OTP_UNAVAILABLE') {
-        res.status(503).json({ error: { code: 'OTP_UNAVAILABLE', message: 'Sign-in codes are not available yet' } });
-        return;
-      }
-      res.setHeader('Retry-After', String(result.retryAfterSeconds));
-      res.status(429).json({
-        error: { code: 'RATE_LIMITED', message: 'Too many codes. Try again later.', details: { reason: result.reason, retryAfterSeconds: result.retryAfterSeconds } },
-      });
+      return sendCodeFailure(res, result);
     } catch (err) {
       next(err);
     }

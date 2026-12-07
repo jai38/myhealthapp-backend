@@ -1,6 +1,7 @@
 export type OtpDelivery = 'PENDING' | 'SENT' | 'DELIVERED' | 'WHATSAPP_UNAVAILABLE' | 'FAILED';
 export type ConsentKind = 'TERMS' | 'HEALTH_DATA';
 export type OtpPurpose = 'SIGN_IN' | 'PHONE_CHANGE';
+export type OtpChannel = 'WHATSAPP' | 'SMS';
 
 export interface OtpRequestRow {
   id: string;
@@ -12,6 +13,7 @@ export interface OtpRequestRow {
   /** SIGN_IN only. */
   termsVersion: string | null;
   purpose: OtpPurpose;
+  channel: OtpChannel;
   /** PHONE_CHANGE only: the account moving to this number. */
   userId: string | null;
   expiresAt: Date;
@@ -96,13 +98,16 @@ export interface PhoneAuthStore {
   // Codes
   createOtpRequest(
     row: Omit<OtpRequestRow, 'id' | 'createdAt' | 'attempts' | 'consumedAt' | 'cancelledAt' | 'delivery' | 'providerMessageId' | 'purpose' | 'userId'> &
-      Partial<Pick<OtpRequestRow, 'purpose' | 'userId'>>,
+      Partial<Pick<OtpRequestRow, 'purpose' | 'userId' | 'channel'>>,
     now: Date,
   ): Promise<OtpRequestRow>;
   cancelOpenOtpRequests(phoneHmac: string, now: Date): Promise<void>;
-  countOtpRequests(key: CountKey, since: Date): Promise<number>;
-  /** Creation times of this number's requests since `since`, oldest first. */
-  otpRequestTimes(phoneHmac: string, since: Date): Promise<Date[]>;
+  /** Without `channel`, counts codes on both channels. */
+  countOtpRequests(key: CountKey, since: Date, channel?: OtpChannel): Promise<number>;
+  /** Creation times of this number's requests since `since`, oldest first. Without `channel`, both channels. */
+  otpRequestTimes(phoneHmac: string, since: Date, channel?: OtpChannel): Promise<Date[]>;
+  /** True when a WhatsApp code was requested for this number from this install, for this purpose, since `since`. */
+  hasWhatsAppAttempt(phoneHmac: string, installIdHmac: string, purpose: OtpPurpose, since: Date): Promise<boolean>;
   getOtpRequest(id: string): Promise<OtpRequestRow | null>;
   /**
    * Reserves one try before the code is compared: adds 1 to attempts only while the code is open,
