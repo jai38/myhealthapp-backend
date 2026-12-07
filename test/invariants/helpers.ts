@@ -1,33 +1,21 @@
 /**
- * Shared fixture for the invariant kit. One in-memory app, two patients, and a complete set of
- * resources owned by Patient A (document, job, prescription, timeline event, medications, dose,
- * report) so every invariant test can aim Patient B at real identifiers.
+ * Shared fixture for the invariant kit. The real app on Postgres (memory storage only), two patients,
+ * and a complete set of resources owned by Patient A (document, job, prescription, timeline event,
+ * medications, dose, report) so every invariant test can aim Patient B at real identifiers.
  *
- * Tokens use the mock auth adapter format (`mock-access-jwt-<userId>`), which maps to
- * patientProfileId `pat_<userId>`.
+ * Tokens use the mock auth adapter format (`mock-access-jwt-<userId>`); the sign-in middleware then
+ * looks the patient up from the user, exactly as for any other account.
  */
 import crypto from 'crypto';
 import request from 'supertest';
 import { PDFDocument } from 'pdf-lib';
 import type { Express } from 'express';
 import { createApp } from '../../src/app.js';
-import {
-  InMemoryDocumentRepository,
-  InMemoryExtractionJobRepository,
-  InMemoryPrescriptionRepository,
-  InMemoryUploadIntentRepository,
-  InMemoryTimelineRepository,
-  InMemoryMedicationRepository,
-} from '../../src/modules/persistence/repositories.js';
 import { MemoryStorageProvider } from '../../src/modules/storage/storage-provider.js';
 import { MockPrescriptionExtractionProvider } from '../../src/modules/ai-extraction/provider.js';
-import { InMemoryPatientAccessRepository } from '../../src/modules/access/patient-access.js';
+import { createPatient, setAccessRevoked, type TestPatient } from '../support/db.js';
 
 export const API = '/api/v1';
-export const PATIENT_A = 'pat_userA';
-export const PATIENT_B = 'pat_userB';
-export const TOKEN_A = 'Bearer mock-access-jwt-userA';
-export const TOKEN_B = 'Bearer mock-access-jwt-userB';
 
 /** Strings that must never leak into logs, audit rows, or another patient's responses. */
 export const PLANTED = {
@@ -50,50 +38,46 @@ export async function makePdf(label = 'Doctor Prescription Note'): Promise<Buffe
 
 export interface World {
   app: Express;
-  /** The single access guard's store: revoke to prove every data route goes through it. */
-  access: InMemoryPatientAccessRepository;
   storage: MemoryStorageProvider;
-  repos: {
-    docRepo: InMemoryDocumentRepository;
-    jobRepo: InMemoryExtractionJobRepository;
-    prescriptionRepo: InMemoryPrescriptionRepository;
-    uploadIntentRepo: InMemoryUploadIntentRepository;
-    timelineRepo: InMemoryTimelineRepository;
-    medicationRepo: InMemoryMedicationRepository;
-  };
+  /** Two synthetic accounts, each with their own patient profile in Postgres. */
+  A: TestPatient;
+  B: TestPatient;
+  /** The single access guard's data: revoke to prove every data route goes through it. */
+  revokeAccess(p: TestPatient): Promise<void>;
+  grantAccess(p: TestPatient): Promise<void>;
 }
 
-export function buildWorld(extractionProvider?: MockPrescriptionExtractionProvider): World {
-  const uploadIntentRepo = new InMemoryUploadIntentRepository();
-  const docRepo = new InMemoryDocumentRepository();
-  const jobRepo = new InMemoryExtractionJobRepository();
-  const prescriptionRepo = new InMemoryPrescriptionRepository(jobRepo, docRepo);
-  const timelineRepo = new InMemoryTimelineRepository(prescriptionRepo, docRepo);
-  const medicationRepo = new InMemoryMedicationRepository(prescriptionRepo, docRepo);
-  prescriptionRepo.setMedicationRepository(medicationRepo);
-  const storage = new MemoryStorageProvider(uploadIntentRepo);
-  const access = new InMemoryPatientAccessRepository((userId, patientProfileId) => patientProfileId === `pat_${userId}`);
+/** Needs useDb() in the calling file. The app is the real one, on Postgres; only storage is in memory. */
+export async function buildWorld(
+  extractionProvider?: MockPrescriptionExtractionProvider,
+  /** Fixed patient ids, for suites that build key shapes at collection time. */
+  ids: { A?: string; B?: string } = {},
+): Promise<World> {
+  const A = await createPatient({ patientProfileId: ids.A });
+  const B = await createPatient({ patientProfileId: ids.B });
+  const storage = new MemoryStorageProvider();
   const app = createApp({
-    patientAccessRepo: access,
     storageProvider: storage,
-    docRepo,
-    jobRepo,
-    prescriptionRepo,
-    timelineRepo,
-    medicationRepo,
-    uploadIntentRepo,
     extractionProvider: extractionProvider ?? new MockPrescriptionExtractionProvider({ mode: 'CLEAN' }),
   });
-  return { app, access, storage, repos: { docRepo, jobRepo, prescriptionRepo, uploadIntentRepo, timelineRepo, medicationRepo } };
+  return {
+    app,
+    storage,
+    A,
+    B,
+    revokeAccess: (p) => setAccessRevoked(p, true),
+    grantAccess: (p) => setAccessRevoked(p, false),
+  };
 }
 
 /** Uploads a real PDF for the given patient through the real intent/confirm endpoints. */
 export async function uploadDocument(
   w: World,
-  token: string,
-  patientProfileId: string,
+  who: TestPatient,
   filename = 'rx.pdf',
 ): Promise<{ documentId: string; storageKey: string }> {
+  const token = who.token;
+  const patientProfileId = who.patientProfileId;
   const bytes = await makePdf();
   const intent = await request(w.app)
     .post(`${API}/documents/upload-intent`)
@@ -152,48 +136,48 @@ export interface PatientAResources {
 
 /** Builds a full set of resources owned by Patient A. */
 export async function seedPatientA(w: World): Promise<PatientAResources> {
-  const { documentId, storageKey } = await uploadDocument(w, TOKEN_A, PATIENT_A, PLANTED.filename);
-  const second = await uploadDocument(w, TOKEN_A, PATIENT_A, 'second.pdf');
+  const { documentId, storageKey } = await uploadDocument(w, w.A, PLANTED.filename);
+  const second = await uploadDocument(w, w.A, 'second.pdf');
 
   const queued = await request(w.app)
     .post(`${API}/prescriptions/extract-job`)
-    .set('Authorization', TOKEN_A)
+    .set('Authorization', w.A.token)
     .send({ documentId: second.documentId, autoProcess: false });
   if (queued.status !== 202) throw new Error(`queued job failed: ${queued.status}`);
 
   const job = await request(w.app)
     .post(`${API}/prescriptions/extract-job`)
-    .set('Authorization', TOKEN_A)
+    .set('Authorization', w.A.token)
     .send({ documentId });
   if (job.status !== 202) throw new Error(`job failed: ${job.status}`);
   const jobId: string = job.body.data.id;
 
   const rx = await request(w.app)
     .post(`${API}/prescriptions/${jobId}/confirm`)
-    .set('Authorization', TOKEN_A)
+    .set('Authorization', w.A.token)
     .send(reviewBody());
   if (rx.status !== 201) throw new Error(`confirm failed: ${rx.status} ${JSON.stringify(rx.body)}`);
 
-  const timeline = await request(w.app).get(`${API}/timeline`).set('Authorization', TOKEN_A);
-  const meds = await request(w.app).get(`${API}/medications`).set('Authorization', TOKEN_A);
+  const timeline = await request(w.app).get(`${API}/timeline`).set('Authorization', w.A.token);
+  const meds = await request(w.app).get(`${API}/medications`).set('Authorization', w.A.token);
 
   const manual = await request(w.app)
     .post(`${API}/medications`)
-    .set('Authorization', TOKEN_A)
+    .set('Authorization', w.A.token)
     .send({ nameAsWritten: 'Manual-A-Med', reminderTimes: ['08:00', '20:00'] });
   if (manual.status !== 201) throw new Error(`manual med failed: ${manual.status} ${JSON.stringify(manual.body)}`);
 
-  const doses = await request(w.app).get(`${API}/medications/doses`).set('Authorization', TOKEN_A);
+  const doses = await request(w.app).get(`${API}/medications/doses`).set('Authorization', w.A.token);
   if (!doses.body.data?.length) throw new Error('no doses were generated for Patient A');
 
   const allergy = await request(w.app)
     .post(`${API}/patient/allergies`)
-    .set('Authorization', TOKEN_A)
+    .set('Authorization', w.A.token)
     .send({ allergenAsTyped: PLANTED.allergen, reaction: PLANTED.reaction, severity: 'MODERATE' });
   if (allergy.status !== 201) throw new Error(`allergy failed: ${allergy.status}`);
   const profile = await request(w.app)
     .put(`${API}/patient/health-profile`)
-    .set('Authorization', TOKEN_A)
+    .set('Authorization', w.A.token)
     .send({ height: { value: 163, unit: 'cm' }, weight: { value: 58.5, unit: 'kg' }, bloodGroup: 'B_POS' });
   if (profile.status !== 200) throw new Error(`health profile failed: ${profile.status}`);
 

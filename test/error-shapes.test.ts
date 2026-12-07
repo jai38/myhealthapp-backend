@@ -5,9 +5,10 @@ import { z } from 'zod';
 import type { Express, Request, Response } from 'express';
 import { createApp } from '../src/app.js';
 import { errorHandler } from '../src/middleware/errorHandler.js';
+import { createPatient, useDb } from './support/db.js';
 
 const API = '/api/v1';
-const TOKEN = 'Bearer mock-access-jwt-userA';
+let TOKEN: string;
 const PLANTED = 'Asha Test Testmed A 500 mg';
 
 function expectFields(body: any): void {
@@ -20,21 +21,23 @@ function expectFields(body: any): void {
 }
 
 describe('Error shapes', () => {
+  useDb('file');
   let app: Express;
-  beforeAll(() => {
+  beforeAll(async () => {
+    TOKEN = (await createPatient()).token;
     app = createApp();
   });
 
   describe('a malformed JSON body', () => {
-    const cases: Array<[string, string, string | undefined]> = [
-      ['POST', `${API}/auth/login`, undefined],
-      ['POST', `${API}/medications`, TOKEN],
-      ['POST', `${API}/documents/confirm-upload`, TOKEN],
+    const cases: Array<[string, string, boolean]> = [
+      ['POST', `${API}/auth/login`, false],
+      ['POST', `${API}/medications`, true],
+      ['POST', `${API}/documents/confirm-upload`, true],
     ];
 
-    it.each(cases)('%s %s answers 400 INVALID_JSON, not 500, and echoes nothing', async (_m, path, token) => {
+    it.each(cases)('%s %s answers 400 INVALID_JSON, not 500, and echoes nothing', async (_m, path, authed) => {
       let req = request(app).post(path).set('Content-Type', 'application/json');
-      if (token) req = req.set('Authorization', token);
+      if (authed) req = req.set('Authorization', TOKEN);
       const res = await req.send(`{"nameAsWritten": "${PLANTED}",`);
       expect(res.status).toBe(400);
       expect(res.body).toEqual({ error: { code: 'INVALID_JSON', message: 'The request body is not valid JSON' } });

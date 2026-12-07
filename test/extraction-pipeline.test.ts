@@ -4,22 +4,23 @@ import { PDFDocument } from 'pdf-lib';
 import { createApp } from '../src/app.js';
 import { MemoryStorageProvider } from '../src/modules/storage/storage-provider.js';
 import { MockPrescriptionExtractionProvider } from '../src/modules/ai-extraction/provider.js';
-import {
-  InMemoryDocumentRepository,
-  InMemoryExtractionJobRepository,
-  InMemoryPrescriptionRepository,
-  InMemoryUploadIntentRepository,
-} from '../src/modules/persistence/repositories.js';
+import { PrismaDocumentRepository } from '../src/modules/documents/document-repository.js';
+import { PrismaExtractionJobRepository } from '../src/modules/ai-extraction/extraction-job-repository.js';
+import { asSystem } from '../src/modules/persistence/patient-context.js';
+import { getPrismaClient } from '../src/modules/persistence/database.js';
+import { createPatient, sys, useDb, type TestPatient } from './support/db.js';
 
 describe('Prescription Extraction Job Lifecycle & Patient Confirmation', () => {
-  const userAToken = 'Bearer mock-access-jwt-userA'; // pat_userA
-  const userBToken = 'Bearer mock-access-jwt-userB'; // pat_userB
+  useDb();
+  let userA: TestPatient;
+  let userB: TestPatient;
+  let userAToken: string;
+  let userBToken: string;
 
   let storageProvider: MemoryStorageProvider;
-  let docRepo: InMemoryDocumentRepository;
-  let jobRepo: InMemoryExtractionJobRepository;
-  let prescriptionRepo: InMemoryPrescriptionRepository;
-  let uploadIntentRepo: InMemoryUploadIntentRepository;
+  // Trusted direct access, to inspect and poke rows the way a worker would. The apps below use their own scoped repositories.
+  const docRepo = asSystem(new PrismaDocumentRepository());
+  const jobRepo = asSystem(new PrismaExtractionJobRepository());
 
   async function createValidPdfBuffer(pageCount = 1): Promise<Buffer> {
     const pdfDoc = await PDFDocument.create();
@@ -58,12 +59,12 @@ describe('Prescription Extraction Job Lifecycle & Patient Confirmation', () => {
     return confirmRes.body.data.id;
   }
 
-  beforeEach(() => {
-    uploadIntentRepo = new InMemoryUploadIntentRepository();
-    storageProvider = new MemoryStorageProvider(uploadIntentRepo);
-    docRepo = new InMemoryDocumentRepository();
-    jobRepo = new InMemoryExtractionJobRepository();
-    prescriptionRepo = new InMemoryPrescriptionRepository(jobRepo, docRepo);
+  beforeEach(async () => {
+    userA = await createPatient();
+    userB = await createPatient();
+    userAToken = userA.token;
+    userBToken = userB.token;
+    storageProvider = new MemoryStorageProvider();
   });
 
 
@@ -71,9 +72,6 @@ describe('Prescription Extraction Job Lifecycle & Patient Confirmation', () => {
     const mockProvider = new MockPrescriptionExtractionProvider({ mode: 'CLEAN' });
     const app = createApp({
       storageProvider,
-      docRepo,
-      jobRepo,
-      prescriptionRepo,
       extractionProvider: mockProvider,
     });
 
@@ -102,7 +100,7 @@ describe('Prescription Extraction Job Lifecycle & Patient Confirmation', () => {
   });
 
   it('enforces idempotency on duplicate job submissions with the same key', async () => {
-    const app = createApp({ storageProvider, docRepo, jobRepo, prescriptionRepo });
+    const app = createApp({ storageProvider });
     const documentId = await uploadTestDocument(app);
     const customIdempotencyKey = 'client-unique-request-xyz-123';
 
@@ -127,7 +125,7 @@ describe('Prescription Extraction Job Lifecycle & Patient Confirmation', () => {
   });
 
   it('proves atomic job claiming prevents concurrent duplicate worker processing', async () => {
-    const app = createApp({ storageProvider, docRepo, jobRepo, prescriptionRepo });
+    const app = createApp({ storageProvider });
     const documentId = await uploadTestDocument(app);
 
     const submitRes = await request(app)
@@ -149,7 +147,7 @@ describe('Prescription Extraction Job Lifecycle & Patient Confirmation', () => {
   });
 
   it('allows job cancellation before completion and prevents late provider response from overwriting CANCELLED state', async () => {
-    const app = createApp({ storageProvider, docRepo, jobRepo, prescriptionRepo });
+    const app = createApp({ storageProvider });
     const documentId = await uploadTestDocument(app);
 
     // Submit with autoProcess: false
@@ -183,9 +181,6 @@ describe('Prescription Extraction Job Lifecycle & Patient Confirmation', () => {
   it('refuses to cancel a SUCCEEDED job with 400, not 500, and leaves it SUCCEEDED', async () => {
     const app = createApp({
       storageProvider,
-      docRepo,
-      jobRepo,
-      prescriptionRepo,
       extractionProvider: new MockPrescriptionExtractionProvider({ mode: 'CLEAN' }),
     });
     const documentId = await uploadTestDocument(app);
@@ -215,9 +210,6 @@ describe('Prescription Extraction Job Lifecycle & Patient Confirmation', () => {
     const failingProvider = new MockPrescriptionExtractionProvider({ mode: 'PROVIDER_ERROR' });
     const app = createApp({
       storageProvider,
-      docRepo,
-      jobRepo,
-      prescriptionRepo,
       extractionProvider: failingProvider,
     });
     const documentId = await uploadTestDocument(app);
@@ -257,7 +249,7 @@ describe('Prescription Extraction Job Lifecycle & Patient Confirmation', () => {
   });
 
   it('recovers jobs left in PROCESSING state after worker interruption', async () => {
-    const app = createApp({ storageProvider, docRepo, jobRepo, prescriptionRepo });
+    const app = createApp({ storageProvider });
     const documentId = await uploadTestDocument(app);
 
     const submitRes = await request(app)
@@ -269,7 +261,7 @@ describe('Prescription Extraction Job Lifecycle & Patient Confirmation', () => {
     await jobRepo.claimJobForProcessing(jobId);
 
     // Simulate worker crash: job remains in PROCESSING with old timestamp
-    await jobRepo.setJobStartedAtForTesting(jobId, new Date(Date.now() - 120000)); // 2 minutes ago
+    await sys(() => getPrismaClient().extractionJob.update({ where: { id: jobId }, data: { startedAt: new Date(Date.now() - 120000) } })); // 2 minutes ago
 
     const recovered = await jobRepo.recoverStaleProcessingJobs(60000); // threshold 1 min
     expect(recovered.length).toBe(1);
@@ -279,7 +271,7 @@ describe('Prescription Extraction Job Lifecycle & Patient Confirmation', () => {
   });
 
   it('guarantees unreviewed AI output NEVER appears as verified clinical data in the timeline', async () => {
-    const app = createApp({ storageProvider, docRepo, jobRepo, prescriptionRepo });
+    const app = createApp({ storageProvider });
     const documentId = await uploadTestDocument(app);
 
     // Run extraction to SUCCEEDED state
@@ -301,9 +293,6 @@ describe('Prescription Extraction Job Lifecycle & Patient Confirmation', () => {
     const failingProvider = new MockPrescriptionExtractionProvider({ mode: 'PROVIDER_ERROR' });
     const app = createApp({
       storageProvider,
-      docRepo,
-      jobRepo,
-      prescriptionRepo,
       extractionProvider: failingProvider,
     });
     const documentId = await uploadTestDocument(app);
@@ -337,9 +326,6 @@ describe('Prescription Extraction Job Lifecycle & Patient Confirmation', () => {
   it('executes explicit patient confirmation, preserves exact text, enforces medical safety rules', async () => {
     const app = createApp({
       storageProvider,
-      docRepo,
-      jobRepo,
-      prescriptionRepo,
       extractionProvider: new MockPrescriptionExtractionProvider({ mode: 'CLEAN' }),
     });
     const documentId = await uploadTestDocument(app);
@@ -392,7 +378,7 @@ describe('Prescription Extraction Job Lifecycle & Patient Confirmation', () => {
     expect(confirmRes.status).toBe(201);
     expect(confirmRes.body.data).toHaveProperty('prescription');
     expect(confirmRes.body.data.prescription).toHaveProperty('documentId', documentId);
-    expect(confirmRes.body.data.prescription).toHaveProperty('confirmedByUserId', 'userA');
+    expect(confirmRes.body.data.prescription).toHaveProperty('confirmedByUserId', userA.userId);
     expect(confirmRes.body.data.prescription.reviewStatus).toBe('CONFIRMED');
 
     // Verify exact name as written preserved
@@ -428,9 +414,6 @@ describe('Prescription Extraction Job Lifecycle & Patient Confirmation', () => {
     // Instance 1 creates and confirms prescription
     const appInstance1 = createApp({
       storageProvider,
-      docRepo,
-      jobRepo,
-      prescriptionRepo,
       extractionProvider: new MockPrescriptionExtractionProvider({ mode: 'CLEAN' }),
     });
     const documentId = await uploadTestDocument(appInstance1);
@@ -460,7 +443,7 @@ describe('Prescription Extraction Job Lifecycle & Patient Confirmation', () => {
       .send(patientReviewPayload);
 
     // Reinitialize brand new service/app instance pointing to the SAME durable repositories
-    const appInstance2 = createApp({ storageProvider, docRepo, jobRepo, prescriptionRepo });
+    const appInstance2 = createApp({ storageProvider });
 
     // Verify timeline records survived service reinitialization
     const timelineRes = await request(appInstance2)
@@ -481,7 +464,7 @@ describe('Prescription Extraction Job Lifecycle & Patient Confirmation', () => {
   });
 
   it('rejects cross-user access to extraction jobs (User B accessing User A job returns 404)', async () => {
-    const app = createApp({ storageProvider, docRepo, jobRepo, prescriptionRepo });
+    const app = createApp({ storageProvider });
     const documentId = await uploadTestDocument(app, userAToken);
 
     const submitRes = await request(app)

@@ -11,25 +11,26 @@ import {
   parserConcurrency,
   MAX_FILE_SIZE_BYTES,
 } from '../src/modules/storage/file-parser-validator.js';
-import {
-  InMemoryDocumentRepository,
-  InMemoryUploadIntentRepository,
-} from '../src/modules/persistence/repositories.js';
-import { DocumentService } from '../src/modules/documents/document-service.js';
+import { PrismaDocumentRepository } from '../src/modules/documents/document-repository.js';
+import { PrismaUploadIntentRepository } from '../src/modules/documents/upload-intent-repository.js';
+import { asSystem } from '../src/modules/persistence/patient-context.js';
+import { createPatient, useDb } from './support/db.js';
 import { createApp } from '../src/app.js';
 import request from 'supertest';
 
 describe('Blocker A & C: Storage Key Validation, Upload Intent Lifecycle & Retry Semantics', () => {
-  let uploadIntentRepo: InMemoryUploadIntentRepository;
-  let docRepo: InMemoryDocumentRepository;
+  useDb();
+  // Trusted direct access to inspect and seed rows. The app below uses its own scoped repositories.
+  const uploadIntentRepo = asSystem(new PrismaUploadIntentRepository());
+  const docRepo = asSystem(new PrismaDocumentRepository());
   let storageProvider: MemoryStorageProvider;
-  let docService: DocumentService;
   let app: any;
 
-  const patientA = 'pat_userA';
-  const patientB = 'pat_userB';
-  const userAToken = 'Bearer mock-access-jwt-userA';
-  const userBToken = 'Bearer mock-access-jwt-userB';
+  // Fixed ids so the key-shape tests below don't need a database; the patients are created in beforeEach.
+  const patientA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const patientB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  let userAToken: string;
+  let userBToken: string;
 
   async function createValidPdfBuffer(pageCount = 1): Promise<Buffer> {
     const pdfDoc = await PDFDocument.create();
@@ -41,12 +42,11 @@ describe('Blocker A & C: Storage Key Validation, Upload Intent Lifecycle & Retry
     return Buffer.from(pdfBytes);
   }
 
-  beforeEach(() => {
-    uploadIntentRepo = new InMemoryUploadIntentRepository();
-    storageProvider = new MemoryStorageProvider(uploadIntentRepo);
-    docRepo = new InMemoryDocumentRepository();
-    docService = new DocumentService(storageProvider, docRepo);
-    app = createApp({ storageProvider, docRepo, uploadIntentRepo });
+  beforeEach(async () => {
+    userAToken = (await createPatient({ patientProfileId: patientA })).token;
+    userBToken = (await createPatient({ patientProfileId: patientB })).token;
+    storageProvider = new MemoryStorageProvider();
+    app = createApp({ storageProvider });
     parserConcurrency.reset();
   });
 

@@ -17,18 +17,21 @@ import {
   S3StorageProvider,
   MemoryStorageProvider,
 } from '../../src/modules/storage/storage-provider.js';
-import { InMemoryUploadIntentRepository } from '../../src/modules/persistence/repositories.js';
+import { PrismaUploadIntentRepository } from '../../src/modules/documents/upload-intent-repository.js';
+import { resetDb, useDb } from '../support/db.js';
+import { runAsPatient } from '../../src/modules/persistence/patient-context.js';
 import {
   API,
-  TOKEN_A,
-  PATIENT_A,
-  PATIENT_B,
   buildWorld,
   seedPatientA,
   type PatientAResources,
   type World,
 } from './helpers.js';
 
+// Fixed ids so key shapes can be listed when the file is collected; the world below creates these patients.
+const PATIENT_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const PATIENT_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const FIXED = { A: PATIENT_A, B: PATIENT_B };
 const MAX_TTL_SECONDS = 15 * 60;
 const uuid = () => crypto.randomUUID();
 
@@ -82,10 +85,10 @@ describe('Invariant: storage key format', () => {
   });
 
   describe.each([
-    ['MemoryStorageProvider', () => new MemoryStorageProvider(new InMemoryUploadIntentRepository())],
+    ['MemoryStorageProvider', () => new MemoryStorageProvider(new PrismaUploadIntentRepository())],
     [
       'S3StorageProvider',
-      () => new S3StorageProvider(new InMemoryUploadIntentRepository(), { endpoint: 'http://localhost:9' }),
+      () => new S3StorageProvider(new PrismaUploadIntentRepository(), { endpoint: 'http://localhost:9' }),
     ],
   ])('%s refuses malformed keys before touching storage', (_name, make) => {
     const bytes = Buffer.from('%PDF-1.4');
@@ -101,18 +104,19 @@ describe('Invariant: storage key format', () => {
 
   describe('at the HTTP boundary', () => {
     let w: World;
-    beforeAll(() => {
-      w = buildWorld();
+    useDb('file');
+    beforeAll(async () => {
+      w = await buildWorld(undefined, FIXED);
     });
 
     it.each(badKeys(PATIENT_A))('confirm-upload rejects %s and creates no document', async (_l, storageKey) => {
       const res = await request(w.app)
         .post(`${API}/documents/confirm-upload`)
-        .set('Authorization', TOKEN_A)
+        .set('Authorization', w.A.token)
         .send({ storageKey, mimeType: 'application/pdf' });
       expect(res.status).toBe(404);
       expect(res.body.error.code).toBe('NOT_FOUND');
-      const list = await request(w.app).get(`${API}/documents`).set('Authorization', TOKEN_A);
+      const list = await request(w.app).get(`${API}/documents`).set('Authorization', w.A.token);
       expect(list.body.data).toEqual([]);
     });
 
@@ -121,7 +125,7 @@ describe('Invariant: storage key format', () => {
       async (storageKey) => {
         const res = await request(w.app)
           .post(`${API}/documents/confirm-upload`)
-          .set('Authorization', TOKEN_A)
+          .set('Authorization', w.A.token)
           .send({ storageKey });
         expect(res.status).toBeLessThan(500);
         expect(res.status).toBeGreaterThanOrEqual(400);
@@ -131,10 +135,10 @@ describe('Invariant: storage key format', () => {
     it.each([[['documents', PATIENT_A]], [{ a: 1 }], [12345]])('confirm-upload never accepts a non-string storageKey %j', async (storageKey) => {
       const res = await request(w.app)
         .post(`${API}/documents/confirm-upload`)
-        .set('Authorization', TOKEN_A)
+        .set('Authorization', w.A.token)
         .send({ storageKey });
       expect(res.status).toBeGreaterThanOrEqual(400);
-      const list = await request(w.app).get(`${API}/documents`).set('Authorization', TOKEN_A);
+      const list = await request(w.app).get(`${API}/documents`).set('Authorization', w.A.token);
       expect(list.body.data).toEqual([]);
     });
 
@@ -143,7 +147,7 @@ describe('Invariant: storage key format', () => {
       for (const filename of filenames) {
         const res = await request(w.app)
           .post(`${API}/documents/upload-intent`)
-          .set('Authorization', TOKEN_A)
+          .set('Authorization', w.A.token)
           .send({ filename, mimeType: 'application/pdf', fileSizeBytes: 2000 });
         if (res.status !== 200) continue; // rejecting a hostile filename is also acceptable
         const key: string = res.body.data.storageKey;
@@ -157,13 +161,17 @@ describe('Invariant: storage key format', () => {
   });
 
   it('S3 provider issues keys in the same exact format', async () => {
-    const p = new S3StorageProvider(new InMemoryUploadIntentRepository(), { endpoint: 'http://localhost:9' });
-    const intent = await p.createUploadIntent({
-      patientProfileId: PATIENT_A,
-      filename: 'weird.name.pdf',
-      mimeType: 'application/pdf',
-      fileSizeBytes: 5000,
-    });
+    await resetDb();
+    await buildWorld(undefined, FIXED);
+    const p = new S3StorageProvider(new PrismaUploadIntentRepository(), { endpoint: 'http://localhost:9' });
+    const intent = await runAsPatient(PATIENT_A, () =>
+      p.createUploadIntent({
+        patientProfileId: PATIENT_A,
+        filename: 'weird.name.pdf',
+        mimeType: 'application/pdf',
+        fileSizeBytes: 5000,
+      }),
+    );
     expect(intent.storageKey).toMatch(new RegExp(`^documents/${PATIENT_A}/[0-9a-f-]{36}$`));
   });
 });
@@ -171,8 +179,9 @@ describe('Invariant: storage key format', () => {
 describe('Invariant: signed URL lifetime is at most 15 minutes', () => {
   let w: World;
   let a: PatientAResources;
+  useDb('file');
   beforeAll(async () => {
-    w = buildWorld();
+    w = await buildWorld(undefined, FIXED);
     a = await seedPatientA(w);
   });
 
@@ -183,25 +192,27 @@ describe('Invariant: signed URL lifetime is at most 15 minutes', () => {
   };
 
   it('S3 pre-signed upload (PUT) URL', async () => {
-    const p = new S3StorageProvider(new InMemoryUploadIntentRepository(), { endpoint: 'http://localhost:9' });
-    const intent = await p.createUploadIntent({
-      patientProfileId: PATIENT_A,
-      filename: 'a.pdf',
-      mimeType: 'application/pdf',
-      fileSizeBytes: 5000,
-    });
+    const p = new S3StorageProvider(new PrismaUploadIntentRepository(), { endpoint: 'http://localhost:9' });
+    const intent = await runAsPatient(PATIENT_A, () =>
+      p.createUploadIntent({
+        patientProfileId: PATIENT_A,
+        filename: 'a.pdf',
+        mimeType: 'application/pdf',
+        fileSizeBytes: 5000,
+      }),
+    );
     expect(intent.expiresInSeconds).toBeLessThanOrEqual(MAX_TTL_SECONDS);
     expect(amzExpires(intent.uploadSignedUrl)).toBeLessThanOrEqual(MAX_TTL_SECONDS);
   });
 
   it('S3 pre-signed download (GET) URL', async () => {
-    const p = new S3StorageProvider(new InMemoryUploadIntentRepository(), { endpoint: 'http://localhost:9' });
+    const p = new S3StorageProvider(new PrismaUploadIntentRepository(), { endpoint: 'http://localhost:9' });
     const url = await p.getDownloadSignedUrl(`documents/${PATIENT_A}/${uuid()}`, PATIENT_A);
     expect(amzExpires(url)).toBeLessThanOrEqual(MAX_TTL_SECONDS);
   });
 
   it('Memory provider download URL', async () => {
-    const mem = new MemoryStorageProvider(new InMemoryUploadIntentRepository());
+    const mem = new MemoryStorageProvider(new PrismaUploadIntentRepository());
     const key = `documents/${PATIENT_A}/${uuid()}`;
     await mem.putObject(key, PATIENT_A, Buffer.from('x'), 'application/pdf');
     const url = await mem.getDownloadSignedUrl(key, PATIENT_A);
@@ -211,7 +222,7 @@ describe('Invariant: signed URL lifetime is at most 15 minutes', () => {
   it('upload-intent response', async () => {
     const res = await request(w.app)
       .post(`${API}/documents/upload-intent`)
-      .set('Authorization', TOKEN_A)
+      .set('Authorization', w.A.token)
       .send({ filename: 'a.pdf', mimeType: 'application/pdf', fileSizeBytes: 3000 });
     expect(res.body.data.expiresInSeconds).toBeLessThanOrEqual(MAX_TTL_SECONDS);
   });
@@ -221,7 +232,7 @@ describe('Invariant: signed URL lifetime is at most 15 minutes', () => {
     ['timeline/:id/document-url', (r: PatientAResources) => `${API}/timeline/${r.eventId}/document-url`],
     ['medications/:id/document-url', (r: PatientAResources) => `${API}/medications/${r.medicationId}/document-url`],
   ])('%s', async (_label, url) => {
-    const res = await request(w.app).get(url(a)).set('Authorization', TOKEN_A);
+    const res = await request(w.app).get(url(a)).set('Authorization', w.A.token);
     expect(res.status).toBe(200);
     expect(res.body.data.signedUrl).toBeTruthy();
     if (res.body.data.expiresInSeconds !== undefined) {

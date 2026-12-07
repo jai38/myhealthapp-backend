@@ -2,7 +2,6 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import crypto from 'node:crypto';
-import type { PrismaClient } from '@prisma/client';
 import { createApp } from '../src/app.js';
 import { env } from '../src/config/env.js';
 import {
@@ -10,105 +9,35 @@ import {
   hashToken,
 } from '../src/modules/auth/auth-adapter.js';
 import { MemoryEmailSender } from '../src/modules/auth/email-service.js';
+import { getPrismaClient } from '../src/modules/persistence/database.js';
+import { asSystem } from '../src/modules/persistence/patient-context.js';
+import { sys, useDb } from './support/db.js';
 
-/**
- * Minimal in-memory stand-in for the Prisma calls the auth adapter makes. It lets the real
- * DatabaseAuthProviderAdapter run in unit tests with no database. It models the cascade the
- * migration defines (deleting a user removes its tokens).
- */
-function createFakePrisma() {
-  type Row = Record<string, any>;
-  const tables: Record<string, Row[]> = {
-    user: [],
-    patientProfile: [],
-    emailVerificationToken: [],
-    passwordResetToken: [],
-    refreshToken: [],
-    auditEvent: [],
-    patientAccess: [],
-  };
+const prisma = () => getPrismaClient();
 
-  const matches = (row: Row, where: Row): boolean =>
-    Object.entries(where).every(([k, v]) => (v === null ? row[k] == null : row[k] === v));
-
-  const delegate = (name: string) => ({
-    create: async ({ data }: { data: Row }) => {
-      if (name === 'user' && tables.user.some((u) => u.email === data.email)) {
-        throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' });
-      }
-      const row = {
-        id: crypto.randomUUID(),
-        createdAt: new Date(),
-        revokedAt: null,
-        passwordChangedAt: null,
-        isVerified: false,
-        ...data,
-      };
-      tables[name].push(row);
-      return row;
-    },
-    findUnique: async ({ where, include }: { where: Row; include?: Row }) => {
-      const row = tables[name].find((r) => matches(r, where));
-      if (!row) return null;
-      if (name === 'user' && include?.patientProfile) {
-        return { ...row, patientProfile: tables.patientProfile.find((p) => p.userId === row.id) ?? null };
-      }
-      return row;
-    },
-    update: async ({ where, data }: { where: Row; data: Row }) => {
-      const row = tables[name].find((r) => matches(r, where));
-      if (!row) throw new Error('not found');
-      Object.assign(row, data);
-      return row;
-    },
-    updateMany: async ({ where, data }: { where: Row; data: Row }) => {
-      const rows = tables[name].filter((r) => matches(r, where));
-      rows.forEach((r) => Object.assign(r, data));
-      return { count: rows.length };
-    },
-    deleteMany: async ({ where }: { where: Row }) => {
-      const doomed = tables[name].filter((r) => matches(r, where));
-      tables[name] = tables[name].filter((r) => !doomed.includes(r));
-      if (name === 'user') {
-        for (const u of doomed) {
-          for (const t of ['emailVerificationToken', 'passwordResetToken', 'refreshToken']) {
-            tables[t] = tables[t].filter((r) => r.userId !== u.id);
-          }
-        }
-      }
-      return { count: doomed.length };
-    },
+/** The rows the adapter wrote, read back from Postgres. */
+async function snap() {
+  return sys(async () => {
+    const p = prisma();
+    return {
+      user: await p.user.findMany({ orderBy: { createdAt: 'asc' } }),
+      patientProfile: await p.patientProfile.findMany({ orderBy: { createdAt: 'asc' } }),
+      patientAccess: await p.patientAccess.findMany(),
+      emailVerificationToken: await p.emailVerificationToken.findMany({ orderBy: { createdAt: 'asc' } }),
+      passwordResetToken: await p.passwordResetToken.findMany({ orderBy: { createdAt: 'asc' } }),
+      refreshToken: await p.refreshToken.findMany({ orderBy: { createdAt: 'asc' } }),
+      auditEvent: await p.auditEvent.findMany({ orderBy: { createdAt: 'asc' } }),
+    };
   });
-
-  const client: any = {
-    user: delegate('user'),
-    patientProfile: delegate('patientProfile'),
-    emailVerificationToken: delegate('emailVerificationToken'),
-    passwordResetToken: delegate('passwordResetToken'),
-    refreshToken: delegate('refreshToken'),
-    auditEvent: delegate('auditEvent'),
-    patientAccess: delegate('patientAccess'),
-    $transaction: async (fn: (tx: any) => Promise<any>) => {
-      const snapshot = JSON.stringify(tables, (_k, v) => v);
-      const dates = new Map<string, Row[]>();
-      for (const [k, v] of Object.entries(tables)) dates.set(k, v.map((r) => ({ ...r })));
-      try {
-        return await fn(client);
-      } catch (err) {
-        // Roll back so atomicity assumptions in the adapter are actually exercised.
-        for (const [k, v] of dates) tables[k] = v;
-        void snapshot;
-        throw err;
-      }
-    },
-  };
-  return { client: client as PrismaClient, tables };
 }
+
+const expireAll = (table: 'emailVerificationToken' | 'passwordResetToken' | 'refreshToken') =>
+  sys(() => (prisma()[table] as any).updateMany({ data: { expiresAt: new Date(Date.now() - 1000) } }));
 
 const PASSWORD = 'correct horse battery';
 
-describe('DatabaseAuthProviderAdapter (auth flows, fake Prisma)', () => {
-  let tables: ReturnType<typeof createFakePrisma>['tables'];
+describe('DatabaseAuthProviderAdapter (auth flows, on Postgres)', () => {
+  useDb();
   let adapter: DatabaseAuthProviderAdapter;
   let sender: MemoryEmailSender;
   let app: ReturnType<typeof createApp>;
@@ -123,16 +52,15 @@ describe('DatabaseAuthProviderAdapter (auth flows, fake Prisma)', () => {
   }
 
   beforeEach(() => {
-    const fake = createFakePrisma();
-    tables = fake.tables;
     sender = new MemoryEmailSender();
-    adapter = new DatabaseAuthProviderAdapter(fake.client, sender);
+    adapter = asSystem(new DatabaseAuthProviderAdapter(prisma(), sender));
     app = createApp({ authAdapter: adapter });
   });
 
   describe('patient access (Phase 6)', () => {
     it('signup creates the patient and its OWNER access row together', async () => {
       await registerVerified('owner@seed.ayoreni.test');
+      const tables = await snap();
       const user = tables.user.find((u) => u.email === 'owner@seed.ayoreni.test')!;
       const profile = tables.patientProfile.find((p) => p.userId === user.id)!;
       expect(tables.patientAccess).toEqual([
@@ -148,7 +76,8 @@ describe('DatabaseAuthProviderAdapter (auth flows, fake Prisma)', () => {
       const login = await request(app).post('/api/v1/auth/login').send({ email: 'hash@example.com', password: PASSWORD });
 
       const reset = latestToken('password-reset');
-      expect(tables.passwordResetToken[0].tokenHash).toBe(hashToken(reset));
+      const tables = await snap();
+      expect(tables.passwordResetToken[0]!.tokenHash).toBe(hashToken(reset));
       expect(JSON.stringify(tables)).not.toContain(reset);
       expect(JSON.stringify(tables)).not.toContain(login.body.data.session.refreshToken);
     });
@@ -156,15 +85,14 @@ describe('DatabaseAuthProviderAdapter (auth flows, fake Prisma)', () => {
 
   describe('email verification', () => {
     it('signup returns a session only when verification is explicitly turned off', async () => {
-      const fake = createFakePrisma();
       const bridgeApp = createApp({
-        authAdapter: new DatabaseAuthProviderAdapter(fake.client, sender, false),
+        authAdapter: asSystem(new DatabaseAuthProviderAdapter(prisma(), sender, false)),
       });
       const signup = await request(bridgeApp).post('/api/v1/auth/signup').send({ email: 'bridge@example.com', password: PASSWORD });
       expect(signup.status).toBe(201);
       expect(signup.body.data.requiresVerification).toBe(false);
       expect(signup.body.data.session.accessToken).toBeTruthy();
-      expect(fake.tables.emailVerificationToken).toHaveLength(0);
+      expect((await snap()).emailVerificationToken).toHaveLength(0);
     });
 
     it('signup issues no session and login is blocked until the email is verified', async () => {
@@ -195,10 +123,10 @@ describe('DatabaseAuthProviderAdapter (auth flows, fake Prisma)', () => {
 
     it('rejects an expired verification token', async () => {
       await request(app).post('/api/v1/auth/signup').send({ email: 'late@example.com', password: PASSWORD });
-      tables.emailVerificationToken[0].expiresAt = new Date(Date.now() - 1000);
+      await expireAll('emailVerificationToken');
       const res = await request(app).post('/api/v1/auth/verify-email').send({ token: latestToken('verification') });
       expect(res.status).toBe(400);
-      expect(tables.user[0].isVerified).toBe(false);
+      expect((await snap()).user[0]!.isVerified).toBe(false);
     });
 
     it('signup for an existing email returns the same reply as a new email and sends no second mail', async () => {
@@ -206,7 +134,7 @@ describe('DatabaseAuthProviderAdapter (auth flows, fake Prisma)', () => {
       const second = await request(app).post('/api/v1/auth/signup').send({ email: 'dup@example.com', password: PASSWORD });
       expect(second.status).toBe(first.status);
       expect(second.body).toEqual(first.body);
-      expect(tables.user).toHaveLength(1);
+      expect((await snap()).user).toHaveLength(1);
       expect(sender.outbox).toHaveLength(1);
     });
 
@@ -234,7 +162,7 @@ describe('DatabaseAuthProviderAdapter (auth flows, fake Prisma)', () => {
       expect(unknown.status).toBe(known.status);
       expect(unknown.body).toEqual(known.body);
       expect(sender.outbox.length - before).toBe(1);
-      expect(tables.passwordResetToken).toHaveLength(1);
+      expect((await snap()).passwordResetToken).toHaveLength(1);
     });
 
     it('a failing email provider does not change the reply for a known address', async () => {
@@ -268,7 +196,7 @@ describe('DatabaseAuthProviderAdapter (auth flows, fake Prisma)', () => {
       await registerVerified('expire@example.com');
       await request(app).post('/api/v1/auth/request-password-reset').send({ email: 'expire@example.com' });
       const token = latestToken('password-reset');
-      tables.passwordResetToken[0].expiresAt = new Date(Date.now() - 1000);
+      await expireAll('passwordResetToken');
 
       const res = await request(app).post('/api/v1/auth/reset-password').send({ token, password: 'brand new password 1' });
       expect(res.status).toBe(400);
@@ -342,7 +270,7 @@ describe('DatabaseAuthProviderAdapter (auth flows, fake Prisma)', () => {
     it('rejects expired and unknown refresh tokens', async () => {
       await registerVerified('old@example.com');
       const login = await request(app).post('/api/v1/auth/login').send({ email: 'old@example.com', password: PASSWORD });
-      tables.refreshToken[0].expiresAt = new Date(Date.now() - 1000);
+      await expireAll('refreshToken');
 
       expect((await request(app).post('/api/v1/auth/refresh').send({ refreshToken: login.body.data.session.refreshToken })).status).toBe(401);
       expect((await request(app).post('/api/v1/auth/refresh').send({ refreshToken: 'not-a-real-token' })).status).toBe(401);
@@ -363,15 +291,17 @@ describe('DatabaseAuthProviderAdapter (auth flows, fake Prisma)', () => {
     const FAMILY = crypto.randomUUID();
     const PHONE_REFRESH = 'phone-refresh-token-value';
 
-    beforeEach(() => {
-      tables.user.push({
-        id: PHONE_USER, email: null, phoneE164: '+919876500001', passwordHash: null, passwordChangedAt: null,
-        authProvider: 'PHONE', isVerified: true, createdAt: new Date(), revokedAt: null,
-      });
-      tables.patientProfile.push({ id: crypto.randomUUID(), userId: PHONE_USER, fullName: 'Asha Test', isPrimaryAccountHolder: true });
-      tables.refreshToken.push({
-        id: crypto.randomUUID(), userId: PHONE_USER, tokenHash: hashToken(PHONE_REFRESH), familyId: FAMILY,
-        deviceId: crypto.randomUUID(), expiresAt: new Date(Date.now() + 86_400_000), revokedAt: null, createdAt: new Date(),
+    beforeEach(async () => {
+      const deviceId = crypto.randomUUID();
+      await sys(async () => {
+        await prisma().user.create({
+          data: { id: PHONE_USER, email: null, phoneE164: '+919876500001', passwordHash: null, authProvider: 'PHONE', isVerified: true },
+        });
+        await prisma().patientProfile.create({ data: { id: crypto.randomUUID(), userId: PHONE_USER, fullName: 'Asha Test', isPrimaryAccountHolder: true } });
+        await prisma().device.create({ data: { id: deviceId, userId: PHONE_USER, installIdHmac: 'h', name: 'Test phone', platform: 'android' } });
+        await prisma().refreshToken.create({
+          data: { userId: PHONE_USER, tokenHash: hashToken(PHONE_REFRESH), familyId: FAMILY, deviceId, expiresAt: new Date(Date.now() + 86_400_000) },
+        });
       });
     });
 
@@ -385,7 +315,7 @@ describe('DatabaseAuthProviderAdapter (auth flows, fake Prisma)', () => {
       expect(sender.outbox).toHaveLength(0);
       expect((await request(app).post('/api/v1/auth/reset-password').send({ token: 'nope', password: PASSWORD })).status).toBe(400);
       expect((await request(app).post('/api/v1/auth/verify-email').send({ token: 'nope' })).status).toBe(400);
-      expect(tables.user.find((u) => u.id === PHONE_USER)).toMatchObject({ email: null, passwordHash: null });
+      expect((await snap()).user.find((u) => u.id === PHONE_USER)).toMatchObject({ email: null, passwordHash: null });
     });
 
     it('an email signup alongside a phone account works (null emails never collide)', async () => {
@@ -395,9 +325,10 @@ describe('DatabaseAuthProviderAdapter (auth flows, fake Prisma)', () => {
     });
 
     it('the email adapter refuses a phone refresh token and revokes its family', async () => {
-      const res = await request(app).post('/api/v1/auth/refresh').send({ refreshToken: PHONE_REFRESH });
-      expect(res.status).toBe(401);
-      expect(tables.refreshToken.filter((t) => t.familyId === FAMILY).every((t) => t.revokedAt)).toBe(true);
+      // Called on the adapter itself: with the real phone store behind the app, POST /auth/refresh
+      // hands a phone token to the phone sign-in routes first, so only a direct call reaches the adapter.
+      await expect(adapter.refreshToken(PHONE_REFRESH)).rejects.toThrow();
+      expect((await snap()).refreshToken.filter((t) => t.familyId === FAMILY).every((t) => t.revokedAt)).toBe(true);
       await expect(adapter.refreshToken(PHONE_REFRESH)).rejects.toThrow();
     });
 
@@ -412,6 +343,7 @@ describe('DatabaseAuthProviderAdapter (auth flows, fake Prisma)', () => {
 
     it('deleting the phone account works by user id', async () => {
       await adapter.deleteAccount(PHONE_USER);
+      const tables = await snap();
       expect(tables.user.find((u) => u.id === PHONE_USER)).toBeUndefined();
       expect(tables.refreshToken.filter((t) => t.userId === PHONE_USER)).toHaveLength(0);
     });
@@ -431,10 +363,11 @@ describe('DatabaseAuthProviderAdapter (auth flows, fake Prisma)', () => {
         .set('Authorization', `Bearer ${login.body.data.session.accessToken}`);
       expect(res.status).toBe(200);
 
+      const tables = await snap();
       expect(tables.user.map((u) => u.email)).toEqual(['stays@example.com']);
       expect(tables.patientProfile.every((p) => p.userId !== goneId)).toBe(true);
       expect(tables.patientProfile).toHaveLength(1);
-      for (const t of ['emailVerificationToken', 'passwordResetToken', 'refreshToken']) {
+      for (const t of ['emailVerificationToken', 'passwordResetToken', 'refreshToken'] as const) {
         expect(tables[t].every((r) => r.userId !== goneId)).toBe(true);
       }
       expect(tables.refreshToken.some((r) => r.userId !== goneId)).toBe(true);

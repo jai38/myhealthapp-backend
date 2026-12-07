@@ -5,7 +5,7 @@ import {
   DoseLogRecord,
   MedicationStatusType,
   SkipReasonType,
-} from '../persistence/repositories.js';
+} from './medication-repository.js';
 import { DocumentService } from '../documents/document-service.js';
 
 /** Phone clocks drift: an actionTime up to this far ahead of the server clock still counts as now. */

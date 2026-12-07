@@ -2,52 +2,55 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
 import { createApp } from '../src/app.js';
-import {
-  InMemoryDocumentRepository,
-  InMemoryExtractionJobRepository,
-  InMemoryPrescriptionRepository,
-  InMemoryMedicationRepository,
-  InMemoryPatientProfileRepository,
-} from '../src/modules/persistence/repositories.js';
+import { PrismaMedicationRepository } from '../src/modules/medications/medication-repository.js';
+import { getPrismaClient } from '../src/modules/persistence/database.js';
+import { asPatient, createPatient, sys, useDb, type TestPatient } from './support/db.js';
 
 const API = '/api/v1';
-const A = 'pat_userA';
-const TOKEN_A = 'Bearer mock-access-jwt-userA';
-const TOKEN_B = 'Bearer mock-access-jwt-userB';
 const HOUR = 60 * 60 * 1000;
 
 describe('Phase 4b task 16: dose actions for S06 and S07', () => {
+  useDb();
   let app: Express;
-  let medicationRepo: InMemoryMedicationRepository;
-  let profileRepo: InMemoryPatientProfileRepository;
+  const medicationRepo = new PrismaMedicationRepository();
+  let PA: TestPatient;
+  let PB: TestPatient;
+  let A: string;
+  let TOKEN_A: string;
+  let TOKEN_B: string;
   let pastDoseId: string;
   let futureDoseId: string;
 
+  const setFullName = (name: string) =>
+    sys(() => getPrismaClient().patientProfile.update({ where: { id: A }, data: { fullName: name } }));
+
   beforeEach(async () => {
-    const docRepo = new InMemoryDocumentRepository();
-    const jobRepo = new InMemoryExtractionJobRepository();
-    const prescriptionRepo = new InMemoryPrescriptionRepository(jobRepo, docRepo);
-    medicationRepo = new InMemoryMedicationRepository(prescriptionRepo, docRepo);
-    prescriptionRepo.setMedicationRepository(medicationRepo);
-    profileRepo = new InMemoryPatientProfileRepository();
-    app = createApp({ docRepo, jobRepo, prescriptionRepo, medicationRepo, patientProfileRepo: profileRepo });
+    // Signup stores the placeholder name until the patient gives theirs.
+    PA = await createPatient({ fullName: 'Patient Profile' });
+    PB = await createPatient({ fullName: 'Bela Test' });
+    A = PA.patientProfileId;
+    TOKEN_A = PA.token;
+    TOKEN_B = PB.token;
+    app = createApp();
 
     // No reminder times, so nothing else generates doses: the test owns every dose that exists.
-    const med = await medicationRepo.createMedication({ patientProfileId: A, nameAsWritten: 'Testmed A 500 mg', dosageForm: 'TABLET' });
+    const med = await asPatient(PA, () => medicationRepo.createMedication({ patientProfileId: A, nameAsWritten: 'Testmed A 500 mg', dosageForm: 'TABLET' }));
     const now = Date.now();
-    const [past, future] = await medicationRepo.createDoseLogs([
-      { medicationId: med.id, patientProfileId: A, scheduledTime: new Date(now - 2 * HOUR) },
-      { medicationId: med.id, patientProfileId: A, scheduledTime: new Date(now + 3 * HOUR) },
-    ]);
-    pastDoseId = past.id;
-    futureDoseId = future.id;
+    const [past, future] = await asPatient(PA, () =>
+      medicationRepo.createDoseLogs([
+        { medicationId: med.id, patientProfileId: A, scheduledTime: new Date(now - 2 * HOUR) },
+        { medicationId: med.id, patientProfileId: A, scheduledTime: new Date(now + 3 * HOUR) },
+      ]),
+    );
+    pastDoseId = past!.id;
+    futureDoseId = future!.id;
   });
 
   const post = (doseId: string, body: object, token = TOKEN_A) =>
     request(app).post(`${API}/medications/doses/${doseId}/action`).set('Authorization', token).send(body);
   const patch = (doseId: string, body: object, token = TOKEN_A) =>
     request(app).patch(`${API}/medications/doses/${doseId}/action`).set('Authorization', token).send(body);
-  const stored = async (doseId: string) => (await medicationRepo.getDoseLogById(doseId, A))!;
+  const stored = async (doseId: string) => (await asPatient(PA, () => medicationRepo.getDoseLogById(doseId, A)))!;
 
   describe('Missed comes only from the patient', () => {
     it('POST accepts MISSED on a due dose', async () => {
@@ -187,15 +190,15 @@ describe('Phase 4b task 16: dose actions for S06 and S07', () => {
 
   describe('GET /auth/me fullName', () => {
     it("returns the patient's own name", async () => {
-      profileRepo.setFullName(A, 'Asha Test');
+      await setFullName('Asha Test');
       const res = await request(app).get(`${API}/auth/me`).set('Authorization', TOKEN_A);
       expect(res.status).toBe(200);
-      expect(res.body.data).toEqual({ userId: 'userA', email: expect.any(String), patientProfileId: A, fullName: 'Asha Test' });
+      expect(res.body.data).toEqual({ userId: PA.userId, email: expect.any(String), patientProfileId: A, fullName: 'Asha Test' });
     });
 
     it('leaves fullName out when none was given (blank or the signup placeholder)', async () => {
       for (const name of [undefined, '  ', 'Patient Profile']) {
-        if (name !== undefined) profileRepo.setFullName(A, name);
+        if (name !== undefined) await setFullName(name);
         const res = await request(app).get(`${API}/auth/me`).set('Authorization', TOKEN_A);
         expect(res.status).toBe(200);
         expect(res.body.data).not.toHaveProperty('fullName');
@@ -203,7 +206,7 @@ describe('Phase 4b task 16: dose actions for S06 and S07', () => {
     });
 
     it("never returns another patient's name", async () => {
-      profileRepo.setFullName(A, 'Asha Test');
+      await setFullName('Asha Test');
       const res = await request(app).get(`${API}/auth/me`).set('Authorization', TOKEN_B);
       expect(res.body.data.patientProfileId).not.toBe(A);
       expect(JSON.stringify(res.body)).not.toContain('Asha');

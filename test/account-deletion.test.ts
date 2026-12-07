@@ -4,16 +4,16 @@ import crypto from 'node:crypto';
 import { createApp } from '../src/app.js';
 import { MockAuthProviderAdapter } from '../src/modules/auth/auth-adapter.js';
 import { MemoryStorageProvider } from '../src/modules/storage/storage-provider.js';
-import { InMemoryDocumentRepository } from '../src/modules/persistence/repositories.js';
+import { PrismaDocumentRepository } from '../src/modules/documents/document-repository.js';
+import { createPatient, useDb, runAsSystem, type TestPatient } from './support/db.js';
 
 describe('DELETE /auth/account - storage and document scope', () => {
+  useDb();
   let storage: MemoryStorageProvider;
-  let docRepo: InMemoryDocumentRepository;
+  const docRepo = new PrismaDocumentRepository();
   let app: ReturnType<typeof createApp>;
-
-  const tokenA = 'mock-access-jwt-userA'; // patient pat_userA
-  const profileA = 'pat_userA';
-  const profileB = 'pat_userB';
+  let A: TestPatient;
+  let B: TestPatient;
 
   const newKey = (profile: string) => `documents/${profile}/${crypto.randomUUID()}`;
 
@@ -21,26 +21,28 @@ describe('DELETE /auth/account - storage and document scope', () => {
     const key = newKey(profile);
     const bytes = Buffer.from('%PDF-1.4 test');
     await storage.putObject(key, profile, bytes, 'application/pdf');
-    const doc = await docRepo.create({
-      patientProfileId: profile,
-      storageKey: key,
-      originalFilename: 'x.pdf',
-      mimeType: 'application/pdf',
-      fileSizeBytes: bytes.length,
-      sha256Checksum: crypto.createHash('sha256').update(bytes).digest('hex'),
-      status: 'UPLOADED',
-    });
+    const doc = await runAsSystem(() =>
+      docRepo.create({
+        patientProfileId: profile,
+        storageKey: key,
+        originalFilename: 'x.pdf',
+        mimeType: 'application/pdf',
+        fileSizeBytes: bytes.length,
+        sha256Checksum: crypto.createHash('sha256').update(bytes).digest('hex'),
+        status: 'UPLOADED',
+      }),
+    );
     return { key, id: doc.id };
   }
 
-  beforeEach(() => {
+  const docCount = (profile: string) => runAsSystem(() => docRepo.listByPatient(profile)).then((d) => d.length);
+  const findDoc = (id: string) => runAsSystem(() => docRepo.findById(id));
+
+  beforeEach(async () => {
+    A = await createPatient();
+    B = await createPatient();
     storage = new MemoryStorageProvider();
-    docRepo = new InMemoryDocumentRepository();
-    app = createApp({
-      authAdapter: new MockAuthProviderAdapter(),
-      storageProvider: storage,
-      docRepo,
-    });
+    app = createApp({ authAdapter: new MockAuthProviderAdapter(), storageProvider: storage });
   });
 
   it('requires authentication', async () => {
@@ -49,49 +51,49 @@ describe('DELETE /auth/account - storage and document scope', () => {
   });
 
   it('deletes all of the caller\'s storage objects and document rows, including objects with no document row', async () => {
-    const a1 = await seedDocument(profileA);
-    const a2 = await seedDocument(profileA);
+    const a1 = await seedDocument(A.patientProfileId);
+    const a2 = await seedDocument(A.patientProfileId);
     // An uploaded object that never became a document (abandoned or rejected intent).
-    const orphanKey = newKey(profileA);
-    await storage.putObject(orphanKey, profileA, Buffer.from('%PDF-1.4 orphan'), 'application/pdf');
+    const orphanKey = newKey(A.patientProfileId);
+    await storage.putObject(orphanKey, A.patientProfileId, Buffer.from('%PDF-1.4 orphan'), 'application/pdf');
 
-    const res = await request(app).delete('/api/v1/auth/account').set('Authorization', `Bearer ${tokenA}`);
+    const res = await request(app).delete('/api/v1/auth/account').set('Authorization', A.token);
     expect(res.status).toBe(200);
 
     for (const key of [a1.key, a2.key, orphanKey]) {
-      expect((await storage.checkObjectExists(key, profileA)).exists).toBe(false);
+      expect((await storage.checkObjectExists(key, A.patientProfileId)).exists).toBe(false);
     }
-    expect(await docRepo.listByPatient(profileA)).toHaveLength(0);
+    expect(await docCount(A.patientProfileId)).toBe(0);
   });
 
   it('never touches another patient\'s objects or documents', async () => {
-    await seedDocument(profileA);
-    const b1 = await seedDocument(profileB);
+    await seedDocument(A.patientProfileId);
+    const b1 = await seedDocument(B.patientProfileId);
     // A key that merely shares a textual prefix with profile A's id must survive as well.
-    const lookalikeProfile = `${profileA}x`;
-    const lookalike = await seedDocument(lookalikeProfile);
+    const lookalikeProfile = `${A.patientProfileId}x`;
+    const lookalikeKey = newKey(lookalikeProfile);
+    await storage.putObject(lookalikeKey, lookalikeProfile, Buffer.from('%PDF-1.4 test'), 'application/pdf');
 
-    const res = await request(app).delete('/api/v1/auth/account').set('Authorization', `Bearer ${tokenA}`);
+    const res = await request(app).delete('/api/v1/auth/account').set('Authorization', A.token);
     expect(res.status).toBe(200);
 
-    expect((await storage.checkObjectExists(b1.key, profileB)).exists).toBe(true);
-    expect(await docRepo.findById(b1.id)).not.toBeNull();
-    expect((await storage.checkObjectExists(lookalike.key, lookalikeProfile)).exists).toBe(true);
-    expect(await docRepo.findById(lookalike.id)).not.toBeNull();
+    expect((await storage.checkObjectExists(b1.key, B.patientProfileId)).exists).toBe(true);
+    expect(await findDoc(b1.id)).not.toBeNull();
+    expect((await storage.checkObjectExists(lookalikeKey, lookalikeProfile)).exists).toBe(true);
   });
 
   it('ignores any identifier in the request: only the token decides what is deleted', async () => {
-    await seedDocument(profileA);
-    const b1 = await seedDocument(profileB);
+    await seedDocument(A.patientProfileId);
+    const b1 = await seedDocument(B.patientProfileId);
 
     const res = await request(app)
-      .delete(`/api/v1/auth/account?patientProfileId=${profileB}`)
-      .set('Authorization', `Bearer ${tokenA}`)
-      .send({ patientProfileId: profileB, userId: 'userB' });
+      .delete(`/api/v1/auth/account?patientProfileId=${B.patientProfileId}`)
+      .set('Authorization', A.token)
+      .send({ patientProfileId: B.patientProfileId, userId: B.userId });
     expect(res.status).toBe(200);
 
-    expect((await storage.checkObjectExists(b1.key, profileB)).exists).toBe(true);
-    expect(await docRepo.findById(b1.id)).not.toBeNull();
+    expect((await storage.checkObjectExists(b1.key, B.patientProfileId)).exists).toBe(true);
+    expect(await findDoc(b1.id)).not.toBeNull();
   });
 
   it('does not delete the account when the storage purge fails, so the request can be retried', async () => {
@@ -106,9 +108,9 @@ describe('DELETE /auth/account - storage and document scope', () => {
     failing.deleteByPrefix = async () => {
       throw new Error('storage unavailable');
     };
-    const failingApp = createApp({ authAdapter: new Adapter(), storageProvider: failing, docRepo });
+    const failingApp = createApp({ authAdapter: new Adapter(), storageProvider: failing });
 
-    const res = await request(failingApp).delete('/api/v1/auth/account').set('Authorization', `Bearer ${tokenA}`);
+    const res = await request(failingApp).delete('/api/v1/auth/account').set('Authorization', A.token);
     expect(res.status).toBe(500);
     expect(deleted).toBe(false);
   });

@@ -4,20 +4,21 @@ import crypto from 'crypto';
 import { PDFDocument } from 'pdf-lib';
 import { createApp } from '../src/app.js';
 import { MemoryStorageProvider } from '../src/modules/storage/storage-provider.js';
-import {
-  InMemoryDocumentRepository,
-  InMemoryUploadIntentRepository,
-} from '../src/modules/persistence/repositories.js';
+import { PrismaUploadIntentRepository } from '../src/modules/documents/upload-intent-repository.js';
+import { asSystem } from '../src/modules/persistence/patient-context.js';
+import { createPatient, useDb, type TestPatient } from './support/db.js';
 import { validateProductionConfig } from '../src/config/env.js';
 
 describe('Storage, Document Upload Security & Integrity', () => {
   let storageProvider: MemoryStorageProvider;
-  let docRepo: InMemoryDocumentRepository;
-  let uploadIntentRepo: InMemoryUploadIntentRepository;
+  useDb();
+  // Trusted direct access to seed an intent. The apps below use their own scoped repositories.
+  const uploadIntentRepo = asSystem(new PrismaUploadIntentRepository());
   let app: any;
 
-  const userAToken = 'Bearer mock-access-jwt-userA'; // patientProfileId: pat_userA
-  const userBToken = 'Bearer mock-access-jwt-userB'; // patientProfileId: pat_userB
+  let userA: TestPatient;
+  let userAToken: string;
+  let userBToken: string;
 
   // Helper to generate a genuine valid PDF with pdf-lib
   async function createValidPdfBuffer(pageCount = 1): Promise<Buffer> {
@@ -30,11 +31,12 @@ describe('Storage, Document Upload Security & Integrity', () => {
     return Buffer.from(pdfBytes);
   }
 
-  beforeEach(() => {
-    uploadIntentRepo = new InMemoryUploadIntentRepository();
-    storageProvider = new MemoryStorageProvider(uploadIntentRepo);
-    docRepo = new InMemoryDocumentRepository();
-    app = createApp({ storageProvider, docRepo, uploadIntentRepo });
+  beforeEach(async () => {
+    userA = await createPatient();
+    userAToken = userA.token;
+    userBToken = (await createPatient()).token;
+    storageProvider = new MemoryStorageProvider();
+    app = createApp({ storageProvider });
   });
 
 
@@ -50,7 +52,7 @@ describe('Storage, Document Upload Security & Integrity', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.data).toHaveProperty('storageKey');
-    expect(res.body.data.storageKey).toMatch(/^documents\/pat_userA\/[0-9a-f-]{36}$/);
+    expect(res.body.data.storageKey).toMatch(new RegExp(`^documents/${userA.patientProfileId}/[0-9a-f-]{36}$`));
     expect(res.body.data).toHaveProperty('uploadSignedUrl');
     expect(res.body.data).toHaveProperty('expiresInSeconds', 900);
   });
@@ -149,7 +151,7 @@ describe('Storage, Document Upload Security & Integrity', () => {
 
     expect(confirmRes.status).toBe(201);
     expect(confirmRes.body.data).toHaveProperty('id');
-    expect(confirmRes.body.data).toHaveProperty('patientProfileId', 'pat_userA');
+    expect(confirmRes.body.data).toHaveProperty('patientProfileId', userA.patientProfileId);
     expect(confirmRes.body.data).toHaveProperty('sha256Checksum', sha256);
     expect(confirmRes.body.data).toHaveProperty('status', 'UPLOADED');
     expect(confirmRes.body.data).toHaveProperty('pageCount', 1);
@@ -373,9 +375,9 @@ describe('Storage, Document Upload Security & Integrity', () => {
     const validPdf = await createValidPdfBuffer(1);
 
     // Create an intent with an expired date directly in the repository
-    const expiredKey = 'documents/pat_userA/00000000-0000-0000-0000-000000000001';
+    const expiredKey = `documents/${userA.patientProfileId}/00000000-0000-0000-0000-000000000001`;
     await uploadIntentRepo.createIntent({
-      patientProfileId: 'pat_userA',
+      patientProfileId: userA.patientProfileId,
       storageKey: expiredKey,
       mimeType: 'application/pdf',
       declaredSizeBytes: validPdf.length,
@@ -449,12 +451,10 @@ describe('Storage, Document Upload Security & Integrity', () => {
 
     await storageProvider.putObjectDirect(storageKey, validPdf);
 
-    // 2. Reinitialize app with fresh services sharing the same uploadIntentRepo and docRepo
+    // 2. Reinitialize the app: a fresh process sees the intent only because it is in Postgres
     const reinitializedApp = createApp({
       storageProvider,
-      docRepo,
-      uploadIntentRepo,
-    });
+      });
 
     // 3. Confirm upload on the restarted app instance
     const confirmRes = await request(reinitializedApp)
@@ -467,7 +467,7 @@ describe('Storage, Document Upload Security & Integrity', () => {
 
     expect(confirmRes.status).toBe(201);
     expect(confirmRes.body.data).toHaveProperty('id');
-    expect(confirmRes.body.data.patientProfileId).toBe('pat_userA');
+    expect(confirmRes.body.data.patientProfileId).toBe(userA.patientProfileId);
   });
 
   it('refuses production startup when mock auth or insecure defaults are configured (fail-closed)', () => {

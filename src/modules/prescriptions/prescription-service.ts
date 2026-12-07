@@ -6,9 +6,9 @@ import {
   PrescriptionRepository,
   PrescriptionRecord,
   PrescriptionItemRecord,
-  TimelineEventRecord,
   ConfirmedPrescriptionResult,
-} from '../persistence/repositories.js';
+} from './prescription-repository.js';
+import type { TimelineEventRecord } from '../timeline/timeline-repository.js';
 
 export {
   PrescriptionRecord,

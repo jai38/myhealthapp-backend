@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { fieldErrors } from '../../middleware/validation.js';
 import { PHONE_AUTH_LIMITS as L } from './limits.js';
 import type { PhoneAuthService, SignInResult } from './phone-auth-service.js';
-import type { OtpDelivery } from './store.js';
+import type { OtpDelivery } from './phone-auth-store.js';
 
 const uuid = z.string().uuid();
 const version = z.string().trim().min(1).max(40);

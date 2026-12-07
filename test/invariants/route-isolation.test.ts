@@ -16,11 +16,9 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
+import { useDb } from '../support/db.js';
 import {
   API,
-  TOKEN_A,
-  TOKEN_B,
-  PATIENT_A,
   PLANTED,
   buildWorld,
   seedPatientA,
@@ -32,18 +30,12 @@ import {
 type Kind = 'public' | 'self' | 'collection' | 'owned' | 'keyed';
 interface Policy {
   kind: Kind;
-  /** Maps a path parameter name to a field of PatientAResources (or PATIENT_A). */
+  /** Maps a path parameter name to a field of PatientAResources (or w.A.patientProfileId). */
   params?: Record<string, keyof PatientAResources | 'patientProfileId'>;
   /** Valid body for a mutation, so validation never masks the ownership check. */
   body?: (r: PatientAResources) => unknown;
   /** Query string appended to the request. */
   query?: string;
-  /**
-   * Set when a route is known to violate the 404 rule. The route is then excluded from the
-   * main sweep and asserted on its own with it.fails, so the defect is visible and the test
-   * turns red the moment it is fixed (remove the flag and it.fails then).
-   */
-  defect?: string;
 }
 
 const TIMES = { reminderTimes: ['09:00'] };
@@ -104,9 +96,6 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`POST ${API}/prescriptions/:jobId/confirm`]: {
     kind: 'owned',
     params: { jobId: 'jobId' },
-    defect:
-      'InMemoryPrescriptionRepository.confirmPrescriptionTransaction checks "already confirmed" before ownership, ' +
-      'so User B gets 400 (not 404) for an already-confirmed job of User A. The Prisma repository checks ownership first.',
     body: () => ({
       prescription_date: '2026-10-12',
       medicines: [{ name_as_written: 'B-attempt', dosage_form: 'TABLET', route: 'ORAL', is_active_medication: false }],
@@ -177,10 +166,10 @@ export function listRoutes(app: Express): string[] {
   return [...out].sort();
 }
 
-function fill(path: string, policy: Policy, a: PatientAResources): string {
+function fill(path: string, policy: Policy, a: PatientAResources, patientA: string): string {
   let p = path;
   for (const [name, field] of Object.entries(policy.params ?? {})) {
-    const value = field === 'patientProfileId' ? PATIENT_A : a[field];
+    const value = field === 'patientProfileId' ? patientA : a[field];
     p = p.replace(`:${name}`, encodeURIComponent(value));
   }
   if (/:[A-Za-z]/.test(p)) throw new Error(`Unfilled path parameter in ${path}`);
@@ -201,8 +190,10 @@ describe('Invariant: every registered route is isolated per patient', () => {
   let w: World;
   let a: PatientAResources;
 
+  useDb('file');
+
   beforeAll(async () => {
-    w = buildWorld();
+    w = await buildWorld();
     a = await seedPatientA(w);
   });
 
@@ -219,7 +210,7 @@ describe('Invariant: every registered route is isolated per patient', () => {
     for (const [key, policy] of entries()) {
       if (policy.kind === 'public') continue;
       const [method, path] = key.split(' ');
-      const url = fill(path, policy, a);
+      const url = fill(path, policy, a, w.A.patientProfileId);
       const body = policy.body ? policy.body(a) : {};
       for (const token of [null, 'Bearer forged.token.value', 'Basic abc']) {
         const res = await send(w.app, method, url, token, body);
@@ -234,7 +225,7 @@ describe('Invariant: every registered route is isolated per patient', () => {
     for (const [key, policy] of entries()) {
       const [method, path] = key.split(' ');
       if (policy.kind !== 'owned' || method !== 'GET') continue;
-      const res = await send(w.app, method, fill(path, policy, a), TOKEN_A);
+      const res = await send(w.app, method, fill(path, policy, a, w.A.patientProfileId), w.A.token);
       // document-url routes may report 404 when no source document exists; every other GET must succeed.
       if (res.status >= 400 && !path.endsWith('/document-url')) failures.push(`${key} -> ${res.status}`);
     }
@@ -244,29 +235,20 @@ describe('Invariant: every registered route is isolated per patient', () => {
   it('returns 404 to User B for User A resources on every owned route', async () => {
     const failures: string[] = [];
     for (const [key, policy] of entries()) {
-      if (policy.kind !== 'owned' || policy.defect) continue;
+      if (policy.kind !== 'owned') continue;
       const [method, path] = key.split(' ');
-      const res = await send(w.app, method, fill(path, policy, a), TOKEN_B, policy.body?.(a));
+      const res = await send(w.app, method, fill(path, policy, a, w.A.patientProfileId), w.B.token, policy.body?.(a));
       if (res.status !== 404) failures.push(`${key} -> ${res.status} ${JSON.stringify(res.body)}`);
     }
     expect(failures).toEqual([]);
   });
 
-  // KNOWN DEFECT (test double only, see ROUTE_POLICY): ownership is checked after the
-  // already-confirmed state in the in-memory repository, so existence leaks as a 400.
-  it.fails('returns 404 (not 400) to User B for an already-confirmed job of User A', async () => {
-    const key = `POST ${API}/prescriptions/:jobId/confirm`;
-    const policy = ROUTE_POLICY[key];
-    const res = await send(w.app, 'POST', fill(key.split(' ')[1], policy, a), TOKEN_B, policy.body?.(a));
-    expect(res.status).toBe(404);
-  });
-
   it('returns 404 to User B for an unconfirmed (still-succeeded) job of User A', async () => {
-    const fresh = await uploadDocument(w, TOKEN_A, PATIENT_A, 'fresh.pdf');
-    const job = await request(w.app).post(`${API}/prescriptions/extract-job`).set('Authorization', TOKEN_A).send({ documentId: fresh.documentId });
+    const fresh = await uploadDocument(w, w.A, 'fresh.pdf');
+    const job = await request(w.app).post(`${API}/prescriptions/extract-job`).set('Authorization', w.A.token).send({ documentId: fresh.documentId });
     const key = `POST ${API}/prescriptions/:jobId/confirm`;
     const res = await send(
-      w.app, 'POST', `${API}/prescriptions/${job.body.data.id}/confirm`, TOKEN_B, ROUTE_POLICY[key].body?.(a),
+      w.app, 'POST', `${API}/prescriptions/${job.body.data.id}/confirm`, w.B.token, ROUTE_POLICY[key].body?.(a),
     );
     expect(res.status).toBe(404);
   });
@@ -289,7 +271,7 @@ describe('Invariant: every registered route is isolated per patient', () => {
       const [method, path] = key.split(' ');
       if (method === 'DELETE') continue; // would delete User B; covered in account-deletion.test.ts
       const body = policy.body ? policy.body(a) : method === 'POST' ? defaultCollectionBody(path) : undefined;
-      const res = await send(w.app, method, fill(path, policy, a), TOKEN_B, body);
+      const res = await send(w.app, method, fill(path, policy, a, w.A.patientProfileId), w.B.token, body);
       if (res.status >= 500) failures.push(`${key} -> ${res.status}`);
       const text = JSON.stringify(res.body ?? {}) + (Buffer.isBuffer(res.body) ? res.body.toString('latin1') : '');
       for (const v of aValues) if (text.includes(v)) failures.push(`${key} leaked ${v}`);
@@ -305,31 +287,31 @@ describe('Invariant: every registered route is isolated per patient', () => {
     const DATA = /^\/api\/v1\/(documents|prescriptions|timeline|medications|patient)\b/;
     const dataRoutes = entries().filter(([key]) => DATA.test(key.split(' ')[1]!));
     expect(dataRoutes.length).toBeGreaterThan(25);
-    w.access.revoke('userA', PATIENT_A);
+    await w.revokeAccess(w.A);
     const failures: string[] = [];
     try {
       for (const [key, policy] of dataRoutes) {
         const [method, path] = key.split(' ');
         const body = policy.body ? policy.body(a) : method === 'POST' ? defaultCollectionBody(path!) : undefined;
-        const res = await send(w.app, method!, fill(path!, policy, a), TOKEN_A, body);
+        const res = await send(w.app, method!, fill(path!, policy, a, w.A.patientProfileId), w.A.token, body);
         if (res.status !== 404) failures.push(`${key} -> ${res.status}`);
       }
     } finally {
-      w.access.grant('userA', PATIENT_A);
+      await w.grantAccess(w.A);
     }
     expect(failures).toEqual([]);
     // Access back: A reads their own medicine again.
-    expect((await request(w.app).get(`${API}/medications/${a.manualMedicationId}`).set('Authorization', TOKEN_A)).status).toBe(200);
+    expect((await request(w.app).get(`${API}/medications/${a.manualMedicationId}`).set('Authorization', w.A.token)).status).toBe(200);
   });
 
   it("User B's failed attempts leave User A's resources untouched", async () => {
-    const med = await request(w.app).get(`${API}/medications/${a.manualMedicationId}`).set('Authorization', TOKEN_A);
+    const med = await request(w.app).get(`${API}/medications/${a.manualMedicationId}`).set('Authorization', w.A.token);
     expect(med.status).toBe(200);
     expect(med.body.data.status).toBe('ACTIVE');
-    const job = await request(w.app).get(`${API}/prescriptions/extract-job/${a.queuedJobId}`).set('Authorization', TOKEN_A);
+    const job = await request(w.app).get(`${API}/prescriptions/extract-job/${a.queuedJobId}`).set('Authorization', w.A.token);
     expect(job.status).toBe(200);
     expect(job.body.data.status).toBe('QUEUED');
-    const dose = await request(w.app).get(`${API}/medications/doses`).set('Authorization', TOKEN_A);
+    const dose = await request(w.app).get(`${API}/medications/doses`).set('Authorization', w.A.token);
     expect(dose.body.data.find((d: any) => d.id === a.doseId).status).not.toBe('TAKEN');
   });
 
@@ -339,11 +321,11 @@ describe('Invariant: every registered route is isolated per patient', () => {
    * key gets the same reply.
    */
   it('confirm-upload: another patient key gets the same 404 whether or not it exists', async () => {
-    const real = await send(w.app, 'POST', `${API}/documents/confirm-upload`, TOKEN_B, { storageKey: a.storageKey });
-    const ghost = await send(w.app, 'POST', `${API}/documents/confirm-upload`, TOKEN_B, {
-      storageKey: `documents/${PATIENT_A}/00000000-0000-4000-8000-000000000000`,
+    const real = await send(w.app, 'POST', `${API}/documents/confirm-upload`, w.B.token, { storageKey: a.storageKey });
+    const ghost = await send(w.app, 'POST', `${API}/documents/confirm-upload`, w.B.token, {
+      storageKey: `documents/${w.A.patientProfileId}/00000000-0000-4000-8000-000000000000`,
     });
-    const malformed = await send(w.app, 'POST', `${API}/documents/confirm-upload`, TOKEN_B, {
+    const malformed = await send(w.app, 'POST', `${API}/documents/confirm-upload`, w.B.token, {
       storageKey: '../../etc/passwd',
     });
     expect(real.status).toBe(404);
@@ -352,7 +334,7 @@ describe('Invariant: every registered route is isolated per patient', () => {
     expect(ghost.body).toEqual(real.body);
     expect(malformed.status).toBe(404);
     expect(malformed.body).toEqual(real.body);
-    expect(JSON.stringify(real.body)).not.toContain(PATIENT_A);
+    expect(JSON.stringify(real.body)).not.toContain(w.A.patientProfileId);
   });
 });
 
