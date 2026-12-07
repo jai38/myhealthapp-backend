@@ -177,7 +177,6 @@ export class PrismaPrescriptionRepository implements PrescriptionRepository {
           prescribedInstructions: item.instructions || item.frequencyText,
           status: isActive ? ('ACTIVE' as const) : ('INACTIVE' as const),
           startDate: parseDate(input.prescription.prescriptionDate),
-          reminderTimes: isActive ? ['08:00', '20:00'] : undefined,
           createdAt: now,
           updatedAt: now,
         };
@@ -187,60 +186,8 @@ export class PrismaPrescriptionRepository implements PrescriptionRepository {
         data: medicationRows,
       });
 
-      // 4c. Generate initial 7-day dose schedule for active medications
-      const activeMedications = medicationRows.filter((m) => m.status === 'ACTIVE');
-      if (activeMedications.length > 0) {
-        const doseLogsToCreate: Array<{
-          id: string;
-          medicationId: string;
-          patientProfileId: string;
-          scheduledTime: Date;
-          status: 'PENDING';
-          createdAt: Date;
-          updatedAt: Date;
-        }> = [];
-
-        const defaultTimes = ['08:00', '20:00'];
-        const tzOffset = input.tzOffsetMinutes ?? 0;
-        for (const med of activeMedications) {
-          for (let dayOffset = 0; dayOffset < 7; dayOffset++) {
-            for (const timeStr of defaultTimes) {
-              const [h, m] = timeStr.split(':').map(Number);
-              let target: Date;
-              if (tzOffset !== 0) {
-                const base = new Date(now);
-                base.setDate(base.getDate() + dayOffset);
-                const y = base.getUTCFullYear();
-                const mon = base.getUTCMonth();
-                const d = base.getUTCDate();
-                const utcMs = Date.UTC(y, mon, d, h ?? 8, m ?? 0, 0, 0) + (tzOffset * 60 * 1000);
-                target = new Date(utcMs);
-              } else {
-                target = new Date(now);
-                target.setDate(target.getDate() + dayOffset);
-                target.setHours(h ?? 8, m ?? 0, 0, 0);
-              }
-              if (target.getTime() > now.getTime()) {
-                doseLogsToCreate.push({
-                  id: crypto.randomUUID(),
-                  medicationId: med.id,
-                  patientProfileId: input.patientProfileId,
-                  scheduledTime: target,
-                  status: 'PENDING',
-                  createdAt: now,
-                  updatedAt: now,
-                });
-              }
-            }
-          }
-        }
-
-        if (doseLogsToCreate.length > 0) {
-          await tx.doseLog.createMany({
-            data: doseLogsToCreate,
-          });
-        }
-      }
+      // 4c. No reminder times and no doses here: confirming never guesses a schedule (rule 13).
+      // Reminders exist only after POST /medications/:id/activate with explicit times.
 
       // 5. Ingest into Verified Clinical Timeline
       const createdTimeline = await tx.timelineEvent.create({
