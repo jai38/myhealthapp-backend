@@ -43,6 +43,20 @@ jobs:
       NODE_ENV: test
       DATABASE_URL: postgresql://healthuser:healthpassword@localhost:5433/myhealthapp_dev
       STORAGE_PROVIDER: memory
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: healthuser
+          POSTGRES_PASSWORD: healthpassword
+          POSTGRES_DB: myhealthapp_dev
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U healthuser -d myhealthapp_dev"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
