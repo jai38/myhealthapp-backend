@@ -365,9 +365,14 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
           request(w.app).post(`${API}/auth/second-factor`).send({ secondFactorToken: token, recoveryCode: 'AAAA-BBBB-CCCC-DDDD' }),
         ),
       );
-      expect(replies.filter((r) => r.status === 400)).toHaveLength(4);
-      expect(replies.filter((r) => r.status === 429)).toHaveLength(6);
+      // Five tries are compared, never more. The challenge's count and the account's count are reserved
+      // separately, so which parallel reply is the "last" one (429) can differ by one.
+      const wrongs = replies.filter((r) => r.status === 400).length;
+      expect(wrongs).toBeGreaterThanOrEqual(3);
+      expect(wrongs).toBeLessThanOrEqual(4);
+      expect(replies.filter((r) => r.status === 429)).toHaveLength(10 - wrongs);
       expect((await db.challenges())[0]!.attempts).toBe(5);
+      expect(Math.max(...(await sys(() => getPrismaClient().recoveryAttempt.findMany())).map((r) => r.attempts))).toBe(5);
     });
   });
 
@@ -650,9 +655,33 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
     const NEW = '9876500009';
     const NEW_E164 = '+919876500009';
     const auth = (t: string) => ({ Authorization: `Bearer ${t}` });
-    const ask = (t: string, newPhone = NEW) =>
-      request(w.app).post(`${API}/auth/phone-change/request`).set(auth(t)).send({ newPhone, installId: crypto.randomUUID() });
-    const confirm = (t: string, body: object) => request(w.app).post(`${API}/auth/phone-change/confirm`).set(auth(t)).send(body);
+    /** P01 step 1: a code to the CURRENT number proves the phone, and gives the proof token. */
+    const prove = async (t: string, phone = E164): Promise<string> => {
+      const r = await request(w.app).post(`${API}/auth/phone-change/current/request`).set(auth(t)).send({ installId: crypto.randomUUID() });
+      expect(r.status).toBe(200);
+      const c = await request(w.app)
+        .post(`${API}/auth/phone-change/current/verify`)
+        .set(auth(t))
+        .send({ requestId: r.body.data.requestId, code: w.sender.lastCodeFor(phone) });
+      expect(c.status).toBe(200);
+      advance(w, 31);
+      return c.body.data.changeToken;
+    };
+    let proofs = new Map<string, string>();
+    beforeEach(() => {
+      proofs = new Map();
+    });
+    // The proof is made once per phone; later asks reuse it unless a test passes its own.
+    const ask = async (t: string, newPhone = NEW, changeToken?: string) =>
+      request(w.app)
+        .post(`${API}/auth/phone-change/request`)
+        .set(auth(t))
+        .send({ changeToken: changeToken ?? (proofs.get(t) ?? (proofs.set(t, await prove(t)), proofs.get(t)!)), newPhone, installId: crypto.randomUUID() });
+    const confirm = (t: string, body: Record<string, unknown>) =>
+      request(w.app)
+        .post(`${API}/auth/phone-change/confirm`)
+        .set(auth(t))
+        .send({ changeToken: proofs.get(t), ...body });
 
     it('moves the account to the new number with its code, and signs out every other device', async () => {
       const here = await signIn(w, NUMBER, device(undefined, 'This phone'));
@@ -662,7 +691,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       expect(w.sender.lastCodeFor(NEW_E164)).toMatch(/^\d{6}$/);
       const c = await confirm(here.accessToken, { requestId: r.body.data.requestId, code: w.sender.lastCodeFor(NEW_E164) });
       expect(c.status).toBe(200);
-      expect(c.body.data).toEqual({ phone: NEW_E164, otherDevicesSignedOut: 1 });
+      expect(c.body.data).toEqual({ phone: NEW_E164, otherDevicesSignedOut: 1, recoveryCodeUsed: false });
       // This device stays signed in; the other one is out at once.
       expect((await request(w.app).get(`${API}/auth/me`).set(auth(here.accessToken))).body.data.phone).toBe(NEW_E164);
       expect((await request(w.app).get(`${API}/auth/me`).set(auth(other.accessToken))).status).toBe(401);
@@ -671,20 +700,6 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       const viaOld = await signIn(w, NUMBER, device());
       expect(viaOld.isNewUser).toBe(true);
       expect((await db.auditEvents()).map((e) => e.action)).toContain('PHONE_CHANGED');
-    });
-
-    it('needs the recovery code too when the account has one', async () => {
-      const s = await signIn(w, NUMBER, device());
-      const rc = (await request(w.app).post(`${API}/auth/recovery-code`).set(auth(s.accessToken))).body.data.recoveryCode;
-      const r = await ask(s.accessToken);
-      const code = w.sender.lastCodeFor(NEW_E164);
-      const without = await confirm(s.accessToken, { requestId: r.body.data.requestId, code });
-      expect(without.status).toBe(400);
-      expect(without.body.error).toMatchObject({ code: 'WRONG_RECOVERY_CODE', details: { attemptsLeft: 2 } });
-      const wrong = await confirm(s.accessToken, { requestId: r.body.data.requestId, code, recoveryCode: 'AAAA-BBBB-CCCC-DDDD' });
-      expect(wrong.body.error.details.attemptsLeft).toBe(1);
-      const ok = await confirm(s.accessToken, { requestId: r.body.data.requestId, code, recoveryCode: rc });
-      expect(ok.status).toBe(200);
     });
 
     it('three wrong tries lock the code; a wrong code keeps the old number', async () => {
@@ -704,17 +719,20 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       // The attacker asks to move onto a number, then tries to use the victim's request.
       const victimReq = await ask(victim.accessToken);
       const code = w.sender.lastCodeFor(NEW_E164);
-      const stolen = await confirm(attacker.accessToken, { requestId: victimReq.body.data.requestId, code });
-      expect(stolen.status).toBe(410);
+      const attackerProof = await prove(attacker.accessToken, '+919876500002');
+      const stolen = await confirm(attacker.accessToken, { changeToken: attackerProof, requestId: victimReq.body.data.requestId, code });
+      expect(stolen.status).toBe(404);
       // A sign-in code for the new number can't confirm a change, and a change code can't sign in.
       advance(w, 31);
       const signInReq = await requestCode(w, NEW);
       const signInCode = w.sender.lastCodeFor(NEW_E164)!;
-      expect((await confirm(victim.accessToken, { requestId: signInReq.body.data.requestId, code: signInCode })).status).toBe(410);
+      expect((await confirm(victim.accessToken, { requestId: signInReq.body.data.requestId, code: signInCode })).status).toBe(404);
       advance(w, 31);
       const changeReq = await ask(victim.accessToken);
       const changeCode = w.sender.lastCodeFor(NEW_E164)!;
       expect((await verify(w, changeReq.body.data.requestId, changeCode)).status).toBe(410);
+      const noProof = await request(w.app).post(`${API}/auth/phone-change/confirm`).set(auth(victim.accessToken)).send({ requestId: changeReq.body.data.requestId, code: changeCode });
+      expect(noProof.status).toBe(400);
       expect((await request(w.app).get(`${API}/auth/me`).set(auth(victim.accessToken))).body.data.phone).toBe(E164);
     });
 

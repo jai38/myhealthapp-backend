@@ -1115,7 +1115,7 @@ export class PhoneAuthService {
   }
 
   /** PR-04 / A02: "I've saved my recovery code". Null when the account has no code to confirm. */
-  async confirmRecoveryCode(userId: string): Promise<{ state: RecoveryCodeState; createdAt: string | null; confirmedAt: string | null; usedAt: string | null } | null> {
+  async confirmRecoveryCode(userId: string): Promise<NonNullable<ReturnType<PhoneAuthService['recoveryCodeView']>> | null> {
     const before = await this.opts.store.getUser(userId);
     if (!before) return null;
     const outcome = await this.opts.store.confirmRecoveryCode(userId, this.now());
@@ -1124,13 +1124,14 @@ export class PhoneAuthService {
     return this.recoveryCodeView(await this.opts.store.getUser(userId));
   }
 
-  private recoveryCodeView(user: PhoneUserRow | null) {
+  recoveryCodeView(user: PhoneUserRow | null) {
     if (!user) return null;
+    // Times are left out when they don't apply (the contract's `madeAt?`, `confirmedAt?`, `usedAt?`).
     return {
       state: recoveryCodeState(user),
-      createdAt: user.recoveryCodeCreatedAt?.toISOString() ?? null,
-      confirmedAt: user.recoveryCodeConfirmedAt?.toISOString() ?? null,
-      usedAt: user.recoveryCodeUsedAt?.toISOString() ?? null,
+      ...(user.recoveryCodeCreatedAt ? { madeAt: user.recoveryCodeCreatedAt.toISOString() } : {}),
+      ...(user.recoveryCodeConfirmedAt ? { confirmedAt: user.recoveryCodeConfirmedAt.toISOString() } : {}),
+      ...(user.recoveryCodeUsedAt ? { usedAt: user.recoveryCodeUsedAt.toISOString() } : {}),
     };
   }
 

@@ -37,12 +37,26 @@ const token = z.string().min(1).max(200);
 const sixDigits = z.string().regex(/^\d{6}$/, 'code must be 6 digits');
 
 const CurrentNumberRequestSchema = z.object({ installId: uuid, channel: channel.optional() });
-const CurrentNumberConfirmSchema = z.object({ requestId: uuid, code: sixDigits });
-const RecoveryProofSchema = z.object({ recoveryCode: z.string().min(1).max(64), installId: uuid.optional() });
-const PhoneChangeRequestSchema = z.object({ proofToken: token, newPhone: z.string().max(32), installId: uuid, channel: channel.optional() });
-const PhoneChangeConfirmSchema = z.object({ proofToken: token, requestId: uuid, code: sixDigits });
+/** Step 1 of a change of number is answered one of two ways: the code sent to the current number, or the recovery code. */
+const CurrentVerifySchema = z
+  .object({
+    requestId: uuid.optional(),
+    code: sixDigits.optional(),
+    recoveryCode: z.string().min(1).max(64).optional(),
+    /** Optional: adds a per-install limit on recovery-code tries. */
+    installId: uuid.optional(),
+  })
+  .superRefine((v, ctx) => {
+    const byCode = v.requestId !== undefined && v.code !== undefined;
+    const byRecovery = v.recoveryCode !== undefined;
+    if (byCode === byRecovery) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['recoveryCode'], message: 'Send { requestId, code } or { recoveryCode }, not both and not neither' });
+    }
+  });
+const PhoneChangeRequestSchema = z.object({ changeToken: token, newPhone: z.string().max(32), installId: uuid, channel: channel.optional() });
+const PhoneChangeConfirmSchema = z.object({ changeToken: token, requestId: uuid, code: sixDigits });
 
-const RecoverStartSchema = z.object({ oldPhone: z.string().max(32), recoveryCode: z.string().min(1).max(64), installId: uuid });
+const RecoverStartSchema = z.object({ phone: z.string().max(32), recoveryCode: z.string().min(1).max(64), installId: uuid });
 const RecoverCodeSchema = z.object({ recoveryToken: token, newPhone: z.string().max(32), installId: uuid, channel: channel.optional() });
 const RecoverCompleteSchema = z.object({ recoveryToken: token, requestId: uuid, code: sixDigits, device: DeviceSchema });
 
@@ -98,7 +112,7 @@ function sendCodeFailure(res: Response, result: CodeRequestFailure): void {
       res.status(422).json({ error: { code: 'COUNTRY_NOT_SUPPORTED', message: 'Numbers from this country are not supported yet' } });
       return;
     case 'PROOF_EXPIRED':
-      res.status(410).json({ error: { code: 'PROOF_EXPIRED', message: 'That step has expired. Start the change again.' } });
+      res.status(410).json({ error: { code: 'CHANGE_TOKEN_EXPIRED', message: 'That step has expired. Start the change again.' } });
       return;
     case 'PROOF_NOT_FOUND':
       res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Not found' } });
@@ -156,7 +170,7 @@ function sendCodeAnswerFailure(res: Response, result: CodeAnswerFailure): void {
       res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Not found' } });
       return;
     case 'PROOF_EXPIRED':
-      res.status(410).json({ error: { code: 'PROOF_EXPIRED', message: 'That step has expired. Start the change again.' } });
+      res.status(410).json({ error: { code: 'CHANGE_TOKEN_EXPIRED', message: 'That step has expired. Start the change again.' } });
       return;
     case 'WRONG_CODE':
       res.status(400).json({ error: { code: 'WRONG_CODE', message: 'That code is not right', details: { attemptsLeft: result.attemptsLeft } } });
@@ -305,7 +319,7 @@ export function createPhoneAuthRouter(service: PhoneAuthService): Router {
     try {
       const parsed = RecoverStartSchema.safeParse(req.body);
       if (!parsed.success) return validationError(res, parsed.error);
-      const result = await service.startRecovery({ ...parsed.data, ip: clientIp(req) });
+      const result = await service.startRecovery({ oldPhone: parsed.data.phone, recoveryCode: parsed.data.recoveryCode, installId: parsed.data.installId, ip: clientIp(req) });
       res.setHeader('Cache-Control', 'no-store');
       if (result.ok) {
         res.status(200).json({ data: { recoveryToken: result.recoveryToken, expiresInSeconds: result.expiresInSeconds } });
@@ -318,14 +332,14 @@ export function createPhoneAuthRouter(service: PhoneAuthService): Router {
       if (result.error === 'LOCKED') return sendLocked(res, result.retryAfterSeconds);
       // The same answer whether or not the number has an account.
       res.status(400).json({
-        error: { code: 'RECOVERY_CODE_MISMATCH', message: 'This recovery code doesn’t match', details: { attemptsLeft: result.attemptsLeft } },
+        error: { code: 'RECOVERY_NO_MATCH', message: 'This recovery code doesn’t match', details: { attemptsLeft: result.attemptsLeft } },
       });
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/recover/code', async (req: Request, res: Response, next: NextFunction) => {
+  router.post('/recover/request', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const parsed = RecoverCodeSchema.safeParse(req.body);
       if (!parsed.success) return validationError(res, parsed.error);
@@ -348,7 +362,7 @@ export function createPhoneAuthRouter(service: PhoneAuthService): Router {
     }
   });
 
-  router.post('/recover/complete', async (req: Request, res: Response, next: NextFunction) => {
+  router.post('/recover/confirm', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const parsed = RecoverCompleteSchema.safeParse(req.body);
       if (!parsed.success) return validationError(res, parsed.error);
@@ -358,13 +372,17 @@ export function createPhoneAuthRouter(service: PhoneAuthService): Router {
         res.setHeader('Cache-Control', 'no-store');
         res.status(200).json({
           data: {
+            // The SIGNED_IN shape of /auth/otp/verify, plus the moved number and the NEW recovery code.
             status: 'SIGNED_IN',
-            phone: result.phone,
+            needsSecondFactor: false,
+            isNewUser: false,
             profileComplete: result.profileComplete,
             accessToken: result.session.accessToken,
             refreshToken: result.session.refreshToken,
             expiresAt: result.session.expiresAt,
             deviceId: result.session.deviceId,
+            recoveryCodeUsed: true,
+            phone: result.phone,
             recoveryCode: result.recoveryCode,
             otherDevicesSignedOut: result.otherDevicesSignedOut,
           },
@@ -447,7 +465,7 @@ export function createPhoneAccountRouter(
 
   // Change of phone number. P01: first prove it is you (a code to the current number, or the recovery code),
   // then a code to the new number.
-  router.post('/phone-change/current-number/request', authMiddleware, phoneOnly, async (req: Request, res: Response, next: NextFunction) => {
+  router.post('/phone-change/current/request', authMiddleware, phoneOnly, async (req: Request, res: Response, next: NextFunction) => {
     try {
       const parsed = CurrentNumberRequestSchema.safeParse(req.body);
       if (!parsed.success) return validationError(res, parsed.error);
@@ -462,32 +480,31 @@ export function createPhoneAccountRouter(
     }
   });
 
-  router.post('/phone-change/current-number/confirm', authMiddleware, phoneOnly, async (req: Request, res: Response, next: NextFunction) => {
+  router.post('/phone-change/current/verify', authMiddleware, phoneOnly, async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const parsed = CurrentNumberConfirmSchema.safeParse(req.body);
+      const parsed = CurrentVerifySchema.safeParse(req.body);
       if (!parsed.success) return validationError(res, parsed.error);
       const ctx = req.authContext!;
-      const result = await service.confirmCurrentNumberCode({ userId: ctx.userId, deviceId: ctx.deviceId!, ...parsed.data });
-      if (result.ok) {
-        res.setHeader('Cache-Control', 'no-store');
-        res.status(200).json({ data: { proofToken: result.proofToken, expiresInSeconds: result.expiresInSeconds } });
-        return;
+      const body = parsed.data;
+      if (body.recoveryCode === undefined) {
+        const result = await service.confirmCurrentNumberCode({ userId: ctx.userId, deviceId: ctx.deviceId!, requestId: body.requestId!, code: body.code! });
+        if (result.ok) {
+          res.setHeader('Cache-Control', 'no-store');
+          res.status(200).json({ data: { changeToken: result.proofToken, expiresInSeconds: result.expiresInSeconds } });
+          return;
+        }
+        return sendCodeAnswerFailure(res, result);
       }
-      return sendCodeAnswerFailure(res, result);
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  router.post('/phone-change/recovery-code', authMiddleware, phoneOnly, async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const parsed = RecoveryProofSchema.safeParse(req.body);
-      if (!parsed.success) return validationError(res, parsed.error);
-      const ctx = req.authContext!;
-      const result = await service.proveWithRecoveryCode({ userId: ctx.userId, deviceId: ctx.deviceId!, ...parsed.data, ip: clientIp(req) });
+      const result = await service.proveWithRecoveryCode({
+        userId: ctx.userId,
+        deviceId: ctx.deviceId!,
+        recoveryCode: body.recoveryCode,
+        installId: body.installId,
+        ip: clientIp(req),
+      });
       if (result.ok) {
         res.setHeader('Cache-Control', 'no-store');
-        res.status(200).json({ data: { proofToken: result.proofToken, expiresInSeconds: result.expiresInSeconds } });
+        res.status(200).json({ data: { changeToken: result.proofToken, expiresInSeconds: result.expiresInSeconds } });
         return;
       }
       if (result.error === 'NO_RECOVERY_CODE') {
@@ -511,7 +528,7 @@ export function createPhoneAccountRouter(
       const result = await service.requestPhoneChange({
         userId: ctx.userId,
         deviceId: ctx.deviceId!,
-        proofToken: parsed.data.proofToken,
+        proofToken: parsed.data.changeToken,
         newPhone: parsed.data.newPhone,
         installId: parsed.data.installId,
         channel: parsed.data.channel,
@@ -536,7 +553,7 @@ export function createPhoneAccountRouter(
       const parsed = PhoneChangeConfirmSchema.safeParse(req.body);
       if (!parsed.success) return validationError(res, parsed.error);
       const ctx = req.authContext!;
-      const result = await service.confirmPhoneChange({ userId: ctx.userId, deviceId: ctx.deviceId!, ...parsed.data });
+      const result = await service.confirmPhoneChange({ userId: ctx.userId, deviceId: ctx.deviceId!, proofToken: parsed.data.changeToken, requestId: parsed.data.requestId, code: parsed.data.code });
       if (result.ok) {
         // A new recovery code (when the old one was the proof) is in this reply only.
         res.setHeader('Cache-Control', 'no-store');
@@ -544,6 +561,7 @@ export function createPhoneAccountRouter(
           data: {
             phone: result.phone,
             otherDevicesSignedOut: result.otherDevicesSignedOut,
+            recoveryCodeUsed: Boolean(result.recoveryCode),
             ...(result.recoveryCode ? { recoveryCode: result.recoveryCode } : {}),
           },
         });
@@ -577,7 +595,7 @@ export function createPhoneAccountRouter(
         res.status(409).json({ error: { code: 'NO_RECOVERY_CODE', message: 'There is no recovery code to confirm' } });
         return;
       }
-      res.status(200).json({ data: view });
+      res.status(200).json({ data: { confirmed: true, ...view } });
     } catch (err) {
       next(err);
     }
