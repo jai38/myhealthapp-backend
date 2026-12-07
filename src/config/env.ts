@@ -134,6 +134,24 @@ const LOCAL_ENDPOINT_PATTERN = /(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])/i;
  * Validates that production environments fail closed if insecure defaults or mock providers are configured.
  * Does NOT print secret values or connection strings in error messages.
  */
+// Reserved fictional range for dev test numbers: +91 99999 0xxxx (E.164 +91999990xxxx). Real mobile
+// numbers are not assigned to us here, so a listed number can never reach a real person; anything
+// outside this block is refused even on dev.
+const RESERVED_TEST_NUMBER = /^\+91999990\d{4}$/;
+
+// True when the database schema is dev and the bucket is the dev bucket (or memory storage).
+// Mirrors the dev branch of check 9 in validateProductionConfig.
+function onDevData(databaseUrl: string | undefined, storageProvider: string | undefined, storageBucket: string | undefined): boolean {
+  let schema = 'public';
+  try {
+    schema = new URL(databaseUrl ?? '').searchParams.get('schema') ?? 'public';
+  } catch {
+    return false;
+  }
+  const devBucket = /(^|-)dev(-|$)/.test(storageBucket ?? '');
+  return schema === 'dev' && (storageProvider === 'memory' || devBucket);
+}
+
 export function validateProductionConfig(
   config: typeof env = env,
   processEnv: Record<string, string | undefined> = process.env,
@@ -227,11 +245,21 @@ export function validateProductionConfig(
   if (whatsappSender === 'memory') {
     violations.push('WHATSAPP_SENDER cannot be "memory" in production. Use "meta", or "disabled" until Meta approval.');
   }
-  if (config.OTP_FIXED_CODE !== undefined && config.OTP_FIXED_CODE !== '') {
-    violations.push('OTP_FIXED_CODE must not be set in production.');
+  // Test numbers and the fixed code are allowed only on the dev deployment: DEPLOYMENT_ENV exactly "dev"
+  // AND the dev data checks pass. prod, unset (which defaults to prod) or any other value refuses both.
+  const hasFixedCode = config.OTP_FIXED_CODE !== undefined && config.OTP_FIXED_CODE !== '';
+  const hasTestNumbers = config.OTP_TEST_NUMBERS !== undefined && config.OTP_TEST_NUMBERS.trim() !== '';
+  const devTestNumbersAllowed =
+    config.DEPLOYMENT_ENV === 'dev' && onDevData(config.DATABASE_URL, storageProvider, storageBucket);
+  if (hasFixedCode && !devTestNumbersAllowed) {
+    violations.push('OTP_FIXED_CODE must not be set in production. It is allowed only when DEPLOYMENT_ENV is "dev" and DATABASE_URL and STORAGE_BUCKET point at dev data.');
   }
-  if (config.OTP_TEST_NUMBERS !== undefined && config.OTP_TEST_NUMBERS.trim() !== '') {
-    violations.push('OTP_TEST_NUMBERS must not be set in production.');
+  if (hasTestNumbers) {
+    if (!devTestNumbersAllowed) {
+      violations.push('OTP_TEST_NUMBERS must not be set in production. It is allowed only when DEPLOYMENT_ENV is "dev" and DATABASE_URL and STORAGE_BUCKET point at dev data.');
+    } else if (!config.OTP_TEST_NUMBERS!.split(',').map((n) => n.trim()).filter(Boolean).every((n) => RESERVED_TEST_NUMBER.test(n))) {
+      violations.push('OTP_TEST_NUMBERS may only list numbers in the reserved fictional range +91 99999 0xxxx.');
+    }
   }
   if (whatsappSender !== 'disabled') {
     if (

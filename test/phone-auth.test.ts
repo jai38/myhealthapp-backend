@@ -10,7 +10,7 @@ import { PrismaPhoneAuthStore } from '../src/modules/phone-auth/prisma-store.js'
 import { getPrismaClient } from '../src/modules/persistence/database.js';
 import { asSystem } from '../src/modules/persistence/patient-context.js';
 import { sys, useDb } from './support/db.js';
-import { MemoryWhatsAppSender, MetaCloudWhatsAppSender, WhatsAppSendError } from '../src/modules/phone-auth/whatsapp-sender.js';
+import { DisabledWhatsAppSender, MemoryWhatsAppSender, MetaCloudWhatsAppSender, WhatsAppSendError } from '../src/modules/phone-auth/whatsapp-sender.js';
 import { normalizeIndianMobile } from '../src/modules/phone-auth/phone.js';
 import { KeyedHasher, generateRecoveryCode, normalizeRecoveryCode } from '../src/modules/phone-auth/keyed-hash.js';
 import { extractStatuses } from '../src/modules/phone-auth/routes.js';
@@ -964,5 +964,73 @@ describe('validateProductionConfig refuses phone sign-in fakes', () => {
     ['Meta with a placeholder token', { ...meta, META_WHATSAPP_TOKEN: 'REPLACE_ME_BY_OWNER' }, /META_WHATSAPP_TOKEN/],
   ])('refuses %s', (_label, change, message) => {
     expect(() => validateProductionConfig({ ...base, ...change }, storage)).toThrow(message);
+  });
+});
+
+describe('dev test numbers (DEPLOYMENT_ENV=dev, WhatsApp sender disabled)', () => {
+  const dev = {
+    NODE_ENV: 'production',
+    DEPLOYMENT_ENV: 'dev',
+    DATABASE_URL: 'postgresql://produser:securepassword@dev-db.internal:5432/myhealthapp?schema=dev',
+    AUTH_PROVIDER: 'node-internal',
+    JWT_SECRET: 'a-very-long-production-jwt-secret-with-plenty-of-entropy-32chars',
+    EXTRACTION_MODE: 'inline',
+    AI_EXTRACTION_PROVIDER: 'auto',
+    AI_PROVIDER_APPROVED: false,
+    WHATSAPP_SENDER: 'disabled',
+    OTP_HMAC_SECRET: 'another-long-random-secret-for-keyed-hashes-32+',
+    OTP_TEST_NUMBERS: '+919999900001,+919999900002',
+    OTP_FIXED_CODE: '246810',
+  } as any;
+  const devStorage = { STORAGE_BUCKET: 'myhealth-dev-documents' };
+  const prodStorage = { STORAGE_BUCKET: 'myhealth-documents' };
+  const prodUrl = 'postgresql://produser:securepassword@prod-db.internal:5432/myhealthapp';
+
+  it('allows test numbers and the fixed code on dev data', () => {
+    expect(() => validateProductionConfig(dev, devStorage)).not.toThrow();
+  });
+
+  it.each([
+    ['DEPLOYMENT_ENV=prod', { DEPLOYMENT_ENV: 'prod', DATABASE_URL: prodUrl }, prodStorage],
+    ['DEPLOYMENT_ENV unset', { DEPLOYMENT_ENV: undefined, DATABASE_URL: prodUrl }, prodStorage],
+    ['dev with the prod schema', { DATABASE_URL: prodUrl }, devStorage],
+    ['dev with the prod bucket', {}, prodStorage],
+  ])('refuses both on %s', (_label, change, storage) => {
+    expect(() => validateProductionConfig({ ...dev, ...change }, storage)).toThrow(/OTP_FIXED_CODE/);
+    expect(() => validateProductionConfig({ ...dev, ...change, OTP_FIXED_CODE: undefined }, storage)).toThrow(/OTP_TEST_NUMBERS/);
+    expect(() => validateProductionConfig({ ...dev, ...change, OTP_TEST_NUMBERS: undefined }, storage)).toThrow(/OTP_FIXED_CODE/);
+  });
+
+  it.each(['+919876500001', '+919999910001', '+14155550100', '9999900001'])('refuses %s outside the reserved range on dev', (n) => {
+    expect(() => validateProductionConfig({ ...dev, OTP_TEST_NUMBERS: `+919999900001,${n}` }, devStorage)).toThrow(/reserved fictional range/);
+  });
+
+  it('a test number requests and verifies a code with no sender, and signs in', async () => {
+    const w = build({ fixedCode: '246810', testNumbers: ['+919999900001'] });
+    const disabled = new DisabledWhatsAppSender();
+    const spy = vi.spyOn(disabled, 'sendCode');
+    const service = new PhoneAuthService({
+      store: asSystem(new PrismaPhoneAuthStore(getPrismaClient())),
+      sender: disabled,
+      hmacSecret: SECRET,
+      jwtSecret: env.JWT_SECRET,
+      dailyCap: 1000,
+      fixedCode: '246810',
+      testNumbers: ['+919999900001'],
+      clock: () => w.clock.now,
+    });
+    const t: World = { ...w, service, app: createApp({ phoneAuthService: service }) };
+    const req = await requestCode(t, '9999900001');
+    expect(req.status).toBe(200);
+    expect(spy).not.toHaveBeenCalled();
+    const res = await verify(t, req.body.data.requestId, '246810');
+    expect(res.status).toBe(200);
+    expect(res.body.data.accessToken ?? res.body.data.token ?? res.body.data).toBeTruthy();
+    // A non-test number still takes the WhatsApp-unavailable path.
+    advance(t, 31);
+    const other = await requestCode(t, '9876500005');
+    expect(other.status).toBe(503);
+    expect(other.body.error.code).toBe('OTP_UNAVAILABLE');
+    expect(spy).not.toHaveBeenCalled();
   });
 });
