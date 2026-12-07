@@ -34,7 +34,6 @@ export interface PersonaSummary {
 export interface World {
   users: Prisma.UserCreateManyInput[];
   profiles: Prisma.PatientProfileCreateManyInput[];
-  preferences: Prisma.UserPreferencesCreateManyInput[];
   documents: Prisma.DocumentCreateManyInput[];
   uploadIntents: Prisma.UploadIntentCreateManyInput[];
   jobs: Prisma.ExtractionJobCreateManyInput[];
@@ -65,11 +64,8 @@ export interface UserSpec {
   fullName: string;
   dob: Date | null;
   gender: string | null;
-  bloodGroup: string | null;
   createdAt: Date;
   timezone?: string;
-  notificationsEnabled?: boolean;
-  dailySummaryTime?: string | null;
   isVerified?: boolean;
   authProvider?: 'EMAIL' | 'GOOGLE' | 'APPLE';
   noPassword?: boolean;
@@ -168,7 +164,7 @@ const DOSE_MIX: Record<Adherence, ReadonlyArray<readonly [DoseStatus | 'TAKEN_LA
 
 export class WorldBuilder {
   readonly world: World = {
-    users: [], profiles: [], preferences: [], documents: [], uploadIntents: [], jobs: [], prescriptions: [],
+    users: [], profiles: [], documents: [], uploadIntents: [], jobs: [], prescriptions: [],
     items: [], timeline: [], medications: [], doses: [], audits: [], files: new Map(), personas: [], future: {},
   };
 
@@ -206,17 +202,6 @@ export class WorldBuilder {
         fullName: spec.fullName,
         dateOfBirth: spec.dob,
         gender: spec.gender,
-        bloodGroup: spec.bloodGroup,
-        isPrimaryAccountHolder: true,
-        createdAt: spec.createdAt,
-        updatedAt: spec.createdAt,
-      });
-      this.world.preferences.push({
-        id: this.rng.uuid(),
-        patientProfileId: profileId,
-        preferredTimezone: tz,
-        notificationsEnabled: spec.notificationsEnabled ?? true,
-        dailySummaryTime: spec.dailySummaryTime === undefined ? '08:00' : spec.dailySummaryTime,
         createdAt: spec.createdAt,
         updatedAt: spec.createdAt,
       });

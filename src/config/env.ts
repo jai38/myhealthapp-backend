@@ -19,11 +19,6 @@ export const envSchema = z.object({
   GEMINI_API_KEY: z.string().optional(),
   AI_EXTRACTION_PROVIDER: z.string().default('auto'),
   AI_PROVIDER_APPROVED: z.string().default('false').transform((v) => v === 'true'),
-  // 'ses' sends through Amazon SES using the task role; 'memory' keeps mail in an in-process outbox (local/tests).
-  EMAIL_PROVIDER: z.enum(['memory', 'ses']).default('memory'),
-  // Must be an SES-verified sender. No default in production so a placeholder address is never used.
-  EMAIL_FROM: z.string().optional(),
-  SES_REGION: z.string().optional(),
   // 'inline' runs extraction inside the API process (local and tests). 'sqs' hands it to the separate worker.
   EXTRACTION_MODE: z.enum(['inline', 'sqs']).default('inline'),
   EXTRACTION_JOBS_QUEUE_URL: z.string().optional(),
@@ -36,10 +31,6 @@ export const envSchema = z.object({
     .refine((v) => v === undefined || (Number.isInteger(v) && v >= 1 && v <= 50), {
       message: 'DB_CONNECTION_LIMIT must be an integer between 1 and 50',
     }),
-  // Base URL of the web/app client used in emailed links. Falls back to CLIENT_URL (never '*').
-  APP_BASE_URL: z.string().optional(),
-  // Temporary: set to false until the app has verification screens (Phase 5).
-  EMAIL_VERIFICATION_REQUIRED: z.string().default('true').transform((v) => v !== 'false'),
   // Public app-status (force update / maintenance). Defaults never block anyone.
   APP_MIN_VERSION: semver.default('0.0.0'),
   APP_LATEST_VERSION: semver.default('0.0.0'),
@@ -191,22 +182,6 @@ export function validateProductionConfig(
   // 5. AI provider approval check
   if (config.AI_EXTRACTION_PROVIDER === 'gemini' && !config.AI_PROVIDER_APPROVED) {
     violations.push('AI_PROVIDER_APPROVED must be true when using Gemini as extraction provider in production. Set to true only after verifying BAA/DPA/zero-training terms with provider.');
-  }
-
-  if (config.EMAIL_VERIFICATION_REQUIRED !== false) {
-    // 6. A real sender is required for auth flows
-    if (config.EMAIL_PROVIDER !== 'ses') {
-      violations.push('EMAIL_PROVIDER must be "ses" in production for password reset and email verification emails.');
-    }
-    if (!config.EMAIL_FROM || config.EMAIL_FROM.trim() === '') {
-      violations.push('EMAIL_FROM must be set to an SES-verified sender in production.');
-    }
-
-    // 7. Emailed links need a concrete base URL (CLIENT_URL may be '*' for CORS)
-    const linkBase = config.APP_BASE_URL ?? config.CLIENT_URL;
-    if (!linkBase || linkBase.trim() === '' || linkBase.includes('*') || linkBase.includes('localhost')) {
-      violations.push('APP_BASE_URL must be a concrete https URL in production (used in verification and password reset links).');
-    }
   }
 
   // 8. Queue-backed extraction needs both queue URLs, and they must be real AWS queues

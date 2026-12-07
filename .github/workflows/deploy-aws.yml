@@ -4,6 +4,11 @@ name: Deploy to AWS (ECS)
 # This is the only deploy path since the Phase 2 cutover retired Render.
 on:
   workflow_dispatch:
+    inputs:
+      reset_schema:
+        description: "ONE-SHOT, DESTRUCTIVE: drop everything in the PROD schema (including _prisma_migrations), then migrate. Leave off."
+        type: boolean
+        default: false
 
 permissions:
   id-token: write # OIDC token for the AWS role; no long-lived AWS keys are stored in GitHub
@@ -120,7 +125,29 @@ jobs:
           echo "api=$(register "$ECS_API_FAMILY")" >> "$GITHUB_OUTPUT"
           echo "worker=$(register "$ECS_WORKER_FAMILY")" >> "$GITHUB_OUTPUT"
 
+      # Opt-in and one-shot (reset_schema, default false; never set by a normal deploy). Wipes all prod
+      # data, so it is only for the pre-launch move to the 0001_baseline migration.
+      - name: Reset the prod schema (only when reset_schema is ticked)
+        if: inputs.reset_schema
+        run: |
+          set -euo pipefail
+          name=$(aws ecs describe-task-definition --task-definition "${{ steps.taskdefs.outputs.migrate }}" --query 'taskDefinition.containerDefinitions[0].name' --output text)
+          overrides=$(jq -cn --arg name "$name" '{containerOverrides:[{name:$name,command:["sh","-c","echo \"DROP OWNED BY CURRENT_USER CASCADE;\" | prisma db execute --stdin --schema prisma/schema.prisma && prisma migrate deploy"]}]}')
+          TASK_ARN=$(aws ecs run-task \
+            --cluster "$ECS_CLUSTER" \
+            --launch-type FARGATE \
+            --task-definition "${{ steps.taskdefs.outputs.migrate }}" \
+            --network-configuration "awsvpcConfiguration={subnets=[${MIGRATE_SUBNETS}],securityGroups=[${MIGRATE_SECURITY_GROUP}],assignPublicIp=ENABLED}" \
+            --overrides "$overrides" \
+            --query 'tasks[0].taskArn' --output text)
+          aws ecs wait tasks-stopped --cluster "$ECS_CLUSTER" --tasks "$TASK_ARN"
+          EXIT_CODE=$(aws ecs describe-tasks --cluster "$ECS_CLUSTER" --tasks "$TASK_ARN" \
+            --query 'tasks[0].containers[0].exitCode' --output text)
+          if [ "$EXIT_CODE" != "0" ]; then echo "Schema reset failed with exit code ${EXIT_CODE}."; exit 1; fi
+          echo "Schema reset and migrated"
+
       - name: Run database migrations (one task, before any service update)
+        if: ${{ !inputs.reset_schema }}
         run: |
           set -euo pipefail
           TASK_ARN=$(aws ecs run-task \

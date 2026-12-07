@@ -10,6 +10,10 @@ on:
         type: choice
         options: ["no", "reset"]
         default: "no"
+      reset_schema:
+        description: "ONE-SHOT: drop everything in the dev schema (including _prisma_migrations), then migrate and reseed"
+        type: boolean
+        default: false
       users:
         description: "Bulk random users on top of the scenario accounts (when seeding)"
         type: string
@@ -146,7 +150,19 @@ jobs:
           EOF
           chmod +x /tmp/run-task.sh
 
+      # Opt-in and one-shot (reset_schema, default false). Used once to move dev onto the 0001_baseline
+      # migration. DROP OWNED removes every table, type and function the database user owns, including
+      # _prisma_migrations, then the same task runs prisma migrate deploy from scratch.
+      - name: Reset the dev schema (only when reset_schema is ticked)
+        if: inputs.reset_schema
+        run: |
+          set -euo pipefail
+          name=$(aws ecs describe-task-definition --task-definition "${{ steps.taskdefs.outputs.migrate }}" --query 'taskDefinition.containerDefinitions[0].name' --output text)
+          overrides=$(jq -cn --arg name "$name" '{containerOverrides:[{name:$name,command:["sh","-c","echo \"DROP OWNED BY CURRENT_USER CASCADE;\" | prisma db execute --stdin --schema prisma/schema.prisma && prisma migrate deploy"]}]}')
+          /tmp/run-task.sh "${{ steps.taskdefs.outputs.migrate }}" "$overrides"
+
       - name: Migrate the dev schema
+        if: ${{ !inputs.reset_schema }}
         run: /tmp/run-task.sh "${{ steps.taskdefs.outputs.migrate }}"
 
       # Deploying dev means using it: start one task even if dev-env.ps1 Stop left the count at 0.
@@ -154,7 +170,7 @@ jobs:
         run: aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_API_SERVICE" --task-definition "${{ steps.taskdefs.outputs.api }}" --desired-count 1 > /dev/null
 
       - name: Reset and reseed synthetic data
-        if: inputs.seed == 'reset'
+        if: inputs.seed == 'reset' || inputs.reset_schema
         run: |
           overrides=$(jq -cn --arg users "${{ inputs.users }}" \
             '{containerOverrides:[{name:"seed",command:["node","dist/scripts/seed-dev/index.js","--target","dev","--reset","--users",$users]}]}')
