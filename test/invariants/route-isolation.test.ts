@@ -48,10 +48,6 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`POST ${API}/auth/login`]: { kind: 'public' },
   [`POST ${API}/auth/refresh`]: { kind: 'public' },
   [`POST ${API}/auth/logout`]: { kind: 'public' },
-  [`POST ${API}/auth/request-password-reset`]: { kind: 'public' },
-  [`POST ${API}/auth/reset-password`]: { kind: 'public' },
-  [`POST ${API}/auth/verify-email`]: { kind: 'public' },
-  [`POST ${API}/auth/resend-verification`]: { kind: 'public' },
   // Phone sign-in (Phase 5): public by design; covered in test/phone-auth.test.ts.
   [`POST ${API}/auth/otp/request`]: { kind: 'public' },
   [`GET ${API}/auth/otp/request/:requestId`]: { kind: 'public', params: { requestId: 'patientProfileId' } },

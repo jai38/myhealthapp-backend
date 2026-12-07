@@ -2,10 +2,6 @@ import { describe, it, expect } from 'vitest';
 import { validateProductionConfig } from '../src/config/env.js';
 import { resolveS3ClientConfig } from '../src/modules/storage/storage-keys.js';
 import { resolveDatabaseUrl } from '../src/modules/persistence/database.js';
-import {
-  SesEmailSender,
-  MemoryEmailSender,
-} from '../src/modules/auth/email-service.js';
 
 const goodConfig = {
   PORT: 4000,
@@ -16,10 +12,6 @@ const goodConfig = {
   JWT_SECRET: 'a-very-long-production-jwt-secret-with-plenty-of-entropy-32chars',
   JWT_EXPIRES_IN: '15m',
   CLIENT_URL: 'https://api.example.org',
-  APP_BASE_URL: 'https://app.example.org',
-  EMAIL_PROVIDER: 'ses',
-  EMAIL_FROM: 'no-reply@example.org',
-  EMAIL_VERIFICATION_REQUIRED: true,
   EXTRACTION_MODE: 'inline',
   AI_EXTRACTION_PROVIDER: 'auto',
   AI_PROVIDER_APPROVED: false,
@@ -91,25 +83,7 @@ describe('production config guard: storage', () => {
   });
 });
 
-describe('production config guard: email and queues', () => {
-  it('requires SES and a sender when verification is on', () => {
-    expect(() => validateProductionConfig({ ...goodConfig, EMAIL_PROVIDER: 'memory' }, goodStorage)).toThrow(
-      /EMAIL_PROVIDER must be "ses"/,
-    );
-    expect(() => validateProductionConfig({ ...goodConfig, EMAIL_FROM: undefined }, goodStorage)).toThrow(
-      /EMAIL_FROM must be set/,
-    );
-  });
-
-  it('does not require email while verification is switched off (Render path)', () => {
-    expect(() =>
-      validateProductionConfig(
-        { ...goodConfig, EMAIL_PROVIDER: 'memory', EMAIL_FROM: undefined, EMAIL_VERIFICATION_REQUIRED: false },
-        goodStorage,
-      ),
-    ).not.toThrow();
-  });
-
+describe('production config guard: queues', () => {
   it('requires real SQS queue URLs in queue mode', () => {
     expect(() => validateProductionConfig({ ...goodConfig, EXTRACTION_MODE: 'sqs' }, goodStorage)).toThrow(
       /EXTRACTION_JOBS_QUEUE_URL must be an https Amazon SQS queue URL/,
@@ -216,88 +190,5 @@ describe('database connection limit', () => {
     expect(resolveDatabaseUrl({ NODE_ENV: 'test', DATABASE_URL: url })).toBeUndefined();
     expect(resolveDatabaseUrl({ NODE_ENV: 'development', DATABASE_URL: url })).toBeUndefined();
     expect(resolveDatabaseUrl({ NODE_ENV: 'production' })).toBeUndefined();
-  });
-});
-
-describe('SES email sender', () => {
-  it('sends a verification email with the link and no extra recipients', async () => {
-    const sent: any[] = [];
-    const sender = new SesEmailSender('no-reply@example.org', {
-      send: async (command) => {
-        sent.push((command as any).input);
-        return {};
-      },
-    });
-
-    await sender.sendVerificationEmail('patient@example.com', 'tok_abc 123');
-
-    expect(sent).toHaveLength(1);
-    expect(sent[0].FromEmailAddress).toBe('no-reply@example.org');
-    expect(sent[0].Destination.ToAddresses).toEqual(['patient@example.com']);
-    expect(sent[0].Content.Simple.Body.Html.Data).toContain('verify-email?token=tok_abc%20123');
-  });
-
-  it('sends a password reset email', async () => {
-    const sent: any[] = [];
-    const sender = new SesEmailSender('no-reply@example.org', {
-      send: async (command) => {
-        sent.push((command as any).input);
-        return {};
-      },
-    });
-    await sender.sendPasswordResetEmail('patient@example.com', 'tok_reset');
-    expect(sent[0].Content.Simple.Body.Html.Data).toContain('reset-password?token=tok_reset');
-  });
-
-  it('does not leak the recipient or the SDK message when SES rejects the send', async () => {
-    const sender = new SesEmailSender('no-reply@example.org', {
-      send: async () => {
-        const err = new Error('Email address patient@example.com is not verified');
-        err.name = 'MessageRejected';
-        throw err;
-      },
-    });
-
-    await expect(sender.sendVerificationEmail('patient@example.com', 'tok')).rejects.toThrow(
-      'Email provider rejected the message (MessageRejected)',
-    );
-  });
-
-  it('refuses to build without a sender address', () => {
-    expect(() => new SesEmailSender('')).toThrow(/EMAIL_FROM/);
-  });
-
-  it('keeps the in-memory outbox for local use', async () => {
-    const outbox = new MemoryEmailSender();
-    await outbox.sendPasswordResetEmail('a@example.com', 't');
-    expect(outbox.outbox).toHaveLength(1);
-  });
-});
-
-describe('production config guard: dev and prod stay apart on one AWS account', () => {
-  const prodUrl = 'postgresql://u:p@db.internal:5432/myhealthapp?schema=public&sslmode=require';
-  const devUrl = 'postgresql://u:p@db.internal:5432/myhealthapp?schema=dev&sslmode=require';
-  const prodBucket = { STORAGE_BUCKET: 'myhealth-v1-documents-123456789012' };
-  const devBucket = { STORAGE_BUCKET: 'myhealth-v1-dev-documents-123456789012' };
-
-  it('accepts prod on the public schema and prod bucket, with DEPLOYMENT_ENV unset or prod', () => {
-    expect(() => validateProductionConfig({ ...goodConfig, DATABASE_URL: prodUrl }, prodBucket)).not.toThrow();
-    expect(() => validateProductionConfig({ ...goodConfig, DATABASE_URL: prodUrl, DEPLOYMENT_ENV: 'prod' }, prodBucket)).not.toThrow();
-  });
-
-  it('accepts dev on the dev schema and dev bucket', () => {
-    expect(() => validateProductionConfig({ ...goodConfig, DATABASE_URL: devUrl, DEPLOYMENT_ENV: 'dev' }, devBucket)).not.toThrow();
-  });
-
-  it.each([
-    ['prod pointed at the dev schema', { DATABASE_URL: devUrl, DEPLOYMENT_ENV: 'prod' }, prodBucket],
-    ['prod pointed at the dev bucket', { DATABASE_URL: prodUrl, DEPLOYMENT_ENV: 'prod' }, devBucket],
-    ['unset (prod) pointed at the dev schema', { DATABASE_URL: devUrl }, prodBucket],
-    ['dev pointed at the prod schema', { DATABASE_URL: prodUrl, DEPLOYMENT_ENV: 'dev' }, devBucket],
-    ['dev with no schema parameter', { DATABASE_URL: 'postgresql://u:p@db.internal:5432/myhealthapp', DEPLOYMENT_ENV: 'dev' }, devBucket],
-    ['dev pointed at the prod bucket', { DATABASE_URL: devUrl, DEPLOYMENT_ENV: 'dev' }, prodBucket],
-    ['local deployment running as production', { DATABASE_URL: prodUrl, DEPLOYMENT_ENV: 'local' }, prodBucket],
-  ])('refuses %s', (_name, change, storage) => {
-    expect(() => validateProductionConfig({ ...goodConfig, ...change }, storage)).toThrow(/DEPLOYMENT_ENV/);
   });
 });

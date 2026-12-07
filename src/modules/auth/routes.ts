@@ -22,19 +22,6 @@ const loginSchema = z.object({
   password: z.string().min(1, 'Password is required').max(1024),
 });
 
-const emailOnlySchema = z.object({
-  email: z.string().email('Invalid email address').max(254),
-});
-
-const resetPasswordSchema = z.object({
-  token: z.string().min(1, 'Reset token is required').max(512),
-  password: passwordSchema,
-});
-
-const verifyEmailSchema = z.object({
-  token: z.string().min(1, 'Verification token is required').max(512),
-});
-
 const refreshSchema = z.object({
   refreshToken: z.string().min(1, 'Refresh token is required').max(512),
 });
@@ -183,102 +170,6 @@ export function createAuthRouter(
         if (!wasPhone) await authAdapter.signOut(parsed.data.refreshToken);
       }
       res.status(200).json({ data: { message: 'Signed out.' } });
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  // POST /auth/request-password-reset
-  router.post('/request-password-reset', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-    try {
-      const parsed = emailOnlySchema.safeParse(req.body);
-      if (!parsed.success) {
-        validationError(res, parsed.error);
-        return;
-      }
-
-      await authAdapter.requestPasswordReset(parsed.data.email);
-
-      // Same reply whether or not the account exists.
-      res.status(200).json({
-        data: { message: 'If an account exists with this email, a password reset link has been sent.' },
-      });
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  // POST /auth/reset-password
-  router.post('/reset-password', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-    try {
-      const parsed = resetPasswordSchema.safeParse(req.body);
-      if (!parsed.success) {
-        validationError(res, parsed.error);
-        return;
-      }
-
-      await authAdapter.resetPassword(parsed.data.token, parsed.data.password);
-
-      res.status(200).json({
-        data: { message: 'Password has been reset successfully. You can now log in with your new password.' },
-      });
-    } catch (err: unknown) {
-      if (err instanceof AuthError) {
-        res.status(400).json({
-          error: {
-            code: 'INVALID_TOKEN',
-            message: 'The reset token is invalid or has expired. Please request a new password reset.',
-          },
-        });
-        return;
-      }
-      next(err);
-    }
-  });
-
-  // POST /auth/verify-email
-  router.post('/verify-email', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-    try {
-      const parsed = verifyEmailSchema.safeParse(req.body);
-      if (!parsed.success) {
-        validationError(res, parsed.error);
-        return;
-      }
-
-      const verified = await authAdapter.verifyEmail(parsed.data.token);
-
-      if (!verified) {
-        res.status(400).json({
-          error: {
-            code: 'INVALID_TOKEN',
-            message: 'The verification token is invalid or has expired. Request a new verification email.',
-          },
-        });
-        return;
-      }
-
-      res.status(200).json({
-        data: { message: 'Email verified successfully. You can now log in.' },
-      });
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  // POST /auth/resend-verification - same reply whether or not the account exists or is already verified
-  router.post('/resend-verification', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-    try {
-      const parsed = emailOnlySchema.safeParse(req.body);
-      if (!parsed.success) {
-        validationError(res, parsed.error);
-        return;
-      }
-
-      await authAdapter.resendVerification(parsed.data.email);
-
-      res.status(200).json({
-        data: { message: 'If the account exists and is not yet verified, a new verification link has been sent.' },
-      });
     } catch (err) {
       next(err);
     }

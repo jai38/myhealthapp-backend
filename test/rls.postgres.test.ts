@@ -17,7 +17,7 @@ const ROLE = 'ayoreni_rls_test_app';
 const PASSWORD = crypto.randomBytes(12).toString('hex');
 const TABLES = [
   'patient_profiles', 'documents', 'upload_intents', 'extraction_jobs', 'prescriptions', 'prescription_items',
-  'timeline_events', 'medications', 'dose_logs', 'user_preferences', 'patient_access',
+  'timeline_events', 'medications', 'dose_logs', 'patient_access',
 ];
 
 describe.skipIf(!ADMIN_URL)('row-level security on Postgres', () => {

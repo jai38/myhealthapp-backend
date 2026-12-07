@@ -914,7 +914,6 @@ describe('validateProductionConfig refuses phone sign-in fakes', () => {
     DATABASE_URL: 'postgresql://produser:securepassword@prod-db.internal:5432/myhealthapp_prod',
     AUTH_PROVIDER: 'node-internal',
     JWT_SECRET: 'a-very-long-production-jwt-secret-with-plenty-of-entropy-32chars',
-    EMAIL_VERIFICATION_REQUIRED: false,
     EXTRACTION_MODE: 'inline',
     AI_EXTRACTION_PROVIDER: 'auto',
     AI_PROVIDER_APPROVED: false,

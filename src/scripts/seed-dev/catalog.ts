@@ -226,4 +226,3 @@ export const CLINICS = [
 ] as const;
 
 export const TIMEZONES_COMMON = ['Asia/Kolkata'] as const;
-export const BLOOD_GROUPS = ['A+', 'A-', 'B+', 'B-', 'O+', 'O-', 'AB+', 'AB-'] as const;

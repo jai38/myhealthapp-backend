@@ -171,7 +171,7 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
             lastActiveAt: now,
             authProvider: 'PHONE',
             isVerified: true,
-            patientProfile: { create: { fullName: PROFILE_NAME_PLACEHOLDER, isPrimaryAccountHolder: true } },
+            patientProfile: { create: { fullName: PROFILE_NAME_PLACEHOLDER } },
           },
           select: userSelect,
         });

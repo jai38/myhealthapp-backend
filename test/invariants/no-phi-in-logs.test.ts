@@ -12,7 +12,6 @@ import path from 'path';
 import request from 'supertest';
 import { createApp } from '../../src/app.js';
 import { DatabaseAuthProviderAdapter } from '../../src/modules/auth/auth-adapter.js';
-import { MemoryEmailSender } from '../../src/modules/auth/email-service.js';
 import { getPrismaClient } from '../../src/modules/persistence/database.js';
 import { asSystem } from '../../src/modules/persistence/patient-context.js';
 import { sys, useDb } from '../support/db.js';
@@ -96,25 +95,17 @@ describe('Invariant: no health data in logs', () => {
     expect(leaks(cap.lines)).toEqual([]);
   });
 
-  it('auth flows (signup, verify, login, reset, delete) log no email, name or token', async () => {
+  it('auth flows (signup, login, refresh, delete) log no email, name or token', async () => {
     const cap = startCapture();
-    const sender = new MemoryEmailSender();
-    const adapter = asSystem(new DatabaseAuthProviderAdapter(getPrismaClient(), sender));
+    const adapter = asSystem(new DatabaseAuthProviderAdapter(getPrismaClient()));
     const app = createApp({ authAdapter: adapter });
     const tokens: string[] = [];
     try {
       await request(app).post(`${API}/auth/signup`).send({ email: PLANTED_EMAIL, password: PASSWORD, fullName: PLANTED_NAME });
       await request(app).post(`${API}/auth/signup`).send({ email: PLANTED_EMAIL, password: PASSWORD, fullName: PLANTED_NAME });
-      const ver = [...sender.outbox].reverse().find((m) => m.kind === 'verification')!.token;
-      tokens.push(ver);
-      await request(app).post(`${API}/auth/verify-email`).send({ token: ver });
       await request(app).post(`${API}/auth/login`).send({ email: PLANTED_EMAIL, password: 'wrong-password' });
       const login = await request(app).post(`${API}/auth/login`).send({ email: PLANTED_EMAIL, password: PASSWORD });
       tokens.push(login.body.data.session.accessToken, login.body.data.session.refreshToken);
-      await request(app).post(`${API}/auth/request-password-reset`).send({ email: PLANTED_EMAIL });
-      const reset = [...sender.outbox].reverse().find((m) => m.kind === 'password-reset')!.token;
-      tokens.push(reset);
-      await request(app).post(`${API}/auth/reset-password`).send({ token: reset, password: 'another long password' });
       await request(app).post(`${API}/auth/refresh`).send({ refreshToken: login.body.data.session.refreshToken });
       await request(app).delete(`${API}/auth/account`).set('Authorization', `Bearer ${login.body.data.session.accessToken}`);
     } finally {
@@ -130,21 +121,15 @@ describe('Invariant: audit records hold IDs and action codes only', () => {
   useDb();
 
   it('audit rows written by real auth flows contain only the allowed columns and no planted text', async () => {
-    const sender = new MemoryEmailSender();
-    const app = createApp({ authAdapter: asSystem(new DatabaseAuthProviderAdapter(getPrismaClient(), sender)) });
+    const app = createApp({ authAdapter: asSystem(new DatabaseAuthProviderAdapter(getPrismaClient())) });
 
     await request(app).post(`${API}/auth/signup`).send({ email: PLANTED_EMAIL, password: PASSWORD, fullName: PLANTED_NAME });
-    const ver = [...sender.outbox].reverse().find((m) => m.kind === 'verification')!.token;
-    await request(app).post(`${API}/auth/verify-email`).send({ token: ver });
     const login = await request(app).post(`${API}/auth/login`).send({ email: PLANTED_EMAIL, password: PASSWORD });
-    await request(app).post(`${API}/auth/request-password-reset`).send({ email: PLANTED_EMAIL });
-    const reset = [...sender.outbox].reverse().find((m) => m.kind === 'password-reset')!.token;
-    await request(app).post(`${API}/auth/reset-password`).send({ token: reset, password: 'another long password' });
     await request(app).post(`${API}/auth/refresh`).send({ refreshToken: login.body.data.session.refreshToken });
     await request(app).delete(`${API}/auth/account`).set('Authorization', `Bearer ${login.body.data.session.accessToken}`);
 
     const rows = await sys(() => getPrismaClient().auditEvent.findMany());
-    expect(rows.length).toBeGreaterThanOrEqual(4);
+    expect(rows.length).toBeGreaterThanOrEqual(3);
     const allowed = new Set(['id', 'userId', 'action', 'resourceType', 'resourceId', 'createdAt']);
     for (const row of rows) {
       expect(Object.keys(row).filter((k) => !allowed.has(k))).toEqual([]);
@@ -152,7 +137,7 @@ describe('Invariant: audit records hold IDs and action codes only', () => {
       expect(row.resourceType).toMatch(/^[A-Z][A-Z0-9_]+$/);
     }
     const text = JSON.stringify(rows);
-    for (const p of [...ALL_PLANTED, ver, reset]) expect(text).not.toContain(p);
+    for (const p of [...ALL_PLANTED, login.body.data.session.refreshToken]) expect(text).not.toContain(p);
   });
 
   it('the AuditEvent table has no free-text or JSON column that could carry PHI', () => {

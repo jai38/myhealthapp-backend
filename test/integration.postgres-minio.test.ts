@@ -88,7 +88,6 @@ describe.skipIf(!isPostgresAvailable || !isMinioAvailable)(
         await prisma.extractionJob.deleteMany({ where: { patientProfileId: testPatientProfileId } });
         await prisma.uploadIntent.deleteMany({ where: { patientProfileId: testPatientProfileId } });
         await prisma.document.deleteMany({ where: { patientProfileId: testPatientProfileId } });
-        await prisma.userPreferences.deleteMany({ where: { patientProfileId: testPatientProfileId } });
         await prisma.patientProfile.deleteMany({ where: { id: testPatientProfileId } });
         await prisma.user.deleteMany({ where: { id: testUserId } });
         await s3Provider.deleteObject(testStorageKey, testPatientProfileId).catch(() => {});

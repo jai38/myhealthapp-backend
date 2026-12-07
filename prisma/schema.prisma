@@ -158,64 +158,45 @@ model User {
   createdAt             DateTime     @default(now()) @map("created_at")
   updatedAt             DateTime     @updatedAt @map("updated_at")
 
-  patientProfile          PatientProfile?
-  confirmedPrescriptions  Prescription[]           @relation("ConfirmedPrescriptions")
-  emailVerificationTokens EmailVerificationToken[]
-  passwordResetTokens     PasswordResetToken[]
-  refreshTokens           RefreshToken[]
-  devices                 Device[]
-  consents                ConsentRecord[]
-  patientAccess           PatientAccess[]
-  secondFactorChallenges  SecondFactorChallenge[]
+  patientProfile         PatientProfile?
+  confirmedPrescriptions Prescription[]          @relation("ConfirmedPrescriptions")
+  refreshTokens          RefreshToken[]
+  devices                Device[]
+  consents               ConsentRecord[]
+  patientAccess          PatientAccess[]
+  secondFactorChallenges SecondFactorChallenge[]
 
   @@map("users")
 }
 
 model PatientProfile {
-  id                     String    @id @default(uuid()) @db.Uuid
-  userId                 String    @unique @map("user_id") @db.Uuid
-  fullName               String    @map("full_name")
-  dateOfBirth            DateTime? @map("date_of_birth") @db.Date
-  gender                 String?
+  id                    String    @id @default(uuid()) @db.Uuid
+  userId                String    @unique @map("user_id") @db.Uuid
+  fullName              String    @map("full_name")
+  dateOfBirth           DateTime? @map("date_of_birth") @db.Date
+  gender                String?
   /// Free text, only when the patient chose to self-describe.
-  genderSelfDescription  String?   @map("gender_self_description")
+  genderSelfDescription String?   @map("gender_self_description")
   /// Optional contact email from S03. Not a login, not unique.
-  contactEmail           String?   @map("contact_email")
+  contactEmail          String?   @map("contact_email")
   /// Set when S03 (name, date of birth, gender, health-data consent) is complete.
-  profileCompletedAt     DateTime? @map("profile_completed_at")
-  bloodGroup             String?   @map("blood_group")
-  isPrimaryAccountHolder Boolean   @default(true) @map("is_primary_account_holder")
-  createdAt              DateTime  @default(now()) @map("created_at")
-  updatedAt              DateTime  @updatedAt @map("updated_at")
+  profileCompletedAt    DateTime? @map("profile_completed_at")
+  createdAt             DateTime  @default(now()) @map("created_at")
+  updatedAt             DateTime  @updatedAt @map("updated_at")
 
-  user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
-  access          PatientAccess[]
-  healthProfile   HealthProfile?
-  allergies       Allergy[]
-  userPreferences UserPreferences?
-  documents       Document[]
-  uploadIntents   UploadIntent[]
-  extractionJobs  ExtractionJob[]
-  prescriptions   Prescription[]
-  timelineEvents  TimelineEvent[]
-  medications     Medication[]
-  doseLogs        DoseLog[]
+  user           User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  access         PatientAccess[]
+  healthProfile  HealthProfile?
+  allergies      Allergy[]
+  documents      Document[]
+  uploadIntents  UploadIntent[]
+  extractionJobs ExtractionJob[]
+  prescriptions  Prescription[]
+  timelineEvents TimelineEvent[]
+  medications    Medication[]
+  doseLogs       DoseLog[]
 
   @@map("patient_profiles")
-}
-
-model UserPreferences {
-  id                   String   @id @default(uuid()) @db.Uuid
-  patientProfileId     String   @unique @map("patient_profile_id") @db.Uuid
-  preferredTimezone    String   @default("Asia/Kolkata") @map("preferred_timezone")
-  notificationsEnabled Boolean  @default(true) @map("notifications_enabled")
-  dailySummaryTime     String?  @map("daily_summary_time")
-  createdAt            DateTime @default(now()) @map("created_at")
-  updatedAt            DateTime @updatedAt @map("updated_at")
-
-  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
-
-  @@map("user_preferences")
 }
 
 model Document {
@@ -425,32 +406,6 @@ model DoseLog {
   @@unique([medicationId, scheduledTime])
   @@index([patientProfileId, scheduledTime])
   @@map("dose_logs")
-}
-
-model EmailVerificationToken {
-  id        String   @id @default(uuid()) @db.Uuid
-  userId    String   @map("user_id") @db.Uuid
-  tokenHash String   @unique @map("token_hash")
-  expiresAt DateTime @map("expires_at")
-  createdAt DateTime @default(now()) @map("created_at")
-
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
-
-  @@index([userId])
-  @@map("email_verification_tokens")
-}
-
-model PasswordResetToken {
-  id        String   @id @default(uuid()) @db.Uuid
-  userId    String   @map("user_id") @db.Uuid
-  tokenHash String   @unique @map("token_hash")
-  expiresAt DateTime @map("expires_at")
-  createdAt DateTime @default(now()) @map("created_at")
-
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
-
-  @@index([userId])
-  @@map("password_reset_tokens")
 }
 
 model RefreshToken {
