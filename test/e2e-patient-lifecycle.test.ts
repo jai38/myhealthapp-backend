@@ -17,7 +17,6 @@ import { MockPrescriptionExtractionProvider } from '../src/modules/ai-extraction
 import { PrescriptionService } from '../src/modules/prescriptions/prescription-service.js';
 import { TimelineService } from '../src/modules/timeline/timeline-service.js';
 import { MedicationService } from '../src/modules/medications/medication-service.js';
-import { ReportService } from '../src/modules/reports/report-service.js';
 
 describe('Phase 6 End-to-End Validation: Complete Patient Workflow & Release Readiness', () => {
   let app: any;
@@ -32,7 +31,6 @@ describe('Phase 6 End-to-End Validation: Complete Patient Workflow & Release Rea
   let prescriptionService: PrescriptionService;
   let timelineService: TimelineService;
   let medicationService: MedicationService;
-  let reportService: ReportService;
 
   const patientA = 'pat_userA';
   const patientB = 'pat_userB';
@@ -61,7 +59,6 @@ describe('Phase 6 End-to-End Validation: Complete Patient Workflow & Release Rea
     prescriptionService = new PrescriptionService(prescriptionRepo);
     timelineService = new TimelineService(timelineRepo, documentService);
     medicationService = new MedicationService(medicationRepo, documentService);
-    reportService = new ReportService(timelineRepo, medicationRepo, documentService);
 
     const extractionProvider = new MockPrescriptionExtractionProvider({ mode: 'CLEAN' });
 
@@ -78,7 +75,6 @@ describe('Phase 6 End-to-End Validation: Complete Patient Workflow & Release Rea
       prescriptionService,
       timelineService,
       medicationService,
-      reportService,
     });
   });
 
@@ -242,50 +238,6 @@ describe('Phase 6 End-to-End Validation: Complete Patient Workflow & Release Rea
 
 
 
-    // -------------------------------------------------------------
-    // WORKFLOW D: Medical PDF Report Export
-    // -------------------------------------------------------------
-    // 11. Preview export records
-    const previewRes = await request(app)
-      .post('/api/v1/reports/export-data')
-      .set('Authorization', tokenA)
-      .send({
-        includeTimeline: true,
-        includeMedications: true,
-      });
-    expect(previewRes.status).toBe(200);
-    expect(previewRes.body.data.summary.totalRecords).toBe(2); // 1 timeline event + 1 medication
-    expect(previewRes.body.data.summary.timelineEventsCount).toBe(1);
-    expect(previewRes.body.data.summary.medicationsCount).toBe(1);
-
-    // 12. Generate confidential doctor-ready PDF report
-    const generateRes = await request(app)
-      .post('/api/v1/reports/generate')
-      .set('Authorization', tokenA)
-      .send({
-        title: 'Complete Medical History Summary',
-        includeTimeline: true,
-        includeMedications: true,
-      });
-    expect(generateRes.status).toBe(201);
-    const reportData = generateRes.body.data;
-    expect(reportData.reportId).toBeDefined();
-    expect(reportData.downloadUrl).toBeDefined();
-    expect(reportData.pageCount).toBeGreaterThanOrEqual(1);
-    expect(reportData.pdfBase64).toBeDefined();
-
-    // Verify generated PDF bytes can be parsed by pdf-lib
-    const parsedReportPdf = await PDFDocument.load(Buffer.from(reportData.pdfBase64, 'base64'));
-    expect(parsedReportPdf.getPageCount()).toBe(reportData.pageCount);
-
-    // 13. Download authorization check (streams PDF binary)
-    const downloadRes = await request(app)
-      .get(`/api/v1/reports/${reportData.reportId}/download`)
-      .set('Authorization', tokenA);
-    expect(downloadRes.status).toBe(200);
-    expect(downloadRes.headers['content-type']).toBe('application/pdf');
-    expect(downloadRes.body.length).toBeGreaterThan(0);
-
   });
 
   it('strictly enforces cross-patient IDOR boundaries across all endpoints', async () => {
@@ -361,18 +313,5 @@ describe('Phase 6 End-to-End Validation: Complete Patient Workflow & Release Rea
     expect(idorMeds.status).toBe(200);
     expect(idorMeds.body.data.length).toBe(0);
 
-    // Patient A generates a report
-    const genReportRes = await request(app)
-      .post('/api/v1/reports/generate')
-      .set('Authorization', tokenA)
-      .send({ title: 'Confidential Report', includeTimeline: true, includeMedications: true });
-    expect(genReportRes.status).toBe(201);
-    const reportAId = genReportRes.body.data.reportId;
-
-    // 5. Patient B attempts to download Patient A report -> 404
-    const idorReport = await request(app)
-      .get(`/api/v1/reports/${reportAId}/download`)
-      .set('Authorization', tokenB);
-    expect(idorReport.status).toBe(404);
   });
 });

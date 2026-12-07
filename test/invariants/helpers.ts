@@ -147,7 +147,6 @@ export interface PatientAResources {
   medicationId: string;
   manualMedicationId: string;
   doseId: string;
-  reportId: string;
   allergyId: string;
 }
 
@@ -187,12 +186,6 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
   const doses = await request(w.app).get(`${API}/medications/doses`).set('Authorization', TOKEN_A);
   if (!doses.body.data?.length) throw new Error('no doses were generated for Patient A');
 
-  const report = await request(w.app)
-    .post(`${API}/reports/generate`)
-    .set('Authorization', TOKEN_A)
-    .send({ title: 'A report', includeTimeline: true, includeMedications: true });
-  if (report.status !== 201) throw new Error(`report failed: ${report.status}`);
-
   const allergy = await request(w.app)
     .post(`${API}/patient/allergies`)
     .set('Authorization', TOKEN_A)
@@ -214,7 +207,6 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
     medicationId: meds.body.data[0].id,
     manualMedicationId: manual.body.data.id,
     doseId: doses.body.data[0].id,
-    reportId: report.body.data.reportId,
     allergyId: allergy.body.data.id,
   };
 }
