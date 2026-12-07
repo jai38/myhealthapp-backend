@@ -58,9 +58,6 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Apply Database Migrations
-        run: npx prisma migrate deploy
-
       - name: Start MinIO with the test bucket
         run: |
           docker run -d --name minio -p 9000:9000 \
@@ -76,21 +73,19 @@ jobs:
           docker logs minio
           exit 1
 
-      - name: Run Automated Test Suite
+      # Plan v2 B9: the whole suite runs on the Postgres service above, with no in-memory repository
+      # doubles. DATABASE_URL is a superuser URL used only to build throwaway databases: vitest's global
+      # setup migrates one template, clones it per worker and runs every test as the non-superuser,
+      # non-bypass role rls_test, so row-level security applies to every query.
+      - name: Run Automated Test Suite (on Postgres, as the non-bypass role)
         run: npm test
 
-      # Phase 6 task 3: prove row-level security on a real Postgres. A throwaway database, migrated,
-      # then the suite connects as a non-superuser that owns the tables (as the API does on RDS).
-      - name: Row-level security on Postgres
-        env:
-          TEST_RLS_DATABASE_URL: postgresql://healthuser:healthpassword@localhost:5433/rls_test
+      # A skipped suite must not count as a pass: the row-level-security proof and the Postgres + MinIO
+      # integration suite both skip themselves when their database or MinIO is missing.
+      - name: Guard against skipped Postgres suites
         run: |
-          PGPASSWORD=healthpassword psql -h localhost -p 5433 -U healthuser -d myhealthapp_dev -c 'DROP DATABASE IF EXISTS rls_test' -c 'CREATE DATABASE rls_test'
-          DATABASE_URL="$TEST_RLS_DATABASE_URL" npx prisma migrate deploy
-          npx vitest run test/rls.postgres.test.ts
-          # Guard against a skipped suite counting as a pass.
-          npx vitest run test/rls.postgres.test.ts --reporter=json --outputFile=rls.json > /dev/null
-          node -e "const r=require('./rls.json'); if (r.numPassedTests < 8 || r.numPendingTests > 0) { console.error('RLS suite did not run'); process.exit(1); }"
+          npx vitest run test/rls.postgres.test.ts test/integration.postgres-minio.test.ts --reporter=json --outputFile=suites.json > /dev/null
+          node -e "const r=require('./suites.json'); if (r.numFailedTests > 0 || r.numPendingTests > 0 || r.numPassedTests < 15) { console.error('RLS or integration suite did not fully run', r.numPassedTests, r.numPendingTests, r.numFailedTests); process.exit(1); }"
 
       # Plan v2 B10: the dev seed had no CI coverage, so a Phase 6 dev deploy failed at the seed step
       # with no known cause. Migrate a fresh database, seed it as a non-superuser, non-bypass role that
