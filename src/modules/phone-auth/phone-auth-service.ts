@@ -206,7 +206,9 @@ export class PhoneAuthService {
     meta: { purpose: OtpPurpose; termsVersion: string | null; userId: string | null; channel: OtpChannel },
   ): Promise<RequestCodeResult> {
     const { channel } = meta;
-    if (channel === 'WHATSAPP' && !this.opts.sender.enabled) return { ok: false, error: 'OTP_UNAVAILABLE' };
+    // A configured test number never sends, so it works while the sender is disabled (dev before Meta approval).
+    const isTestNumber = Boolean(this.opts.fixedCode) && (this.opts.testNumbers ?? []).includes(phoneE164);
+    if (channel === 'WHATSAPP' && !this.opts.sender.enabled && !isTestNumber) return { ok: false, error: 'OTP_UNAVAILABLE' };
 
     const now = this.now();
     const { store } = this.opts;
@@ -230,7 +232,6 @@ export class PhoneAuthService {
     const limited = await this.checkRequestLimits(phoneHmac, installIdHmac, ipHmac, now, channel);
     if (limited) return limited;
 
-    const isTestNumber = Boolean(this.opts.fixedCode) && (this.opts.testNumbers ?? []).includes(phoneE164);
     const code = isTestNumber ? this.opts.fixedCode! : generateOtpCode(L.codeLength);
 
     await store.cancelOpenOtpRequests(phoneHmac, now);
