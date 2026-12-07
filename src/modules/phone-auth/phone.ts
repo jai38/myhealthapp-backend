@@ -1,4 +1,4 @@
-import { parsePhoneNumberFromString } from 'libphonenumber-js';
+import { parsePhoneNumberFromString } from 'libphonenumber-js/max';
 
 /**
  * Indian mobile numbers only, at launch (S01): 10 digits starting 6-9. A pasted +91, 91 or leading

@@ -9,7 +9,7 @@ const COUNTRY_LIST = /^\s*([A-Za-z]{2}\s*(,\s*[A-Za-z]{2}\s*)*)?$/;
 const countryList = (value: string | undefined): string[] =>
   (value ?? '').split(',').map((c) => c.trim().toUpperCase()).filter(Boolean);
 
-const envSchema = z.object({
+export const envSchema = z.object({
   PORT: z.string().default('4000').transform((val) => parseInt(val, 10)),
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   API_PREFIX: z.string().default('/api/v1'),
@@ -70,8 +70,6 @@ const envSchema = z.object({
   OTP_DAILY_CAP: z.string().default('2000').transform((v) => parseInt(v, 10)).refine((v) => Number.isInteger(v) && v > 0, {
     message: 'OTP_DAILY_CAP must be a positive integer',
   }),
-  // Local and test only (refused in production): numbers in OTP_TEST_NUMBERS (comma-separated E.164)
-  // get OTP_FIXED_CODE and nothing is sent.
   // Phone sign-in v1.2: countries whose numbers may sign in (ISO codes, comma-separated). India at least.
   OTP_ALLOWED_COUNTRIES: z.string().regex(COUNTRY_LIST, 'Use comma-separated ISO country codes, like IN,GB').default('IN'),
   // SMS backup: the per-country switch (default off everywhere), the provider settings and the daily cap.
@@ -86,6 +84,8 @@ const envSchema = z.object({
   SMS_DAILY_CAP: z.string().default('500').transform((v) => parseInt(v, 10)).refine((v) => Number.isInteger(v) && v > 0, {
     message: 'SMS_DAILY_CAP must be a positive integer',
   }),
+  // Local and test only (refused in production): numbers in OTP_TEST_NUMBERS (comma-separated E.164)
+  // get OTP_FIXED_CODE and nothing is sent.
   OTP_FIXED_CODE: z.string().regex(/^\d{6}$/).optional(),
   OTP_TEST_NUMBERS: z.string().optional(),
 }).superRefine((cfg, ctx) => {
