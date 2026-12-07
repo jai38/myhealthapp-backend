@@ -3,7 +3,7 @@
  * timelines. It refuses to run against prod (see guard.ts).
  *
  *   Local:   npm run seed:dev -- --target dev --reset
- *   AWS dev: the dev-seed ECS task (infra/dev.tf) runs node dist/scripts/seed-dev/index.js --target dev --reset
+ *   AWS dev: the dev-seed ECS task (defined in the infra repo) runs node dist/scripts/seed-dev/index.js --target dev --reset
  *
  * Flags
  *   --target dev           required, always

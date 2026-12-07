@@ -20,11 +20,11 @@ npm run seed:dev -- --target dev --reset   # synthetic dev data; refuses prod
 
 ## Deploys and infrastructure
 
-- A push to `main` runs CI only. Production deploys are the manual `deploy-aws.yml` workflow; the dev copy uses `deploy-aws-dev.yml`. Merge to `main` and run a deploy only when the owner says.
-- **Never** run `terraform plan` or `apply`, use AWS credentials, or open or edit `infra/envs/*.tfvars` or `.env`. Changing `infra/*.tf` is fine on a branch; the owner applies it.
-- ECS container settings come from `infra/ecs.tf`. The owner runs `terraform apply`, then the deploy workflow.
+- A push to `main` runs CI only. Production deploys are the manual `deploy-aws.yml` workflow; the dev copy uses `deploy-aws-dev.yml`. Inside a phase, the lead session merges to `main` and runs deploys once typecheck, tests and CI are green and its review is clean; the owner approves each finished phase.
+- Terraform lives only in the private infra repo, not here. **Never** use AWS credentials or open `.env`.
+- ECS container settings come from the infra repo. Its pipeline applies them, then the deploy workflow runs.
 - `APP_MIN_VERSION` and `APP_LATEST_VERSION` must be `x.y.z`, with the minimum no higher than the latest. A blank or invalid value stops the API at startup.
-- Extraction uses Gemini `gemini-3.5-flash-lite` with no sampling parameters. The model id is `DEFAULT_GEMINI_MODEL` in `src/modules/ai-extraction/gemini-provider.ts` and `gemini_model` in `infra/variables.tf`.
+- Extraction uses Gemini `gemini-3.5-flash-lite` with no sampling parameters. The model id is `DEFAULT_GEMINI_MODEL` in `src/modules/ai-extraction/gemini-provider.ts` and the `gemini_model` variable in the infra repo.
 
 ## Rules you will touch most here
 
