@@ -1,6 +1,7 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { DocumentService } from './document-service.js';
 import { StorageKeyError } from '../storage/storage-keys.js';
+import { requireUuidParams } from '../../middleware/ids.js';
 
 const getParamString = (param: string | string[] | undefined): string => {
   if (Array.isArray(param)) return param[0] || '';
@@ -9,6 +10,7 @@ const getParamString = (param: string | string[] | undefined): string => {
 
 export function createDocumentRouter(documentService: DocumentService): Router {
   const router = Router();
+  requireUuidParams(router, ['documentId']);
 
   // POST /upload-intent
   router.post('/upload-intent', async (req: Request, res: Response, next: NextFunction): Promise<void> => {

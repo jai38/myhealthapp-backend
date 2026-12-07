@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
+import { Prisma } from '@prisma/client';
 
 /**
  * Errors from express.json() (body-parser) carry a 4xx `status` and a `type`. Their messages can
@@ -20,27 +21,74 @@ function bodyParserError(err: unknown): { status: number; code: string; message:
   }
 }
 
+/**
+ * Prisma failures that come from the caller's input, not from a fault in the server. The reply
+ * never carries the driver text: it can hold the query and its values.
+ */
+function prismaInputError(err: unknown): { status: number; code: string; message: string } | null {
+  if (err instanceof Prisma.PrismaClientKnownRequestError) {
+    switch (err.code) {
+      case 'P2023': // inconsistent column data, such as a malformed UUID
+      case 'P2025': // the record the operation needs does not exist
+        return { status: 404, code: 'NOT_FOUND', message: 'Not found' };
+      case 'P2000': // value too long for the column
+        return { status: 400, code: 'VALIDATION_ERROR', message: 'A value in the request is not valid' };
+      case 'P2010': // raw query failed: only the NUL-byte case is the caller's fault
+        return invalidText(err.meta?.code) ? validationError() : null;
+      default:
+        return null;
+    }
+  }
+  if (err instanceof Prisma.PrismaClientUnknownRequestError) {
+    return invalidText(err.message) ? validationError() : null;
+  }
+  return null;
+}
+
+function validationError() {
+  return { status: 400, code: 'VALIDATION_ERROR', message: 'A value in the request is not valid' };
+}
+
+/** Postgres 22021 (invalid byte sequence, such as a NUL byte) and 22P05 (untranslatable character). */
+function invalidText(value: unknown): boolean {
+  return typeof value === 'string' && /22021|22P05|0x00|invalid byte sequence/i.test(value);
+}
+
+/** The log line holds the request id, the error class and any code, and nothing from the message. */
+function logUnexpected(err: unknown, req: Request): void {
+  const e = err as { name?: unknown; code?: unknown } | null;
+  console.error(
+    JSON.stringify({
+      level: 'error',
+      event: 'unexpected_error',
+      requestId: req.requestId ?? null,
+      errorName: typeof e?.name === 'string' ? e.name : 'NonError',
+      errorCode: typeof e?.code === 'string' ? e.code : null,
+    }),
+  );
+}
+
 export const errorHandler = (
   err: unknown,
-  _req: Request,
+  req: Request,
   res: Response,
   _next: NextFunction
 ): void => {
-  // Safe error handling: never leak PHI, stack traces, or internal database errors to client
+  // Never leak PHI, stack traces, driver or SQL text to the client, in any environment.
   const bodyError = bodyParserError(err);
   if (bodyError) {
     res.status(bodyError.status).json({ error: { code: bodyError.code, message: bodyError.message } });
     return;
   }
 
+  const inputError = prismaInputError(err);
+  if (inputError) {
+    res.status(inputError.status).json({ error: { code: inputError.code, message: inputError.message } });
+    return;
+  }
+
   // Every route validates client input itself and answers 400 VALIDATION_ERROR. Anything else that
   // reaches here, a ZodError included, is a server fault: a generic 500 with no field paths.
-  const errorMessage = err instanceof Error ? err.message : 'Internal server error';
-
-  res.status(500).json({
-    error: {
-      code: 'INTERNAL_ERROR',
-      message: process.env.NODE_ENV === 'production' ? 'An unexpected error occurred' : errorMessage,
-    },
-  });
+  logUnexpected(err, req);
+  res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'An unexpected error occurred' } });
 };

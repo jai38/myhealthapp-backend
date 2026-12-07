@@ -5,6 +5,7 @@ import { fieldErrors } from '../../middleware/validation.js';
 import { PHONE_AUTH_LIMITS as L } from './limits.js';
 import type { PhoneAuthService, SignInResult } from './phone-auth-service.js';
 import type { OtpDelivery } from './phone-auth-store.js';
+import { isUuid, sendIdNotFound } from '../../middleware/ids.js';
 
 const uuid = z.string().uuid();
 const version = z.string().trim().min(1).max(40);
@@ -448,8 +449,8 @@ export function createPhoneAccountRouter(
   router.delete('/devices/:deviceId', authMiddleware, phoneOnly, async (req: Request, res: Response, next: NextFunction) => {
     try {
       const deviceId = String(req.params.deviceId ?? '');
-      if (!uuid.safeParse(deviceId).success) {
-        res.status(400).json({ error: { code: 'INVALID_ID', message: 'deviceId must be a UUID' } });
+      if (!isUuid(deviceId)) {
+        sendIdNotFound(res, 'NOT_FOUND', 'Device not found');
         return;
       }
       // Another user's device, or one already removed, is "not found" (rule 4).

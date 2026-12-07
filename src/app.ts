@@ -32,6 +32,7 @@ import {
 } from './modules/phone-auth/routes.js';
 import { createAppStatusHandler, AppStatusConfig, appStatusFromEnv } from './modules/app-status/app-status.js';
 import { errorHandler } from './middleware/errorHandler.js';
+import { requestId } from './middleware/requestId.js';
 import {
   StorageProvider,
   S3StorageProvider,
@@ -150,6 +151,7 @@ function emitOtpMetric(name: string, value: number): void {
 export const createApp = (options?: AppOptions): Express => {
   const app = express();
 
+  app.use(requestId);
   app.use(helmet());
   app.use(
     cors({
