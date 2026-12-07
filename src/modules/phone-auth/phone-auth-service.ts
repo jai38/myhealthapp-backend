@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import { PHONE_AUTH_LIMITS as L } from './limits.js';
-import { countryOf, parsePhone } from './phone.js';
+import { countryOf, parseAnyPhone, parsePhone } from './phone.js';
+import { cleanDeviceModel } from './device-model.js';
 import {
   KeyedHasher,
   generateOtpCode,
@@ -10,7 +11,7 @@ import {
   randomToken,
   sha256Hex,
 } from './keyed-hash.js';
-import type { PhoneAuthStore, OtpChannel, OtpDelivery, OtpPurpose, PhoneUserRow, DeviceRow } from './phone-auth-store.js';
+import type { PhoneAuthStore, OtpChannel, OtpDelivery, OtpPurpose, PhoneUserRow, DeviceRow, ProofKind, ProofMethod, ProofRow } from './phone-auth-store.js';
 import { WhatsAppSendError, type WhatsAppSender } from './whatsapp-sender.js';
 import { DisabledSmsSender, type SmsSender } from './sms-sender.js';
 
@@ -36,6 +37,16 @@ export interface DeviceInfo {
   installId: string;
   name: string;
   platform: DevicePlatform;
+  /** The phone's model name (PR-04). A label: cleaned and cut to 64 characters before it is stored. */
+  model?: string | null;
+}
+
+/** PR-04: where the recovery code stands. */
+export type RecoveryCodeState = 'none' | 'set' | 'used' | 'unconfirmed';
+
+export function recoveryCodeState(user: Pick<PhoneUserRow, 'recoveryCodeHmac' | 'recoveryCodeConfirmedAt' | 'recoveryCodeUsedAt'>): RecoveryCodeState {
+  if (!user.recoveryCodeHmac) return user.recoveryCodeUsedAt ? 'used' : 'none';
+  return user.recoveryCodeConfirmedAt ? 'set' : 'unconfirmed';
 }
 
 export interface SessionTokens {
@@ -56,6 +67,10 @@ export type RequestCodeResult =
   | { ok: false; error: 'WHATSAPP_UNAVAILABLE'; smsAvailable: boolean }
   /** SMS asked for while it is off for the country, over the daily SMS cap, or before WhatsApp was tried. */
   | { ok: false; error: 'SMS_UNAVAILABLE' }
+  /** The proof or recovery token behind this request has expired or was used. */
+  | { ok: false; error: 'PROOF_EXPIRED' }
+  /** The proof is not this account's or this device's. */
+  | { ok: false; error: 'PROOF_NOT_FOUND' }
   | {
       ok: false;
       error: 'RATE_LIMITED';
@@ -85,7 +100,7 @@ export type SecondFactorResult =
   | { ok: true; result: SignInResult }
   | { ok: false; error: 'CHALLENGE_EXPIRED' }
   | { ok: false; error: 'WRONG_RECOVERY_CODE'; attemptsLeft: number }
-  | { ok: false; error: 'LOCKED' };
+  | { ok: false; error: 'LOCKED'; retryAfterSeconds?: number };
 
 export interface VerifiedPhoneToken {
   userId: string;
@@ -370,7 +385,10 @@ export class PhoneAuthService {
 
   /** Deletes code requests (and the numbers in them) older than a day. Run hourly by the API. */
   async purgeExpired(): Promise<void> {
-    await this.opts.store.purgeOtpRequestsBefore(new Date(this.now().getTime() - L.requestRetentionSeconds * 1000));
+    const now = this.now().getTime();
+    await this.opts.store.purgeOtpRequestsBefore(new Date(now - L.requestRetentionSeconds * 1000));
+    await this.opts.store.purgeRecoveryAttemptsBefore(new Date(now - L.recoveryAttemptWindowSeconds * 1000));
+    await this.opts.store.purgeProofsBefore(new Date(now - L.requestRetentionSeconds * 1000));
   }
 
   // -------------------------------------------------------------------------
@@ -453,6 +471,7 @@ export class PhoneAuthService {
         installIdHmac,
         deviceName: input.device.name,
         devicePlatform: input.device.platform,
+        deviceModel: cleanDeviceModel(input.device.model),
         expiresAt: new Date(now.getTime() + L.secondFactorTtlSeconds * 1000),
       });
       await store.audit(user.id, 'NEW_DEVICE_SECOND_FACTOR_REQUIRED', 'USER', user.id);
@@ -504,25 +523,38 @@ export class PhoneAuthService {
         : { ok: false, error: 'CHALLENGE_EXPIRED' };
     }
 
+    // The account's own recovery-code counter is shared by every way of using the code, so new challenges
+    // can't be used to start the five tries again.
+    const tries = await this.reserveRecoveryTries([this.userTryKey(user.id)], now);
+    if (!tries.ok) {
+      await store.audit(user.id, 'RECOVERY_CODE_LOCKED', 'USER', user.id);
+      return { ok: false, error: 'LOCKED', retryAfterSeconds: tries.retryAfterSeconds };
+    }
+
     const normalized = normalizeRecoveryCode(input.recoveryCode);
     const matches = Boolean(normalized && user.recoveryCodeHmac && this.hasher.matches('recovery', normalized, user.recoveryCodeHmac));
     if (!matches) {
-      if (attempts >= L.maxSecondFactorAttempts) {
+      if (attempts >= L.maxSecondFactorAttempts || tries.attempts >= L.maxRecoveryAttempts) {
         await store.audit(user.id, 'SECOND_FACTOR_LOCKED', 'USER', user.id);
         return { ok: false, error: 'LOCKED' };
       }
-      return { ok: false, error: 'WRONG_RECOVERY_CODE', attemptsLeft: L.maxSecondFactorAttempts - attempts };
+      return {
+        ok: false,
+        error: 'WRONG_RECOVERY_CODE',
+        attemptsLeft: Math.min(L.maxSecondFactorAttempts - attempts, L.maxRecoveryAttempts - tries.attempts),
+      };
     }
 
     if (!(await store.consumeChallenge(challenge.id, now))) return { ok: false, error: 'CHALLENGE_EXPIRED' };
     // A recovery code works once; the app asks the patient to make a new one (A02).
-    if (!(await store.consumeRecoveryCode(user.id, user.recoveryCodeHmac!))) return { ok: false, error: 'CHALLENGE_EXPIRED' };
+    if (!(await store.consumeRecoveryCode(user.id, user.recoveryCodeHmac!, now))) return { ok: false, error: 'CHALLENGE_EXPIRED' };
+    await this.clearRecoveryTries([this.userTryKey(user.id)]);
     await store.audit(user.id, 'RECOVERY_CODE_USED', 'USER', user.id);
 
     const result = await this.signIn(
       user,
       challenge.installIdHmac,
-      { installId: '', name: challenge.deviceName, platform: challenge.devicePlatform as DevicePlatform },
+      { installId: '', name: challenge.deviceName, platform: challenge.devicePlatform as DevicePlatform, model: challenge.deviceModel },
       { isNewUser: false, now },
     );
     return { ok: true, result: { ...result, recoveryCodeUsed: true } as SignInResult };
@@ -539,9 +571,13 @@ export class PhoneAuthService {
     ctx: { isNewUser: boolean; now: Date; device?: DeviceRow },
   ): Promise<SignInResult> {
     const { store } = this.opts;
+    const model = cleanDeviceModel(device.model);
     const deviceRow =
-      ctx.device ?? (await store.createDevice({ userId: user.id, installIdHmac, name: device.name, platform: device.platform }, ctx.now));
-    if (ctx.device) await store.touchDevice(deviceRow.id, ctx.now);
+      ctx.device ?? (await store.createDevice({ userId: user.id, installIdHmac, name: device.name, platform: device.platform, model }, ctx.now));
+    if (ctx.device) {
+      await store.touchDevice(deviceRow.id, ctx.now);
+      if (model && model !== deviceRow.model) await store.setDeviceModel(deviceRow.id, model);
+    }
     if (!ctx.device) await store.audit(user.id, 'DEVICE_ADDED', 'DEVICE', deviceRow.id);
     await store.touchUser(user.id, ctx.now);
     await store.audit(user.id, 'LOGIN', 'USER', user.id);
@@ -550,12 +586,15 @@ export class PhoneAuthService {
     return { status: 'SIGNED_IN', isNewUser: ctx.isNewUser, profileComplete: user.profileCompletedAt !== null, session };
   }
 
+  private signAccessToken(user: { id: string; patientProfileId: string }, deviceId: string): string {
+    return jwt.sign({ typ: 'phone', userId: user.id, patientProfileId: user.patientProfileId, did: deviceId }, this.opts.jwtSecret, {
+      algorithm: 'HS256',
+      expiresIn: L.accessTokenTtlSeconds,
+    });
+  }
+
   private async issueSession(user: { id: string; patientProfileId: string }, deviceId: string, familyId: string, now: Date): Promise<SessionTokens> {
-    const accessToken = jwt.sign(
-      { typ: 'phone', userId: user.id, patientProfileId: user.patientProfileId, did: deviceId },
-      this.opts.jwtSecret,
-      { algorithm: 'HS256', expiresIn: L.accessTokenTtlSeconds },
-    );
+    const accessToken = this.signAccessToken(user, deviceId);
     const refreshToken = randomToken();
     await this.opts.store.createRefreshToken({
       userId: user.id,
@@ -638,21 +677,181 @@ export class PhoneAuthService {
   }
 
   // -------------------------------------------------------------------------
-  // Change of phone number (Phase 6 task 7, decision R3)
+  // Recovery-code tries (P01, P02, new-device sign-in) and proofs
+  // -------------------------------------------------------------------------
+
+  /** The account's counter, shared by every way of trying its recovery code. */
+  private userTryKey(userId: string): { key: string; max: number; lock: number } {
+    return { key: this.hasher.hash('recovery_limit', `user:${userId}`), max: L.maxRecoveryAttempts, lock: L.recoveryLockSeconds };
+  }
+
+  private wideTryKeys(installId: string | undefined, ip: string): Array<{ key: string; max: number; lock: number }> {
+    const keys: Array<{ key: string; max: number; lock: number }> = [{ key: this.hasher.hash('recovery_limit', `ip:${ip}`), max: L.maxRecoveryAttemptsPerIp, lock: L.recoveryWideLockSeconds }];
+    if (installId) {
+      keys.push({ key: this.hasher.hash('recovery_limit', `install:${installId}`), max: L.maxRecoveryAttemptsPerInstall, lock: L.recoveryWideLockSeconds });
+    }
+    return keys;
+  }
+
+  /**
+   * Reserves one try on every counter before the code is compared. The first key's count is reported (the
+   * most specific one); any locked key stops the try. Counters are keyed hashes, so unknown numbers and known
+   * ones are counted alike and nothing readable is stored.
+   */
+  private async reserveRecoveryTries(
+    keys: Array<{ key: string; max: number; lock: number }>,
+    now: Date,
+  ): Promise<{ ok: true; attempts: number } | { ok: false; retryAfterSeconds: number }> {
+    let first = 0;
+    let blocked: number | null = null;
+    for (const [i, k] of keys.entries()) {
+      const r = await this.opts.store.reserveRecoveryAttempt(k.key, now, k.max, k.lock, L.recoveryAttemptWindowSeconds);
+      if (!r.ok) blocked = Math.max(blocked ?? 0, r.retryAfterSeconds);
+      else if (i === 0) first = r.attempts;
+    }
+    return blocked !== null ? { ok: false, retryAfterSeconds: blocked } : { ok: true, attempts: first };
+  }
+
+  private async clearRecoveryTries(keys: Array<{ key: string }>): Promise<void> {
+    for (const k of keys) await this.opts.store.clearRecoveryAttempts(k.key);
+  }
+
+  private async newProof(
+    userId: string,
+    kind: ProofKind,
+    method: ProofMethod,
+    extra: { deviceId?: string; recoveryHmac?: string },
+    now: Date,
+  ): Promise<{ proofToken: string; expiresInSeconds: number }> {
+    const token = randomToken();
+    await this.opts.store.createProof(
+      {
+        userId,
+        kind,
+        method,
+        tokenHash: sha256Hex(token),
+        deviceId: extra.deviceId ?? null,
+        recoveryHmac: extra.recoveryHmac ?? null,
+        expiresAt: new Date(now.getTime() + L.proofTtlSeconds * 1000),
+      },
+      now,
+    );
+    return { proofToken: token, expiresInSeconds: L.proofTtlSeconds };
+  }
+
+  /**
+   * A proof for a signed-in phone. Someone else's, another phone's and an unknown one are all "not found"
+   * (rule 4); this phone's own, used or past its time, is "expired".
+   */
+  private async ownProof(proofToken: string, userId: string, deviceId: string, now: Date): Promise<{ ok: true; proof: ProofRow } | { ok: false; error: 'PROOF_EXPIRED' | 'PROOF_NOT_FOUND' }> {
+    const proof = await this.opts.store.findProof(sha256Hex(proofToken));
+    if (!proof || proof.kind !== 'PHONE_CHANGE' || proof.userId !== userId || proof.deviceId !== deviceId) return { ok: false, error: 'PROOF_NOT_FOUND' };
+    if (proof.consumedAt || proof.expiresAt.getTime() <= now.getTime()) return { ok: false, error: 'PROOF_EXPIRED' };
+    return { ok: true, proof };
+  }
+
+  // -------------------------------------------------------------------------
+  // Change of phone number (Phase 6 task 7, decision R3; P01 in Plan v2 T4)
   // -------------------------------------------------------------------------
 
   /**
-   * Sends a code to the new number, for the signed-in account only. Same limits as sign-in, keyed
-   * on the new number. It doesn't say whether another account has the number: that only shows at
-   * confirm, to someone who proved they hold it.
+   * P01 step 1: a code to the account's CURRENT number, for the signed-in account only. Same limits as every
+   * code, keyed on that number.
+   */
+  async requestCurrentNumberCode(input: { userId: string; installId: string; ip: string; channel?: OtpChannel }): Promise<RequestCodeResult> {
+    const user = await this.opts.store.getUser(input.userId);
+    if (!user) return { ok: false, error: 'INVALID_PHONE' };
+    const result = await this.issueCode(user.phoneE164, countryOf(user.phoneE164) ?? 'IN', input, {
+      purpose: 'CURRENT_NUMBER',
+      termsVersion: null,
+      userId: user.id,
+      channel: input.channel ?? 'WHATSAPP',
+    });
+    if (result.ok) await this.opts.store.audit(user.id, 'PHONE_CHANGE_CURRENT_CODE_REQUESTED', 'USER', user.id);
+    return result;
+  }
+
+  /** P01 step 1, answered: three tries per code, and a right one gives the proof that opens the change. */
+  async confirmCurrentNumberCode(input: { userId: string; deviceId: string; requestId: string; code: string }): Promise<
+    | { ok: true; proofToken: string; expiresInSeconds: number }
+    | { ok: false; error: 'NOT_FOUND' | 'CODE_EXPIRED' }
+    | { ok: false; error: 'WRONG_CODE'; attemptsLeft: number }
+    | { ok: false; error: 'LOCKED'; retryAfterSeconds: number }
+  > {
+    const { store } = this.opts;
+    const now = this.now();
+    const row = await store.getOtpRequest(input.requestId);
+    // Nobody else's request, and no other kind of code, is visible here (rule 4).
+    if (!row || row.purpose !== 'CURRENT_NUMBER' || row.userId !== input.userId) return { ok: false, error: 'NOT_FOUND' };
+    if (row.consumedAt || row.cancelledAt || row.expiresAt.getTime() <= now.getTime()) return { ok: false, error: 'CODE_EXPIRED' };
+    const locked = async () => ({ ok: false as const, error: 'LOCKED' as const, retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now) });
+    if (row.attempts >= L.maxAttemptsPerCode) return locked();
+    const attempts = await store.reserveAttempt(row.id, now);
+    if (attempts === null) {
+      const fresh = await store.getOtpRequest(row.id);
+      return fresh && !fresh.consumedAt && !fresh.cancelledAt && fresh.attempts >= L.maxAttemptsPerCode ? locked() : { ok: false, error: 'CODE_EXPIRED' };
+    }
+    if (!this.hasher.matches('code', input.code, row.codeHmac)) {
+      if (attempts >= L.maxAttemptsPerCode) {
+        await store.audit(input.userId, 'PHONE_CHANGE_LOCKED', 'USER', input.userId);
+        return locked();
+      }
+      return { ok: false, error: 'WRONG_CODE', attemptsLeft: L.maxAttemptsPerCode - attempts };
+    }
+    if (!(await store.consumeOtpRequest(row.id, now))) return { ok: false, error: 'CODE_EXPIRED' };
+    await store.audit(input.userId, 'PHONE_CHANGE_PROVED_CURRENT_NUMBER', 'USER', input.userId);
+    return { ok: true, ...(await this.newProof(input.userId, 'PHONE_CHANGE', 'CURRENT_NUMBER_CODE', { deviceId: input.deviceId }, now)) };
+  }
+
+  /**
+   * P01 step 1, the other way: the recovery code instead of the current number. Five wrong tries lock the
+   * account's recovery code for 30 minutes, however they are spread over sign-ins and phones.
+   */
+  async proveWithRecoveryCode(input: { userId: string; deviceId: string; recoveryCode: unknown; installId?: string; ip: string }): Promise<
+    | { ok: true; proofToken: string; expiresInSeconds: number }
+    | { ok: false; error: 'NO_RECOVERY_CODE' }
+    | { ok: false; error: 'WRONG_RECOVERY_CODE'; attemptsLeft: number }
+    | { ok: false; error: 'LOCKED'; retryAfterSeconds: number }
+  > {
+    const { store } = this.opts;
+    const now = this.now();
+    const user = await store.getUser(input.userId);
+    if (!user?.recoveryCodeHmac) return { ok: false, error: 'NO_RECOVERY_CODE' };
+    const keys = [this.userTryKey(user.id), ...this.wideTryKeys(input.installId, input.ip)];
+    const tries = await this.reserveRecoveryTries(keys, now);
+    if (!tries.ok) {
+      await store.audit(user.id, 'RECOVERY_CODE_LOCKED', 'USER', user.id);
+      return { ok: false, error: 'LOCKED', retryAfterSeconds: tries.retryAfterSeconds };
+    }
+    const normalized = normalizeRecoveryCode(input.recoveryCode);
+    if (!normalized || !this.hasher.matches('recovery', normalized, user.recoveryCodeHmac)) {
+      if (tries.attempts >= L.maxRecoveryAttempts) {
+        await store.audit(user.id, 'RECOVERY_CODE_LOCKED', 'USER', user.id);
+        return { ok: false, error: 'LOCKED', retryAfterSeconds: L.recoveryLockSeconds };
+      }
+      return { ok: false, error: 'WRONG_RECOVERY_CODE', attemptsLeft: L.maxRecoveryAttempts - tries.attempts };
+    }
+    await this.clearRecoveryTries([keys[0]!]);
+    await store.audit(user.id, 'PHONE_CHANGE_PROVED_RECOVERY_CODE', 'USER', user.id);
+    return { ok: true, ...(await this.newProof(user.id, 'PHONE_CHANGE', 'RECOVERY_CODE', { deviceId: input.deviceId, recoveryHmac: user.recoveryCodeHmac }, now)) };
+  }
+
+  /**
+   * P01 step 2: a code to the new number, only for a phone that holds a proof. Same limits as sign-in, keyed
+   * on the new number. It doesn't say whether another account has the number: that only shows at confirm,
+   * to someone who proved they hold it.
    */
   async requestPhoneChange(input: {
     userId: string;
+    deviceId: string;
+    proofToken: string;
     newPhone: unknown;
     installId: string;
     ip: string;
     channel?: OtpChannel;
   }): Promise<RequestCodeResult | { ok: false; error: 'SAME_NUMBER' }> {
+    const proof = await this.ownProof(input.proofToken, input.userId, input.deviceId, this.now());
+    if (!proof.ok) return proof;
     const parsed = parsePhone(input.newPhone, this.allowedCountries);
     if (!parsed.ok) return { ok: false, error: parsed.error };
     const user = await this.opts.store.getUser(input.userId);
@@ -667,28 +866,168 @@ export class PhoneAuthService {
   }
 
   /**
-   * Moves the account to the new number: the code sent to it, plus the recovery code when the
-   * account has one (R3). Each try, right or wrong, uses one of the code's 3 tries, so the recovery
-   * code can't be guessed either. On success every other device is signed out.
+   * P01 step 3: moves the account to the new number with the code sent to it, on the strength of the proof
+   * from step 1. Three tries per code. On success every other device is signed out, the proof is used up,
+   * and, if the recovery code was the proof, it stops working and a new one (unconfirmed) is returned once.
    */
   async confirmPhoneChange(input: {
     userId: string;
     deviceId: string;
+    proofToken: string;
     requestId: string;
     code: string;
-    recoveryCode?: string;
   }): Promise<
-    | { ok: true; phone: string; otherDevicesSignedOut: number }
-    | { ok: false; error: 'CODE_EXPIRED' | 'PHONE_IN_USE' }
-    | { ok: false; error: 'WRONG_CODE' | 'WRONG_RECOVERY_CODE'; attemptsLeft: number }
+    | { ok: true; phone: string; otherDevicesSignedOut: number; recoveryCode?: string }
+    | { ok: false; error: 'NOT_FOUND' | 'CODE_EXPIRED' | 'PROOF_EXPIRED' | 'PROOF_NOT_FOUND' | 'PHONE_IN_USE' }
+    | { ok: false; error: 'WRONG_CODE'; attemptsLeft: number }
     | { ok: false; error: 'LOCKED'; retryAfterSeconds: number }
   > {
     const { store } = this.opts;
     const now = this.now();
+    const proof = await this.ownProof(input.proofToken, input.userId, input.deviceId, now);
+    if (!proof.ok) return proof;
     const row = await store.getOtpRequest(input.requestId);
-    // Someone else's change request, or a sign-in code, is "expired": nothing to learn from it.
+    // Someone else's change request, or any other kind of code, is not found (rule 4).
+    if (!row || row.purpose !== 'PHONE_CHANGE' || row.userId !== input.userId) return { ok: false, error: 'NOT_FOUND' };
+    if (row.consumedAt || row.cancelledAt || row.expiresAt.getTime() <= now.getTime()) return { ok: false, error: 'CODE_EXPIRED' };
+    const locked = async () => ({ ok: false as const, error: 'LOCKED' as const, retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now) });
+    if (row.attempts >= L.maxAttemptsPerCode) return locked();
+    const attempts = await store.reserveAttempt(row.id, now);
+    if (attempts === null) {
+      const fresh = await store.getOtpRequest(row.id);
+      return fresh && !fresh.consumedAt && !fresh.cancelledAt && fresh.attempts >= L.maxAttemptsPerCode ? locked() : { ok: false, error: 'CODE_EXPIRED' };
+    }
+
+    const user = await store.getUser(input.userId);
+    if (!user) return { ok: false, error: 'CODE_EXPIRED' };
+    if (!this.hasher.matches('code', input.code, row.codeHmac)) {
+      if (attempts >= L.maxAttemptsPerCode) {
+        await store.audit(user.id, 'PHONE_CHANGE_LOCKED', 'USER', user.id);
+        return locked();
+      }
+      return { ok: false, error: 'WRONG_CODE', attemptsLeft: L.maxAttemptsPerCode - attempts };
+    }
+
+    if (!(await store.consumeOtpRequest(row.id, now))) return { ok: false, error: 'CODE_EXPIRED' };
+    // The recovery code proved the change: it is used up with the move, and a new one comes back (A02, before Done).
+    const usedRecovery = proof.proof.method === 'RECOVERY_CODE' && proof.proof.recoveryHmac !== null;
+    const newCode = usedRecovery ? generateRecoveryCode() : null;
+    // One transaction: the proof, the number, the other devices' sign-out, the recovery code and the audit rows (review M3).
+    const changed = await store.changePhone(user.id, row.phoneE164, input.deviceId, now, {
+      proofId: proof.proof.id,
+      ...(usedRecovery ? { consumeRecoveryHmac: proof.proof.recoveryHmac!, newRecoveryHmac: this.hasher.hash('recovery', normalizeRecoveryCode(newCode)!) } : {}),
+    });
+    if (changed.status === 'taken') return { ok: false, error: 'PHONE_IN_USE' };
+    if (changed.status === 'expired') return { ok: false, error: 'PROOF_EXPIRED' };
+    return { ok: true, phone: row.phoneE164, otherDevicesSignedOut: changed.signedOut, ...(newCode ? { recoveryCode: newCode } : {}) };
+  }
+
+  // -------------------------------------------------------------------------
+  // Recover an account on a new number (P02, Plan v2 T4)
+  // -------------------------------------------------------------------------
+
+  /**
+   * R1: the OLD number and the recovery code. The account is found by the number, and the code must be that
+   * account's: codes alone find nothing. A wrong code answers the same whether or not the number has an
+   * account, with the same counting and the same work, and five wrong tries lock the number (and the account)
+   * for 30 minutes. Per install and per IP limits sit on top.
+   */
+  async startRecovery(input: { oldPhone: unknown; recoveryCode: unknown; installId: string; ip: string }): Promise<
+    | { ok: true; recoveryToken: string; expiresInSeconds: number }
+    | { ok: false; error: 'INVALID_PHONE' }
+    | { ok: false; error: 'RECOVERY_CODE_MISMATCH'; attemptsLeft: number }
+    | { ok: false; error: 'LOCKED'; retryAfterSeconds: number }
+  > {
+    const { store } = this.opts;
+    const parsed = parseAnyPhone(input.oldPhone);
+    if (!parsed.ok) return parsed;
+    const now = this.now();
+    const e164 = parsed.phone.e164;
+    const user = await store.findUserByPhone(e164);
+
+    // The same four counters and the same work for a known and an unknown number.
+    const phoneKey = { key: this.hasher.hash('recovery_limit', `phone:${e164}`), max: L.maxRecoveryAttempts, lock: L.recoveryLockSeconds };
+    const subjectKey = user
+      ? this.userTryKey(user.id)
+      : { key: this.hasher.hash('recovery_limit', `nobody:${e164}`), max: L.maxRecoveryAttempts, lock: L.recoveryLockSeconds };
+    const keys = [phoneKey, subjectKey, ...this.wideTryKeys(input.installId, input.ip)];
+    const tries = await this.reserveRecoveryTries(keys, now);
+    if (!tries.ok) {
+      if (user) await store.audit(user.id, 'RECOVERY_CODE_LOCKED', 'USER', user.id);
+      return { ok: false, error: 'LOCKED', retryAfterSeconds: tries.retryAfterSeconds };
+    }
+
+    const normalized = normalizeRecoveryCode(input.recoveryCode);
+    const stored = user?.recoveryCodeHmac ?? this.hasher.hash('recovery', 'NO-ACCOUNT');
+    const compared = this.hasher.matches('recovery', normalized ?? 'INVALID', stored);
+    if (!(compared && normalized && user?.recoveryCodeHmac)) {
+      if (tries.attempts >= L.maxRecoveryAttempts) {
+        if (user) await store.audit(user.id, 'RECOVERY_CODE_LOCKED', 'USER', user.id);
+        return { ok: false, error: 'LOCKED', retryAfterSeconds: L.recoveryLockSeconds };
+      }
+      return { ok: false, error: 'RECOVERY_CODE_MISMATCH', attemptsLeft: L.maxRecoveryAttempts - tries.attempts };
+    }
+
+    await this.clearRecoveryTries([phoneKey, subjectKey]);
+    await store.audit(user.id, 'ACCOUNT_RECOVERY_STARTED', 'USER', user.id);
+    const { proofToken, expiresInSeconds } = await this.newProof(user.id, 'RECOVERY', 'RECOVERY_CODE', { recoveryHmac: user.recoveryCodeHmac }, now);
+    return { ok: true, recoveryToken: proofToken, expiresInSeconds };
+  }
+
+  private async recoveryProof(token: string, now: Date): Promise<ProofRow | null> {
+    const proof = await this.opts.store.findProof(sha256Hex(token));
+    if (!proof || proof.kind !== 'RECOVERY' || proof.consumedAt || proof.expiresAt.getTime() <= now.getTime()) return null;
+    return proof;
+  }
+
+  /** R2: a code to the NEW number, for a holder of the recovery token (10 minutes, single use). */
+  async requestRecoveryCode(input: {
+    recoveryToken: string;
+    newPhone: unknown;
+    installId: string;
+    ip: string;
+    channel?: OtpChannel;
+  }): Promise<RequestCodeResult | { ok: false; error: 'SAME_NUMBER' }> {
+    const proof = await this.recoveryProof(input.recoveryToken, this.now());
+    if (!proof) return { ok: false, error: 'PROOF_EXPIRED' };
+    const parsed = parsePhone(input.newPhone, this.allowedCountries);
+    if (!parsed.ok) return { ok: false, error: parsed.error };
+    const user = await this.opts.store.getUser(proof.userId);
+    if (!user) return { ok: false, error: 'PROOF_EXPIRED' };
+    if (user.phoneE164 === parsed.phone.e164) return { ok: false, error: 'SAME_NUMBER' };
+    return this.issueCode(parsed.phone.e164, parsed.phone.country, input, {
+      purpose: 'RECOVERY',
+      termsVersion: null,
+      userId: proof.userId,
+      channel: input.channel ?? 'WHATSAPP',
+    });
+  }
+
+  /**
+   * R3 and R5: the code from the new number, then the move, all or nothing: the account is on the new number,
+   * every phone is signed out, the old recovery code is used up, a NEW one is made, and this phone signs in
+   * with it. The new code is in this reply only; it is unconfirmed until the patient ticks "I've saved it".
+   */
+  async completeRecovery(input: { recoveryToken: string; requestId: string; code: string; device: DeviceInfo }): Promise<
+    | {
+        ok: true;
+        phone: string;
+        session: SessionTokens;
+        recoveryCode: string;
+        profileComplete: boolean;
+        otherDevicesSignedOut: number;
+      }
+    | { ok: false; error: 'RECOVERY_EXPIRED' | 'CODE_EXPIRED' | 'PHONE_IN_USE' }
+    | { ok: false; error: 'WRONG_CODE'; attemptsLeft: number }
+    | { ok: false; error: 'LOCKED'; retryAfterSeconds: number }
+  > {
+    const { store } = this.opts;
+    const now = this.now();
+    const proof = await this.recoveryProof(input.recoveryToken, now);
+    if (!proof || !proof.recoveryHmac) return { ok: false, error: 'RECOVERY_EXPIRED' };
+    const row = await store.getOtpRequest(input.requestId);
     if (
-      !row || row.purpose !== 'PHONE_CHANGE' || row.userId !== input.userId ||
+      !row || row.purpose !== 'RECOVERY' || row.userId !== proof.userId ||
       row.consumedAt || row.cancelledAt || row.expiresAt.getTime() <= now.getTime()
     ) {
       return { ok: false, error: 'CODE_EXPIRED' };
@@ -700,25 +1039,41 @@ export class PhoneAuthService {
       const fresh = await store.getOtpRequest(row.id);
       return fresh && !fresh.consumedAt && !fresh.cancelledAt && fresh.attempts >= L.maxAttemptsPerCode ? locked() : { ok: false, error: 'CODE_EXPIRED' };
     }
-
-    const user = await store.getUser(input.userId);
-    if (!user) return { ok: false, error: 'CODE_EXPIRED' };
-    const codeOk = this.hasher.matches('code', input.code, row.codeHmac);
-    const normalized = input.recoveryCode ? normalizeRecoveryCode(input.recoveryCode) : null;
-    const recoveryOk = !user.recoveryCodeHmac || Boolean(normalized && this.hasher.matches('recovery', normalized, user.recoveryCodeHmac));
-    if (!codeOk || !recoveryOk) {
-      if (attempts >= L.maxAttemptsPerCode) {
-        await store.audit(user.id, 'PHONE_CHANGE_LOCKED', 'USER', user.id);
-        return locked();
-      }
-      return { ok: false, error: codeOk ? 'WRONG_RECOVERY_CODE' : 'WRONG_CODE', attemptsLeft: L.maxAttemptsPerCode - attempts };
+    if (!this.hasher.matches('code', input.code, row.codeHmac)) {
+      if (attempts >= L.maxAttemptsPerCode) return locked();
+      return { ok: false, error: 'WRONG_CODE', attemptsLeft: L.maxAttemptsPerCode - attempts };
     }
-
     if (!(await store.consumeOtpRequest(row.id, now))) return { ok: false, error: 'CODE_EXPIRED' };
-    // One transaction: the number, the other devices' sign-out and the audit row (review M3).
-    const changed = await store.changePhone(user.id, row.phoneE164, input.deviceId, now);
-    if (changed.status === 'taken') return { ok: false, error: 'PHONE_IN_USE' };
-    return { ok: true, phone: row.phoneE164, otherDevicesSignedOut: changed.signedOut };
+
+    const user = await store.getUser(proof.userId);
+    if (!user) return { ok: false, error: 'RECOVERY_EXPIRED' };
+    const recoveryCode = generateRecoveryCode();
+    const refreshToken = randomToken();
+    const familyId = crypto.randomUUID();
+    const done = await store.recoverAccount({
+      userId: user.id,
+      proofId: proof.id,
+      phoneE164: row.phoneE164,
+      oldRecoveryHmac: proof.recoveryHmac,
+      newRecoveryHmac: this.hasher.hash('recovery', normalizeRecoveryCode(recoveryCode)!),
+      device: {
+        installIdHmac: this.hasher.hash('install', input.device.installId),
+        name: input.device.name,
+        platform: input.device.platform,
+        model: cleanDeviceModel(input.device.model),
+      },
+      refresh: { tokenHash: sha256Hex(refreshToken), familyId, expiresAt: new Date(now.getTime() + L.refreshTokenTtlSeconds * 1000) },
+      now,
+    });
+    if (done.status === 'taken') return { ok: false, error: 'PHONE_IN_USE' };
+    if (done.status === 'expired') return { ok: false, error: 'RECOVERY_EXPIRED' };
+    const session: SessionTokens = {
+      accessToken: this.signAccessToken(user, done.device.id),
+      refreshToken,
+      expiresAt: now.getTime() + L.accessTokenTtlSeconds * 1000,
+      deviceId: done.device.id,
+    };
+    return { ok: true, phone: row.phoneE164, session, recoveryCode, profileComplete: user.profileCompletedAt !== null, otherDevicesSignedOut: done.signedOut };
   }
 
   // -------------------------------------------------------------------------
@@ -731,6 +1086,7 @@ export class PhoneAuthService {
       id: d.id,
       name: d.name,
       platform: d.platform,
+      model: d.model,
       createdAt: d.createdAt.toISOString(),
       lastSeenAt: d.lastSeenAt.toISOString(),
       current: d.id === currentDeviceId,
@@ -743,12 +1099,39 @@ export class PhoneAuthService {
     return done;
   }
 
-  /** Makes a new recovery code (replacing any old one) and returns it once. */
+  /** PR-04 "Sign out all other phones": every other session of this account, never the caller's. */
+  async revokeOtherDevices(userId: string, currentDeviceId: string): Promise<number> {
+    const revoked = await this.opts.store.revokeOtherDevices(userId, currentDeviceId, this.now());
+    await this.opts.store.audit(userId, 'DEVICES_REVOKED_OTHERS', 'DEVICE', currentDeviceId);
+    return revoked;
+  }
+
+  /** Makes a new recovery code (replacing any old one) and returns it once. It is unconfirmed until the tick. */
   async createRecoveryCode(userId: string): Promise<string> {
     const code = generateRecoveryCode();
     await this.opts.store.setRecoveryCode(userId, this.hasher.hash('recovery', normalizeRecoveryCode(code)!), this.now());
     await this.opts.store.audit(userId, 'RECOVERY_CODE_CREATED', 'USER', userId);
     return code;
+  }
+
+  /** PR-04 / A02: "I've saved my recovery code". Null when the account has no code to confirm. */
+  async confirmRecoveryCode(userId: string): Promise<{ state: RecoveryCodeState; createdAt: string | null; confirmedAt: string | null; usedAt: string | null } | null> {
+    const before = await this.opts.store.getUser(userId);
+    if (!before) return null;
+    const outcome = await this.opts.store.confirmRecoveryCode(userId, this.now());
+    if (outcome === 'none') return null;
+    if (!before.recoveryCodeConfirmedAt) await this.opts.store.audit(userId, 'RECOVERY_CODE_CONFIRMED', 'USER', userId);
+    return this.recoveryCodeView(await this.opts.store.getUser(userId));
+  }
+
+  private recoveryCodeView(user: PhoneUserRow | null) {
+    if (!user) return null;
+    return {
+      state: recoveryCodeState(user),
+      createdAt: user.recoveryCodeCreatedAt?.toISOString() ?? null,
+      confirmedAt: user.recoveryCodeConfirmedAt?.toISOString() ?? null,
+      usedAt: user.recoveryCodeUsedAt?.toISOString() ?? null,
+    };
   }
 
   async accountSummary(userId: string) {
@@ -757,6 +1140,7 @@ export class PhoneAuthService {
     return {
       phone: user.phoneE164,
       hasRecoveryCode: user.recoveryCodeHmac !== null,
+      recoveryCode: this.recoveryCodeView(user)!,
       profileComplete: user.profileCompletedAt !== null,
       profile,
     };

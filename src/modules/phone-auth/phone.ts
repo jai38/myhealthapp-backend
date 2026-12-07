@@ -36,6 +36,14 @@ export type PhoneParseResult = { ok: true; phone: ParsedPhone } | { ok: false; e
  * number in a country on the allow-list. Nothing here logs or throws on bad input.
  */
 export function parsePhone(input: unknown, allowedCountries: readonly string[]): PhoneParseResult {
+  const parsed = parseAnyPhone(input);
+  if (!parsed.ok) return parsed;
+  if (!allowedCountries.includes(parsed.phone.country)) return { ok: false, error: 'UNSUPPORTED_COUNTRY' };
+  return parsed;
+}
+
+/** As parsePhone, but any country: for finding an account by the number it already has (recovery). */
+export function parseAnyPhone(input: unknown): { ok: true; phone: ParsedPhone } | { ok: false; error: 'INVALID_PHONE' } {
   if (typeof input !== 'string' || input.length === 0 || input.length > 32) return { ok: false, error: 'INVALID_PHONE' };
   const text = input.trim();
   // Only digits and the usual separators; anything else (letters, extensions) is not a number we accept.
@@ -59,7 +67,6 @@ export function parsePhone(input: unknown, allowedCountries: readonly string[]):
   if (type !== undefined && type !== 'MOBILE' && type !== 'FIXED_LINE_OR_MOBILE') return { ok: false, error: 'INVALID_PHONE' };
   const country = parsed.country;
   if (!country) return { ok: false, error: 'INVALID_PHONE' };
-  if (!allowedCountries.includes(country)) return { ok: false, error: 'UNSUPPORTED_COUNTRY' };
   return { ok: true, phone: { e164: parsed.number, country } };
 }
 

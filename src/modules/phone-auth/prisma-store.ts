@@ -14,6 +14,9 @@ import {
   type PhoneUserRow,
   type ProfileUpdate,
   type ProfileView,
+  type AttemptReservation,
+  type NewRefreshToken,
+  type ProofRow,
   type RefreshRow,
 } from './phone-auth-store.js';
 import { runTransaction } from '../persistence/database.js';
@@ -31,6 +34,8 @@ const userSelect = {
   lastActiveAt: true,
   recoveryCodeHmac: true,
   recoveryCodeCreatedAt: true,
+  recoveryCodeConfirmedAt: true,
+  recoveryCodeUsedAt: true,
   patientProfile: { select: { id: true, profileCompletedAt: true } },
 } as const;
 
@@ -41,6 +46,8 @@ type SelectedUser = {
   lastActiveAt: Date | null;
   recoveryCodeHmac: string | null;
   recoveryCodeCreatedAt: Date | null;
+  recoveryCodeConfirmedAt: Date | null;
+  recoveryCodeUsedAt: Date | null;
   patientProfile: { id: string; profileCompletedAt: Date | null } | null;
 };
 
@@ -54,9 +61,14 @@ function toUser(u: SelectedUser | null): PhoneUserRow | null {
     lastActiveAt: u.lastActiveAt,
     recoveryCodeHmac: u.recoveryCodeHmac,
     recoveryCodeCreatedAt: u.recoveryCodeCreatedAt,
+    recoveryCodeConfirmedAt: u.recoveryCodeConfirmedAt,
+    recoveryCodeUsedAt: u.recoveryCodeUsedAt,
     profileCompletedAt: u.patientProfile.profileCompletedAt,
   };
 }
+
+/** Thrown inside a transaction to undo it and report 'expired'. */
+class RollbackExpired extends Error {}
 
 function isoDate(d: Date | null): string | null {
   return d ? d.toISOString().slice(0, 10) : null;
@@ -200,9 +212,39 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
     await this.prisma.user.updateMany({ where: { id: userId }, data: { lastActiveAt: now } });
   }
 
-  async changePhone(userId: string, phoneE164: string, keepDeviceId: string, now: Date): Promise<{ status: 'taken' } | { status: 'ok'; signedOut: number }> {
+  async changePhone(
+    userId: string,
+    phoneE164: string,
+    keepDeviceId: string,
+    now: Date,
+    proof?: { proofId: string; consumeRecoveryHmac?: string; newRecoveryHmac?: string },
+  ): Promise<{ status: 'taken' } | { status: 'expired' } | { status: 'ok'; signedOut: number }> {
     try {
       const signedOut = await runTransaction(this.prisma, async (tx) => {
+        if (proof) {
+          const used = await tx.proofToken.updateMany({
+            where: { id: proof.proofId, userId, kind: 'PHONE_CHANGE', consumedAt: null, expiresAt: { gt: now } },
+            data: { consumedAt: now },
+          });
+          if (used.count !== 1) throw new RollbackExpired();
+          if (proof.consumeRecoveryHmac) {
+            // The recovery code proved the change, so it is used up, and the new one is stored (unconfirmed).
+            const swapped = await tx.user.updateMany({
+              where: { id: userId, recoveryCodeHmac: proof.consumeRecoveryHmac },
+              data: {
+                recoveryCodeHmac: proof.newRecoveryHmac ?? null,
+                recoveryCodeCreatedAt: proof.newRecoveryHmac ? now : null,
+                recoveryCodeConfirmedAt: null,
+                recoveryCodeUsedAt: proof.newRecoveryHmac ? null : now,
+              },
+            });
+            if (swapped.count !== 1) throw new RollbackExpired();
+            await tx.auditEvent.create({ data: { userId, action: 'RECOVERY_CODE_USED', resourceType: 'USER', resourceId: userId } });
+            if (proof.newRecoveryHmac) {
+              await tx.auditEvent.create({ data: { userId, action: 'RECOVERY_CODE_CREATED', resourceType: 'USER', resourceId: userId } });
+            }
+          }
+        }
         await tx.user.update({ where: { id: userId }, data: { phoneE164, phoneVerifiedAt: now } });
         const others = await tx.device.findMany({ where: { userId, revokedAt: null, NOT: { id: keepDeviceId } }, select: { id: true } });
         const ids = others.map((d) => d.id);
@@ -215,7 +257,67 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
       });
       return { status: 'ok', signedOut };
     } catch (err) {
+      if (err instanceof RollbackExpired) return { status: 'expired' };
       // The unique number belongs to someone else: the whole transaction rolled back.
+      if (isUniqueViolation(err)) return { status: 'taken' };
+      throw err;
+    }
+  }
+
+  async recoverAccount(input: {
+    userId: string;
+    proofId: string;
+    phoneE164: string;
+    oldRecoveryHmac: string;
+    newRecoveryHmac: string;
+    device: { installIdHmac: string; name: string; platform: string; model: string | null };
+    refresh: NewRefreshToken;
+    now: Date;
+  }): Promise<{ status: 'taken' } | { status: 'expired' } | { status: 'ok'; device: DeviceRow; signedOut: number }> {
+    const { userId, now } = input;
+    try {
+      return await runTransaction(this.prisma, async (tx) => {
+        const used = await tx.proofToken.updateMany({
+          where: { id: input.proofId, userId, kind: 'RECOVERY', consumedAt: null, expiresAt: { gt: now } },
+          data: { consumedAt: now },
+        });
+        if (used.count !== 1) throw new RollbackExpired();
+        // The old code works once: this update is the single winner, and it also moves the number.
+        const moved = await tx.user.updateMany({
+          where: { id: userId, recoveryCodeHmac: input.oldRecoveryHmac },
+          data: {
+            phoneE164: input.phoneE164,
+            phoneVerifiedAt: now,
+            lastActiveAt: now,
+            recoveryCodeHmac: input.newRecoveryHmac,
+            recoveryCodeCreatedAt: now,
+            recoveryCodeConfirmedAt: null,
+            recoveryCodeUsedAt: null,
+          },
+        });
+        if (moved.count !== 1) throw new RollbackExpired();
+
+        const before = await tx.device.findMany({ where: { userId, revokedAt: null }, select: { id: true } });
+        await tx.device.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: now } });
+        await tx.refreshToken.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: now } });
+
+        const device = await tx.device.create({
+          data: { userId, installIdHmac: input.device.installIdHmac, name: input.device.name, platform: input.device.platform, model: input.device.model, createdAt: now, lastSeenAt: now },
+        });
+        await tx.refreshToken.create({ data: { userId, deviceId: device.id, ...input.refresh } });
+
+        const audit = (action: string, resourceType: string, resourceId: string) =>
+          tx.auditEvent.create({ data: { userId, action, resourceType, resourceId } });
+        await audit('RECOVERY_CODE_USED', 'USER', userId);
+        await audit('RECOVERY_CODE_CREATED', 'USER', userId);
+        await audit('PHONE_CHANGED', 'USER', userId);
+        await audit('ACCOUNT_RECOVERED', 'USER', userId);
+        await audit('DEVICE_ADDED', 'DEVICE', device.id);
+        await audit('LOGIN', 'USER', userId);
+        return { status: 'ok' as const, device, signedOut: before.length };
+      });
+    } catch (err) {
+      if (err instanceof RollbackExpired) return { status: 'expired' };
       if (isUniqueViolation(err)) return { status: 'taken' };
       throw err;
     }
@@ -224,16 +326,73 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
   async setRecoveryCode(userId: string, hmac: string | null, now: Date): Promise<void> {
     await this.prisma.user.update({
       where: { id: userId },
-      data: { recoveryCodeHmac: hmac, recoveryCodeCreatedAt: hmac ? now : null },
+      data: { recoveryCodeHmac: hmac, recoveryCodeCreatedAt: hmac ? now : null, recoveryCodeConfirmedAt: null, recoveryCodeUsedAt: null },
     });
   }
 
-  async consumeRecoveryCode(userId: string, hmac: string): Promise<boolean> {
+  async consumeRecoveryCode(userId: string, hmac: string, now: Date): Promise<boolean> {
     const updated = await this.prisma.user.updateMany({
       where: { id: userId, recoveryCodeHmac: hmac },
-      data: { recoveryCodeHmac: null, recoveryCodeCreatedAt: null },
+      data: { recoveryCodeHmac: null, recoveryCodeCreatedAt: null, recoveryCodeConfirmedAt: null, recoveryCodeUsedAt: now },
     });
     return updated.count === 1;
+  }
+
+  async confirmRecoveryCode(userId: string, now: Date): Promise<'confirmed' | 'none'> {
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { recoveryCodeHmac: true } });
+    if (!user?.recoveryCodeHmac) return 'none';
+    // Only the first tick sets the time; ticking again changes nothing.
+    await this.prisma.user.updateMany({ where: { id: userId, recoveryCodeHmac: { not: null }, recoveryCodeConfirmedAt: null }, data: { recoveryCodeConfirmedAt: now } });
+    return 'confirmed';
+  }
+
+  // -- recovery-code try counters ---------------------------------------------
+
+  async reserveRecoveryAttempt(keyHmac: string, now: Date, max: number, lockSeconds: number, windowSeconds: number): Promise<AttemptReservation> {
+    const lockUntil = new Date(now.getTime() + lockSeconds * 1000);
+    const windowCut = new Date(now.getTime() - windowSeconds * 1000);
+    // One conditional upsert: Postgres serialises concurrent tries on the row, and the try that reaches `max`
+    // locks the key in the same statement, so a parallel try after it finds the lock.
+    const rows = await this.prisma.$queryRaw<Array<{ attempts: number }>>`
+      INSERT INTO "recovery_attempts" ("key_hmac", "attempts", "locked_until", "updated_at")
+      VALUES (${keyHmac}, 1, CASE WHEN 1 >= ${max}::int THEN ${lockUntil}::timestamp ELSE NULL END, ${now}::timestamp)
+      ON CONFLICT ("key_hmac") DO UPDATE SET
+        "attempts" = CASE WHEN ("recovery_attempts"."locked_until" IS NOT NULL AND "recovery_attempts"."locked_until" <= ${now}::timestamp)
+                            OR "recovery_attempts"."updated_at" <= ${windowCut}::timestamp
+                          THEN 1 ELSE "recovery_attempts"."attempts" + 1 END,
+        "locked_until" = CASE WHEN (CASE WHEN ("recovery_attempts"."locked_until" IS NOT NULL AND "recovery_attempts"."locked_until" <= ${now}::timestamp)
+                                           OR "recovery_attempts"."updated_at" <= ${windowCut}::timestamp
+                                         THEN 1 ELSE "recovery_attempts"."attempts" + 1 END) >= ${max}::int
+                              THEN ${lockUntil}::timestamp ELSE NULL END,
+        "updated_at" = ${now}::timestamp
+      WHERE "recovery_attempts"."locked_until" IS NULL OR "recovery_attempts"."locked_until" <= ${now}::timestamp
+      RETURNING "attempts"`;
+    if (rows[0]) return { ok: true, attempts: rows[0].attempts };
+    const row = await this.prisma.recoveryAttempt.findUnique({ where: { keyHmac }, select: { lockedUntil: true } });
+    const wait = row?.lockedUntil ? Math.ceil((row.lockedUntil.getTime() - now.getTime()) / 1000) : lockSeconds;
+    return { ok: false, retryAfterSeconds: Math.max(1, wait) };
+  }
+
+  async clearRecoveryAttempts(keyHmac: string): Promise<void> {
+    await this.prisma.recoveryAttempt.deleteMany({ where: { keyHmac } });
+  }
+
+  async purgeRecoveryAttemptsBefore(cutoff: Date): Promise<void> {
+    await this.prisma.recoveryAttempt.deleteMany({ where: { updatedAt: { lt: cutoff } } });
+  }
+
+  // -- proofs ------------------------------------------------------------------
+
+  async createProof(row: Omit<ProofRow, 'id' | 'consumedAt'>, now: Date): Promise<ProofRow> {
+    return (await this.prisma.proofToken.create({ data: { ...row, createdAt: now } })) as ProofRow;
+  }
+
+  async purgeProofsBefore(cutoff: Date): Promise<void> {
+    await this.prisma.proofToken.deleteMany({ where: { expiresAt: { lt: cutoff } } });
+  }
+
+  async findProof(tokenHash: string): Promise<ProofRow | null> {
+    return (await this.prisma.proofToken.findUnique({ where: { tokenHash } })) as ProofRow | null;
   }
 
   async getProfile(userId: string): Promise<ProfileView | null> {
@@ -288,8 +447,12 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
     return this.prisma.device.findUnique({ where: { id: deviceId } });
   }
 
-  async createDevice(row: { userId: string; installIdHmac: string; name: string; platform: string }, now: Date): Promise<DeviceRow> {
+  async createDevice(row: { userId: string; installIdHmac: string; name: string; platform: string; model: string | null }, now: Date): Promise<DeviceRow> {
     return this.prisma.device.create({ data: { ...row, createdAt: now, lastSeenAt: now } });
+  }
+
+  async setDeviceModel(deviceId: string, model: string): Promise<void> {
+    await this.prisma.device.updateMany({ where: { id: deviceId }, data: { model } });
   }
 
   async listActiveDevices(userId: string): Promise<DeviceRow[]> {
@@ -307,6 +470,20 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
       if (updated.count !== 1) return false;
       await tx.refreshToken.updateMany({ where: { deviceId, revokedAt: null }, data: { revokedAt: now } });
       return true;
+    });
+  }
+
+  async revokeOtherDevices(userId: string, keepDeviceId: string, now: Date): Promise<number> {
+    if (!isUuid(keepDeviceId)) return 0;
+    return runTransaction(this.prisma, async (tx) => {
+      const others = await tx.device.findMany({ where: { userId, revokedAt: null, NOT: { id: keepDeviceId } }, select: { id: true } });
+      const ids = others.map((d) => d.id);
+      if (ids.length === 0) return 0;
+      await tx.device.updateMany({ where: { id: { in: ids }, userId }, data: { revokedAt: now } });
+      await tx.refreshToken.updateMany({ where: { userId, deviceId: { in: ids }, revokedAt: null }, data: { revokedAt: now } });
+      // Sessions with no device (older email sessions) are other sessions too.
+      await tx.refreshToken.updateMany({ where: { userId, deviceId: null, revokedAt: null }, data: { revokedAt: now } });
+      return ids.length;
     });
   }
 
