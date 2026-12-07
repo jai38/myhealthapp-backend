@@ -3,6 +3,7 @@ import { ExtractionJobQueue } from '../ai-extraction/job-queue.js';
 import { PrescriptionService } from './prescription-service.js';
 import { PatientPrescriptionReviewSchema } from './schemas.js';
 import { fieldErrors } from '../../middleware/validation.js';
+import { requireUuidParams } from '../../middleware/ids.js';
 
 const getParamString = (param: string | string[] | undefined): string => {
   if (Array.isArray(param)) return param[0] || '';
@@ -25,6 +26,7 @@ export function createPrescriptionRouter(
   prescriptionService: PrescriptionService
 ): Router {
   const router = Router();
+  requireUuidParams(router, ['jobId', 'prescriptionId']);
 
   // POST /extract-job (submits extraction job)
   router.post('/extract-job', async (req: Request, res: Response, next: NextFunction): Promise<void> => {

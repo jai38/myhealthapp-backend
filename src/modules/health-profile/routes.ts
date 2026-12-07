@@ -2,6 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { fieldErrors } from '../../middleware/validation.js';
 import type { HealthProfileService } from './service.js';
+import { requireUuidParams } from '../../middleware/ids.js';
 
 const oneDecimal = (n: number) => Number.isFinite(n) && Math.round(n * 10) / 10 === n;
 const measuredValue = z.number().positive().refine(oneDecimal, 'At most one decimal place');
@@ -25,7 +26,6 @@ const allergyFields = {
 const NewAllergySchema = z.object(allergyFields).strict();
 const EditAllergySchema = z.object({ ...allergyFields, allergenAsTyped: allergyFields.allergenAsTyped.optional() }).strict();
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function invalid(res: Response, error: z.ZodError): void {
   res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid request', fields: fieldErrors(error) } });
@@ -40,6 +40,7 @@ function send(res: Response, result: { ok: false; status: number; code: string; 
  */
 export function createHealthProfileRouter(service: HealthProfileService): Router {
   const router = Router();
+  requireUuidParams(router, ['id'], { code: 'NOT_FOUND', message: 'Allergy not found' });
   const ids = (req: Request) => ({ userId: req.authContext!.userId, pid: req.authContext!.patientProfileId });
 
   router.get('/health-profile', async (req: Request, res: Response, next: NextFunction) => {
@@ -84,10 +85,6 @@ export function createHealthProfileRouter(service: HealthProfileService): Router
   router.patch('/allergies/:id', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const id = String(req.params.id ?? '');
-      if (!UUID.test(id)) {
-        res.status(400).json({ error: { code: 'INVALID_ID', message: 'Allergy id must be a UUID' } });
-        return;
-      }
       const parsed = EditAllergySchema.safeParse(req.body);
       if (!parsed.success) return invalid(res, parsed.error);
       const result = await service.editAllergy(ids(req).pid, id, parsed.data);
@@ -101,10 +98,6 @@ export function createHealthProfileRouter(service: HealthProfileService): Router
   router.delete('/allergies/:id', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const id = String(req.params.id ?? '');
-      if (!UUID.test(id)) {
-        res.status(400).json({ error: { code: 'INVALID_ID', message: 'Allergy id must be a UUID' } });
-        return;
-      }
       // Another patient's allergy, or one already removed, is "not found" (rule 4).
       if (!(await service.removeAllergy(ids(req).pid, id))) {
         res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Allergy not found' } });

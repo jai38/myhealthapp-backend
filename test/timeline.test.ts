@@ -479,7 +479,7 @@ describe('Phase 3: Medical Timeline API & Clinical Integrity', () => {
       .get('/api/v1/timeline/not-a-uuid')
       .set('Authorization', `Bearer ${tokenPatientA}`);
 
-    expect(resBadId.status).toBe(400);
-    expect(resBadId.body.error.code).toBe('INVALID_ID');
+    expect(resBadId.status).toBe(404);
+    expect(resBadId.body.error.code).toBe('EVENT_NOT_FOUND');
   });
 });

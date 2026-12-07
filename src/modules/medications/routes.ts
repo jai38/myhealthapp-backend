@@ -3,8 +3,8 @@ import { z } from 'zod';
 import { MedicationService, ACTION_TIME_SKEW_MS } from './medication-service.js';
 import { MedicationStatusType, SKIP_REASONS } from './medication-repository.js';
 import { fieldErrors } from '../../middleware/validation.js';
+import { requireUuidParams } from '../../middleware/ids.js';
 
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TIME_REGEX = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -83,6 +83,7 @@ const CreateManualMedicationSchema = z.object({
 
 export const createMedicationRouter = (medicationService: MedicationService): Router => {
   const router = Router();
+  requireUuidParams(router, ['id', 'doseId']);
 
   /**
    * POST /api/v1/medications
@@ -219,10 +220,6 @@ export const createMedicationRouter = (medicationService: MedicationService): Ro
       }
 
       const doseId = String(req.params.doseId || '');
-      if (!UUID_REGEX.test(doseId)) {
-        res.status(400).json({ error: { code: 'INVALID_ID', message: 'Dose ID must be a valid UUID' } });
-        return;
-      }
 
       const parseResult = RecordDoseActionSchema.safeParse(req.body);
       if (!parseResult.success) {
@@ -272,10 +269,6 @@ export const createMedicationRouter = (medicationService: MedicationService): Ro
       }
 
       const doseId = String(req.params.doseId || '');
-      if (!UUID_REGEX.test(doseId)) {
-        res.status(400).json({ error: { code: 'INVALID_ID', message: 'Dose ID must be a valid UUID' } });
-        return;
-      }
 
       const parseResult = CorrectDoseActionSchema.safeParse(req.body);
       if (!parseResult.success) {
@@ -320,10 +313,6 @@ export const createMedicationRouter = (medicationService: MedicationService): Ro
       }
 
       const id = String(req.params.id || '');
-      if (!UUID_REGEX.test(id)) {
-        res.status(400).json({ error: { code: 'INVALID_ID', message: 'Medication ID must be a valid UUID' } });
-        return;
-      }
 
       const details = await medicationService.getMedicationDetails(id, patientProfileId);
       res.status(200).json({ data: details });
@@ -349,10 +338,6 @@ export const createMedicationRouter = (medicationService: MedicationService): Ro
       }
 
       const id = String(req.params.id || '');
-      if (!UUID_REGEX.test(id)) {
-        res.status(400).json({ error: { code: 'INVALID_ID', message: 'Medication ID must be a valid UUID' } });
-        return;
-      }
 
       const urlData = await medicationService.getDocumentSignedUrl(id, patientProfileId);
       res.status(200).json({ data: urlData });
@@ -378,10 +363,6 @@ export const createMedicationRouter = (medicationService: MedicationService): Ro
       }
 
       const id = String(req.params.id || '');
-      if (!UUID_REGEX.test(id)) {
-        res.status(400).json({ error: { code: 'INVALID_ID', message: 'Medication ID must be a valid UUID' } });
-        return;
-      }
 
       const parseResult = ActivateMedicationSchema.safeParse(req.body);
       if (!parseResult.success) {
@@ -437,10 +418,6 @@ export const createMedicationRouter = (medicationService: MedicationService): Ro
       }
 
       const id = String(req.params.id || '');
-      if (!UUID_REGEX.test(id)) {
-        res.status(400).json({ error: { code: 'INVALID_ID', message: 'Medication ID must be a valid UUID' } });
-        return;
-      }
 
       const parseResult = UpdateScheduleSchema.safeParse(req.body);
       if (!parseResult.success) {
@@ -495,10 +472,6 @@ export const createMedicationRouter = (medicationService: MedicationService): Ro
       }
 
       const id = String(req.params.id || '');
-      if (!UUID_REGEX.test(id)) {
-        res.status(400).json({ error: { code: 'INVALID_ID', message: 'Medication ID must be a valid UUID' } });
-        return;
-      }
 
       const updated = await medicationService.pauseMedication(id, patientProfileId);
       res.status(200).json({ data: updated, message: 'Medication paused. Future reminders cancelled.' });
@@ -527,10 +500,6 @@ export const createMedicationRouter = (medicationService: MedicationService): Ro
       }
 
       const id = String(req.params.id || '');
-      if (!UUID_REGEX.test(id)) {
-        res.status(400).json({ error: { code: 'INVALID_ID', message: 'Medication ID must be a valid UUID' } });
-        return;
-      }
 
       const tzOffset = parseTimezoneOffset(req);
       const updated = await medicationService.resumeMedication(id, patientProfileId, tzOffset);
@@ -560,10 +529,6 @@ export const createMedicationRouter = (medicationService: MedicationService): Ro
       }
 
       const id = String(req.params.id || '');
-      if (!UUID_REGEX.test(id)) {
-        res.status(400).json({ error: { code: 'INVALID_ID', message: 'Medication ID must be a valid UUID' } });
-        return;
-      }
 
       const updated = await medicationService.completeMedication(id, patientProfileId);
       res.status(200).json({ data: updated, message: 'Medication marked as completed.' });
@@ -592,10 +557,6 @@ export const createMedicationRouter = (medicationService: MedicationService): Ro
       }
 
       const id = String(req.params.id || '');
-      if (!UUID_REGEX.test(id)) {
-        res.status(400).json({ error: { code: 'INVALID_ID', message: 'Medication ID must be a valid UUID' } });
-        return;
-      }
 
       const parseResult = DiscontinueSchema.safeParse(req.body);
       const reason = parseResult.success ? parseResult.data.reason : undefined;

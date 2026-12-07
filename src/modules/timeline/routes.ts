@@ -2,8 +2,8 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { TimelineService } from './timeline-service.js';
 import { fieldErrors } from '../../middleware/validation.js';
+import { requireUuidParams } from '../../middleware/ids.js';
 
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const TimelineQuerySchema = z.object({
   search: z.string().optional(),
@@ -30,6 +30,7 @@ const TimelineQuerySchema = z.object({
 
 export const createTimelineRouter = (timelineService: TimelineService): Router => {
   const router = Router();
+  requireUuidParams(router, ['id'], { code: 'EVENT_NOT_FOUND', message: 'Medical timeline event not found' });
 
   /**
    * GET /api/v1/timeline
@@ -85,12 +86,6 @@ export const createTimelineRouter = (timelineService: TimelineService): Router =
       }
 
       const eventId = String(req.params.id || '');
-      if (!UUID_REGEX.test(eventId)) {
-        res.status(400).json({
-          error: { code: 'INVALID_ID', message: 'Medical event ID must be a valid UUID' },
-        });
-        return;
-      }
 
       const event = await timelineService.getTimelineEventDetails(eventId, patientProfileId);
       res.status(200).json({ data: event });
@@ -120,12 +115,6 @@ export const createTimelineRouter = (timelineService: TimelineService): Router =
         }
 
         const eventId = String(req.params.id || '');
-        if (!UUID_REGEX.test(eventId)) {
-          res.status(400).json({
-            error: { code: 'INVALID_ID', message: 'Medical event ID must be a valid UUID' },
-          });
-          return;
-        }
 
         const result = await timelineService.getDocumentSignedUrl(eventId, patientProfileId);
         res.status(200).json({ data: result });
