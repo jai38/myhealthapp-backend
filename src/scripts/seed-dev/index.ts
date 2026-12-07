@@ -30,6 +30,7 @@ import { assertDevSeedTarget } from './guard.js';
 import { ImageSource, SeedStorage, removeSeedUsers, writeWorld } from './write.js';
 import { SEED_EMAIL_DOMAIN } from './builder.js';
 import { withRowLevelSecurity } from '../../modules/persistence/database.js';
+import { runAsSystem } from '../../modules/persistence/patient-context.js';
 
 /** Local Docker only. The AWS dev seed task reads SEED_USER_PASSWORD from Parameter Store instead. */
 export const LOCAL_DEFAULT_PASSWORD = 'Ayoreni-Local-Seed-2026';
@@ -134,16 +135,18 @@ async function main(): Promise<void> {
   const storage = args.files ? new SeedStorage() : null;
   const images: ImageSource | null = args.images ? dirImageSource(args.images) : storage ? (id) => storage.getSeedAsset(id) : null;
 
-  // Row-level security fails closed, so the seed runs as trusted system code: the scoped client sets
-  // app.rls_bypass on every query it makes outside a patient request.
+  // Row-level security fails closed, so the seed enters runAsSystem explicitly: the scoped client
+  // then sets app.rls_bypass on every query it makes.
   const prisma = withRowLevelSecurity(new PrismaClient());
   try {
-    if (args.remove) {
-      await removeSeedUsers(prisma, storage, log);
-      return;
-    }
-    await writeWorld(prisma, world, { passwordHash: await bcrypt.hash(password, 10), storage, images, reset: args.reset, log });
-    log(`Done. Sign in as any <name>@${SEED_EMAIL_DOMAIN} account with the seed password.`);
+    await runAsSystem(async () => {
+      if (args.remove) {
+        await removeSeedUsers(prisma, storage, log);
+        return;
+      }
+      await writeWorld(prisma, world, { passwordHash: await bcrypt.hash(password, 10), storage, images, reset: args.reset, log });
+      log(`Done. Sign in as any <name>@${SEED_EMAIL_DOMAIN} account with the seed password.`);
+    });
   } finally {
     await prisma.$disconnect();
   }

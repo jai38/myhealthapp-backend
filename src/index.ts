@@ -2,6 +2,7 @@ import { createApp } from './app.js';
 import { env } from './config/env.js';
 import { assertDatabaseRoleRespectsRls, READ_ROLE_SQL, type RoleAttributes } from './config/db-role-check.js';
 import { getBasePrismaClient } from './modules/persistence/database.js';
+import { runAsSystem } from './modules/persistence/patient-context.js';
 import { ExtractionJobQueue } from './modules/ai-extraction/job-queue.js';
 import { SqsMessageQueue } from './modules/ai-extraction/message-queue.js';
 import { ExtractionResultConsumer } from './modules/ai-extraction/result-consumer.js';
@@ -30,7 +31,8 @@ function start(): void {
       jobQueue,
       (line) => console.log(line),
     );
-    stopConsumer = consumer.start();
+    // Background loop with no patient request behind it: trusted system code.
+    stopConsumer = runAsSystem(() => consumer.start());
     console.log('Extraction result consumer started');
   }
 

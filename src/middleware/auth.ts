@@ -33,7 +33,9 @@ const patientProfileResolver = async (userId: string): Promise<string> => {
   try {
     const { getPrismaClient } = await import('../modules/persistence/database.js');
     const client = getPrismaClient();
-    const profile = await client.patientProfile.findUnique({ where: { userId } });
+    const { runAsSystem } = await import('../modules/persistence/patient-context.js');
+    // Resolves the caller's own profile before any patient scope exists: trusted lookup by verified userId.
+    const profile = await runAsSystem(() => client.patientProfile.findUnique({ where: { userId } }));
     if (profile) return profile.id;
   } catch {
     // In-memory / mock test fallback
