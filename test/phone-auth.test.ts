@@ -6,7 +6,10 @@ import type { Express } from 'express';
 import { createApp } from '../src/app.js';
 import { env, validateProductionConfig } from '../src/config/env.js';
 import { PhoneAuthService, ageInYears, startOtpPurge } from '../src/modules/phone-auth/phone-auth-service.js';
-import { InMemoryPhoneAuthStore } from '../src/modules/phone-auth/store.js';
+import { PrismaPhoneAuthStore } from '../src/modules/phone-auth/prisma-store.js';
+import { getPrismaClient } from '../src/modules/persistence/database.js';
+import { asSystem } from '../src/modules/persistence/patient-context.js';
+import { sys, useDb } from './support/db.js';
 import { MemoryWhatsAppSender, MetaCloudWhatsAppSender, WhatsAppSendError } from '../src/modules/phone-auth/whatsapp-sender.js';
 import { normalizeIndianMobile } from '../src/modules/phone-auth/phone.js';
 import { KeyedHasher, generateRecoveryCode, normalizeRecoveryCode } from '../src/modules/phone-auth/keyed-hash.js';
@@ -21,16 +24,37 @@ const OTHER = '9876500002';
 const TERMS = 'terms-2026-11';
 const CONSENT = 'health-2026-11';
 
+/** Reads the rows the sign-in flow wrote, as Postgres holds them. */
+const db = {
+  otpRequests: () => sys(() => getPrismaClient().otpRequest.findMany({ orderBy: { createdAt: 'asc' } })),
+  otpRequest: (id: string) => sys(() => getPrismaClient().otpRequest.findUnique({ where: { id } })),
+  users: () =>
+    sys(async () => {
+      const users = await getPrismaClient().user.findMany({ orderBy: { createdAt: 'asc' }, include: { patientProfile: true } });
+      return users.map(({ patientProfile, ...u }) => ({ ...u, patientProfileId: patientProfile?.id ?? null }));
+    }),
+  profiles: () => sys(() => getPrismaClient().patientProfile.findMany({ orderBy: { createdAt: 'asc' } })),
+  consents: () =>
+    sys(async () =>
+      (await getPrismaClient().consentRecord.findMany({ orderBy: { acceptedAt: 'asc' } })).map(({ userId, kind, version, acceptedAt }) => ({ userId, kind, version, acceptedAt })),
+    ),
+  challenges: () => sys(() => getPrismaClient().secondFactorChallenge.findMany({ orderBy: { createdAt: 'asc' } })),
+  devices: () => sys(() => getPrismaClient().device.findMany()),
+  auditEvents: () =>
+    sys(async () =>
+      (await getPrismaClient().auditEvent.findMany({ orderBy: { createdAt: 'asc' } })).map(({ id: _id, ...e }) => e),
+    ),
+};
+
 interface World {
   app: Express;
-  store: InMemoryPhoneAuthStore;
   sender: MemoryWhatsAppSender;
   service: PhoneAuthService;
   clock: { now: Date };
 }
 
 function build(opts: { dailyCap?: number; fixedCode?: string; testNumbers?: string[] } = {}): World {
-  const store = new InMemoryPhoneAuthStore();
+  const store = asSystem(new PrismaPhoneAuthStore(getPrismaClient()));
   const sender = new MemoryWhatsAppSender();
   const clock = { now: new Date('2026-11-22T10:00:00.000Z') };
   const service = new PhoneAuthService({
@@ -43,7 +67,7 @@ function build(opts: { dailyCap?: number; fixedCode?: string; testNumbers?: stri
     testNumbers: opts.testNumbers,
     clock: () => clock.now,
   });
-  return { app: createApp({ phoneAuthService: service }), store, sender, service, clock };
+  return { app: createApp({ phoneAuthService: service }), sender, service, clock };
 }
 
 const advance = (w: World, seconds: number) => {
@@ -81,6 +105,7 @@ async function completeAccount(w: World, accessToken: string, overrides: Record<
 }
 
 describe('Phase 5: phone sign-in with WhatsApp codes', () => {
+  useDb();
   let w: World;
   beforeEach(() => {
     w = build();
@@ -112,10 +137,10 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       const res = await requestCode(w);
       const code = w.sender.lastCodeFor(E164)!;
       expect(code).toMatch(/^\d{6}$/);
-      const row = w.store.otpRequests.get(res.body.data.requestId)!;
+      const row = (await db.otpRequest(res.body.data.requestId))!;
       expect(row.codeHmac).toBe(new KeyedHasher(SECRET).hash('code', code));
       expect(row.codeHmac).not.toBe(crypto.createHash('sha256').update(code).digest('hex'));
-      const stored = JSON.stringify([...w.store.otpRequests.values()]);
+      const stored = JSON.stringify(await db.otpRequests());
       expect(stored).not.toContain(`"${code}"`);
       // Rate-limit keys are keyed hashes too.
       expect(row.phoneHmac).toBe(new KeyedHasher(SECRET).hash('phone', E164));
@@ -176,7 +201,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       const fourth = await verify(w, req.body.data.requestId, code);
       expect(fourth.status).toBe(429);
       expect(fourth.body.error.code).toBe('LOCKED');
-      expect(w.store.users.size).toBe(0);
+      expect((await db.users()).length).toBe(0);
     });
 
     it('a fixed code works only for listed test numbers', async () => {
@@ -315,7 +340,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       const statuses = replies.map((r) => `${r.status}:${r.body.error.code}`).sort();
       expect(statuses.filter((s) => s === '400:WRONG_CODE')).toHaveLength(2);
       expect(statuses.filter((s) => s === '429:LOCKED')).toHaveLength(8);
-      expect(w.store.otpRequests.get(req.body.data.requestId)!.attempts).toBe(3);
+      expect((await db.otpRequest(req.body.data.requestId))!.attempts).toBe(3);
     });
 
     it('the right code among parallel guesses signs in at most once', async () => {
@@ -325,7 +350,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       const tries = [wrong, wrong, code, wrong, code, wrong];
       const replies = await Promise.all(tries.map((c) => verify(w, req.body.data.requestId, c)));
       expect(replies.filter((r) => r.status === 200).length).toBeLessThanOrEqual(1);
-      expect(w.store.users.size).toBeLessThanOrEqual(1);
+      expect((await db.users()).length).toBeLessThanOrEqual(1);
     });
 
     it('ten parallel wrong recovery codes use exactly five tries', async () => {
@@ -341,7 +366,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       );
       expect(replies.filter((r) => r.status === 400)).toHaveLength(4);
       expect(replies.filter((r) => r.status === 429)).toHaveLength(6);
-      expect([...w.store.challenges.values()][0]!.attempts).toBe(5);
+      expect((await db.challenges())[0]!.attempts).toBe(5);
     });
   });
 
@@ -352,9 +377,9 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       const recent = await requestCode(w, OTHER);
       advance(w, 3600 + 1);
       await w.service.purgeExpired();
-      expect(w.store.otpRequests.has(old.body.data.requestId)).toBe(false);
-      expect(w.store.otpRequests.has(recent.body.data.requestId)).toBe(true);
-      expect(JSON.stringify([...w.store.otpRequests.values()])).not.toContain(E164);
+      expect((await db.otpRequest(old.body.data.requestId)) !== null).toBe(false);
+      expect((await db.otpRequest(recent.body.data.requestId)) !== null).toBe(true);
+      expect(JSON.stringify(await db.otpRequests())).not.toContain(E164);
     });
 
     it('the API runs the purge at start and then every hour, and survives a failed run', async () => {
@@ -397,8 +422,8 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
     it('creates an account on first verify, records the terms, and gates health data until S03', async () => {
       const s = await signIn(w);
       expect(s).toMatchObject({ status: 'SIGNED_IN', isNewUser: true, profileComplete: false, needsSecondFactor: false });
-      const user = [...w.store.users.values()][0]!;
-      expect(w.store.consents).toEqual([{ userId: user.id, kind: 'TERMS', version: TERMS, acceptedAt: expect.any(Date) }]);
+      const user = (await db.users())[0]!;
+      expect(await db.consents()).toEqual([{ userId: user.id, kind: 'TERMS', version: TERMS, acceptedAt: expect.any(Date) }]);
 
       const me = await request(w.app).get(`${API}/auth/me`).set('Authorization', `Bearer ${s.accessToken}`);
       expect(me.body.data).toEqual({ userId: user.id, patientProfileId: user.patientProfileId, phone: E164, profileComplete: false });
@@ -408,7 +433,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       expect(meds.body.error.code).toBe('ACCOUNT_INCOMPLETE');
 
       expect((await completeAccount(w, s.accessToken)).status).toBe(200);
-      expect(w.store.consents.map((c) => c.kind)).toEqual(['TERMS', 'HEALTH_DATA']);
+      expect((await db.consents()).map((c) => c.kind)).toEqual(['TERMS', 'HEALTH_DATA']);
 
       const after = await request(w.app).get(`${API}/auth/me`).set('Authorization', `Bearer ${s.accessToken}`);
       expect(after.body.data).toMatchObject({ fullName: 'Asha Test', profileComplete: true, phone: E164 });
@@ -421,7 +446,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       await signIn(w, NUMBER, dev);
       const again = await signIn(w, NUMBER, dev);
       expect(again).toMatchObject({ status: 'SIGNED_IN', isNewUser: false });
-      expect(w.store.users.size).toBe(1);
+      expect((await db.users()).length).toBe(1);
     });
 
     it('refuses under 18 (P4) and stores nothing', async () => {
@@ -429,9 +454,9 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       const res = await completeAccount(w, s.accessToken, { dateOfBirth: '2010-01-01' });
       expect(res.status).toBe(422);
       expect(res.body.error.code).toBe('UNDER_18');
-      const profile = [...w.store.profiles.values()][0]!;
+      const profile = (await db.profiles())[0]!;
       expect(profile).toMatchObject({ dateOfBirth: null, profileCompletedAt: null, fullName: 'Patient Profile' });
-      expect(w.store.consents.map((c) => c.kind)).toEqual(['TERMS']);
+      expect((await db.consents()).map((c) => c.kind)).toEqual(['TERMS']);
     });
 
     it('needs a self-description only for SELF_DESCRIBE, and refuses a future date of birth', async () => {
@@ -468,7 +493,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       expect(reuse.status).toBe(401);
       const afterTheft = await request(w.app).post(`${API}/auth/refresh`).send({ refreshToken: next });
       expect(afterTheft.status).toBe(401);
-      expect(w.store.auditEvents.map((e) => e.action)).toContain('REFRESH_TOKEN_REUSE_DETECTED');
+      expect((await db.auditEvents()).map((e) => e.action)).toContain('REFRESH_TOKEN_REUSE_DETECTED');
     });
 
     it('lists devices and revokes one; its tokens stop working at once', async () => {
@@ -504,7 +529,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
         .set('Authorization', `Bearer ${a.accessToken}`)
         .send({ nameAsWritten: 'Testmed A 500 mg', patientProfileId: 'ignored' });
       expect(created.status).toBe(201);
-      const userA = [...w.store.users.values()].find((u) => u.phoneE164 === E164)!;
+      const userA = (await db.users()).find((u) => u.phoneE164 === E164)!;
       expect(created.body.data.patientProfileId).toBe(userA.patientProfileId);
       const cross = await request(w.app).get(`${API}/medications/${created.body.data.id}`).set('Authorization', `Bearer ${b.accessToken}`);
       expect(cross.status).toBe(404);
@@ -538,9 +563,9 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
     it('makes a 16-character code in four groups and stores only its keyed hash', async () => {
       const { code } = await withRecoveryCode();
       expect(code).toMatch(/^[2-9A-HJKMNP-Z]{4}(-[2-9A-HJKMNP-Z]{4}){3}$/);
-      const user = [...w.store.users.values()][0]!;
+      const user = (await db.users())[0]!;
       expect(user.recoveryCodeHmac).toBe(new KeyedHasher(SECRET).hash('recovery', normalizeRecoveryCode(code)!));
-      expect(JSON.stringify([...w.store.users.values()])).not.toContain(code.replace(/-/g, ''));
+      expect(JSON.stringify(await db.users())).not.toContain(code.replace(/-/g, ''));
     });
 
     it('asks a new device for the recovery code, then signs in and uses the code up', async () => {
@@ -567,7 +592,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
         .send({ secondFactorToken: token, recoveryCode: code.toLowerCase().replace(/-/g, ' ') });
       expect(ok.status).toBe(200);
       expect(ok.body.data).toMatchObject({ status: 'SIGNED_IN', recoveryCodeUsed: true, isNewUser: false });
-      expect([...w.store.users.values()][0]!.recoveryCodeHmac).toBeNull();
+      expect((await db.users())[0]!.recoveryCodeHmac).toBeNull();
 
       // The challenge works once.
       const replay = await request(w.app).post(`${API}/auth/second-factor`).send({ secondFactorToken: token, recoveryCode: code });
@@ -594,8 +619,8 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       const req = await requestCode(w);
       const res = await verify(w, req.body.data.requestId, w.sender.lastCodeFor(E164)!, device(undefined, 'Someone new'));
       expect(res.body.data).toEqual({ status: 'SUPPORT_REQUIRED', needsSecondFactor: false });
-      expect(w.store.devices.size).toBe(1);
-      expect(w.store.auditEvents.map((e) => e.action)).toContain('NEW_DEVICE_SUPPORT_HOLD');
+      expect((await db.devices()).length).toBe(1);
+      expect((await db.auditEvents()).map((e) => e.action)).toContain('NEW_DEVICE_SUPPORT_HOLD');
     });
 
     it('lets a new device in with the code alone when the account was used recently and has no recovery code', async () => {
@@ -644,7 +669,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       // The old number no longer reaches the account; the new one does.
       const viaOld = await signIn(w, NUMBER, device());
       expect(viaOld.isNewUser).toBe(true);
-      expect(w.store.auditEvents.map((e) => e.action)).toContain('PHONE_CHANGED');
+      expect((await db.auditEvents()).map((e) => e.action)).toContain('PHONE_CHANGED');
     });
 
     it('needs the recovery code too when the account has one', async () => {
@@ -711,7 +736,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       const c = await confirm(here.accessToken, { requestId: r.body.data.requestId, code: w.sender.lastCodeFor('+919876500002') });
       expect(c.status).toBe(409);
       expect((await request(w.app).get(`${API}/auth/me`).set(auth(otherDevice.accessToken))).status).toBe(200);
-      expect(w.store.auditEvents.map((e) => e.action)).not.toContain('PHONE_CHANGED');
+      expect((await db.auditEvents()).map((e) => e.action)).not.toContain('PHONE_CHANGED');
     });
 
     it('uses the same limits as sign-in, keyed on the new number', async () => {
@@ -731,7 +756,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
   describe('delivery and the Meta webhook', () => {
     const APP_SECRET = 'test-app-secret';
     function hookApp() {
-      const store = new InMemoryPhoneAuthStore();
+      const store = asSystem(new PrismaPhoneAuthStore(getPrismaClient()));
       const sender = new MemoryWhatsAppSender();
       const service = new PhoneAuthService({ store, sender, hmacSecret: SECRET, jwtSecret: env.JWT_SECRET, dailyCap: 100 });
       const prev = { s: env.META_APP_SECRET, v: env.META_WEBHOOK_VERIFY_TOKEN };
@@ -858,7 +883,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
     it('audit records hold ids, action codes and times only', async () => {
       const s = await signIn(w);
       await completeAccount(w, s.accessToken);
-      for (const e of w.store.auditEvents) {
+      for (const e of await db.auditEvents()) {
         expect(Object.keys(e).sort()).toEqual(['action', 'createdAt', 'resourceId', 'resourceType', 'userId']);
         expect(JSON.stringify(e)).not.toMatch(/9876500001|Asha/);
       }
@@ -869,7 +894,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
     it('answers 503 OTP_UNAVAILABLE', async () => {
       const app = createApp({
         phoneAuthService: new PhoneAuthService({
-          store: new InMemoryPhoneAuthStore(),
+          store: asSystem(new PrismaPhoneAuthStore(getPrismaClient())),
           sender: new (await import('../src/modules/phone-auth/whatsapp-sender.js')).DisabledWhatsAppSender(),
           hmacSecret: SECRET,
           jwtSecret: env.JWT_SECRET,

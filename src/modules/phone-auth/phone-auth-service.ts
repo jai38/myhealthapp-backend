@@ -10,7 +10,7 @@ import {
   randomToken,
   sha256Hex,
 } from './keyed-hash.js';
-import type { PhoneAuthStore, OtpDelivery, PhoneUserRow, DeviceRow } from './store.js';
+import type { PhoneAuthStore, OtpDelivery, PhoneUserRow, DeviceRow } from './phone-auth-store.js';
 import { WhatsAppSendError, type WhatsAppSender } from './whatsapp-sender.js';
 
 /**
@@ -111,11 +111,6 @@ export class PhoneAuthService {
 
   get enabled(): boolean {
     return this.opts.sender.enabled;
-  }
-
-  /** True when the phone account is the patient's own (used by the in-memory access guard). */
-  async ownsPatient(userId: string, patientProfileId: string): Promise<boolean> {
-    return (await this.opts.store.getUser(userId))?.patientProfileId === patientProfileId;
   }
 
   // -------------------------------------------------------------------------

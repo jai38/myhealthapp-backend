@@ -31,7 +31,7 @@ Starts:
 npm test
 npm run typecheck
 ```
-*Current test suite: passing unit, integration and invariant tests (0 failures).*
+The suites run against the real Postgres from step 2 (set `DATABASE_URL` to a superuser URL for a local Postgres; the default is the Compose one on port 5433). A global setup migrates a throwaway template database, clones it per test worker, and runs every test as the non-superuser, non-bypass role `rls_test`, so row-level security applies. Only storage (memory) and the extraction queue are doubles. The MinIO suite skips when MinIO is not running.
 
 ### 4. Start Development Server
 ```bash

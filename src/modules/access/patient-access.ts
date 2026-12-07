@@ -26,33 +26,6 @@ export class PrismaPatientAccessRepository implements PatientAccessRepository {
   }
 }
 
-/**
- * Tests and local runs. Grants are explicit, or come from `implicit` (the mock sign-in maps user X to
- * patient pat_X; phone sign-ins ask their own store). A revoke always wins.
- */
-export class InMemoryPatientAccessRepository implements PatientAccessRepository {
-  private readonly grants = new Set<string>();
-  private readonly revoked = new Set<string>();
-
-  constructor(private readonly implicit: (userId: string, patientProfileId: string) => boolean | Promise<boolean> = () => false) {}
-
-  grant(userId: string, patientProfileId: string): void {
-    this.revoked.delete(`${userId}|${patientProfileId}`);
-    this.grants.add(`${userId}|${patientProfileId}`);
-  }
-
-  revoke(userId: string, patientProfileId: string): void {
-    this.grants.delete(`${userId}|${patientProfileId}`);
-    this.revoked.add(`${userId}|${patientProfileId}`);
-  }
-
-  async hasAccess(userId: string, patientProfileId: string): Promise<boolean> {
-    const key = `${userId}|${patientProfileId}`;
-    if (this.revoked.has(key)) return false;
-    return this.grants.has(key) || (await this.implicit(userId, patientProfileId));
-  }
-}
-
 export function requirePatientAccess(repo: PatientAccessRepository): RequestHandler {
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     const ctx = req.authContext;

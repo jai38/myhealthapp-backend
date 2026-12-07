@@ -19,10 +19,7 @@ import {
   DocumentValidationResult,
   MAX_FILE_SIZE_BYTES,
 } from './file-parser-validator.js';
-import {
-  UploadIntentRepository,
-  InMemoryUploadIntentRepository,
-} from '../persistence/repositories.js';
+import { UploadIntentRepository, PrismaUploadIntentRepository } from '../documents/upload-intent-repository.js';
 
 export interface StorageObjectMetadata {
   storageKey: string;
@@ -393,7 +390,7 @@ export class MemoryStorageProvider implements StorageProvider {
   private objects: Map<string, { buffer: Buffer; metadata: StorageObjectMetadata }> = new Map();
 
   constructor(
-    private readonly uploadIntentRepo: UploadIntentRepository = new InMemoryUploadIntentRepository()
+    private readonly uploadIntentRepo: UploadIntentRepository = new PrismaUploadIntentRepository()
   ) {}
 
   async createUploadIntent(request: UploadIntentRequest): Promise<UploadIntentResponse> {

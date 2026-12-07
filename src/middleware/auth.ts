@@ -35,10 +35,11 @@ const patientProfileResolver = async (userId: string): Promise<string> => {
     const client = getPrismaClient();
     const { runAsSystem } = await import('../modules/persistence/patient-context.js');
     // Resolves the caller's own profile before any patient scope exists: trusted lookup by verified userId.
-    const profile = await runAsSystem(() => client.patientProfile.findUnique({ where: { userId } }));
+    // Awaited inside the scope: a Prisma query is lazy and would otherwise run after the scope ended.
+    const profile = await runAsSystem(async () => await client.patientProfile.findUnique({ where: { userId } }));
     if (profile) return profile.id;
   } catch {
-    // In-memory / mock test fallback
+    // Database unavailable: fall through to an id no access row matches, so the guard answers 404.
   }
   return `pat_${userId}`;
 };

@@ -3,39 +3,19 @@ import request from 'supertest';
 import crypto from 'crypto';
 import { PDFDocument } from 'pdf-lib';
 import { createApp } from '../src/app.js';
-import {
-  InMemoryDocumentRepository,
-  InMemoryExtractionJobRepository,
-  InMemoryPrescriptionRepository,
-  InMemoryUploadIntentRepository,
-  InMemoryTimelineRepository,
-  InMemoryMedicationRepository,
-} from '../src/modules/persistence/repositories.js';
-import { DocumentService } from '../src/modules/documents/document-service.js';
 import { MemoryStorageProvider } from '../src/modules/storage/storage-provider.js';
 import { MockPrescriptionExtractionProvider } from '../src/modules/ai-extraction/provider.js';
-import { PrescriptionService } from '../src/modules/prescriptions/prescription-service.js';
-import { TimelineService } from '../src/modules/timeline/timeline-service.js';
-import { MedicationService } from '../src/modules/medications/medication-service.js';
+import { createPatient, useDb, type TestPatient } from './support/db.js';
 
 describe('Phase 6 End-to-End Validation: Complete Patient Workflow & Release Readiness', () => {
+  useDb();
   let app: any;
-  let docRepo: InMemoryDocumentRepository;
-  let jobRepo: InMemoryExtractionJobRepository;
-  let prescriptionRepo: InMemoryPrescriptionRepository;
-  let uploadIntentRepo: InMemoryUploadIntentRepository;
-  let timelineRepo: InMemoryTimelineRepository;
-  let medicationRepo: InMemoryMedicationRepository;
   let storageProvider: MemoryStorageProvider;
-  let documentService: DocumentService;
-  let prescriptionService: PrescriptionService;
-  let timelineService: TimelineService;
-  let medicationService: MedicationService;
 
-  const patientA = 'pat_userA';
-  const patientB = 'pat_userB';
-  const tokenA = 'Bearer mock-access-jwt-userA';
-  const tokenB = 'Bearer mock-access-jwt-userB';
+  let patientA: string;
+  let patientB: string;
+  let tokenA: string;
+  let tokenB: string;
 
   async function createValidPdf(pages = 1): Promise<Buffer> {
     const pdfDoc = await PDFDocument.create();
@@ -46,36 +26,15 @@ describe('Phase 6 End-to-End Validation: Complete Patient Workflow & Release Rea
     return Buffer.from(await pdfDoc.save());
   }
 
-  beforeEach(() => {
-    uploadIntentRepo = new InMemoryUploadIntentRepository();
-    docRepo = new InMemoryDocumentRepository();
-    jobRepo = new InMemoryExtractionJobRepository();
-    prescriptionRepo = new InMemoryPrescriptionRepository(jobRepo, docRepo);
-    timelineRepo = new InMemoryTimelineRepository(prescriptionRepo, docRepo);
-    medicationRepo = new InMemoryMedicationRepository(prescriptionRepo, docRepo);
-    prescriptionRepo.setMedicationRepository(medicationRepo);
-    storageProvider = new MemoryStorageProvider(uploadIntentRepo);
-    documentService = new DocumentService(storageProvider, docRepo);
-    prescriptionService = new PrescriptionService(prescriptionRepo);
-    timelineService = new TimelineService(timelineRepo, documentService);
-    medicationService = new MedicationService(medicationRepo, documentService);
-
-    const extractionProvider = new MockPrescriptionExtractionProvider({ mode: 'CLEAN' });
-
-    app = createApp({
-      storageProvider,
-      docRepo,
-      jobRepo,
-      prescriptionRepo,
-      timelineRepo,
-      medicationRepo,
-      uploadIntentRepo,
-      documentService,
-      extractionProvider,
-      prescriptionService,
-      timelineService,
-      medicationService,
-    });
+  beforeEach(async () => {
+    const A: TestPatient = await createPatient();
+    const B: TestPatient = await createPatient();
+    patientA = A.patientProfileId;
+    patientB = B.patientProfileId;
+    tokenA = A.token;
+    tokenB = B.token;
+    storageProvider = new MemoryStorageProvider();
+    app = createApp({ storageProvider, extractionProvider: new MockPrescriptionExtractionProvider({ mode: 'CLEAN' }) });
   });
 
   it('executes full sequential patient journey: Upload -> AI Draft -> Confirmation -> Timeline -> Medications -> Report Export', async () => {

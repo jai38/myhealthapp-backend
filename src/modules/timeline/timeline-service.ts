@@ -2,7 +2,7 @@ import {
   TimelineRepository,
   TimelineFilterOptions,
   TimelineEventDetailRecord,
-} from '../persistence/repositories.js';
+} from './timeline-repository.js';
 import { DocumentService } from '../documents/document-service.js';
 
 export interface TimelineListResponse {

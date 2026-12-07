@@ -15,21 +15,22 @@ import { ExtractionWorker } from '../src/modules/ai-extraction/extraction-worker
 import { ExtractionResultConsumer } from '../src/modules/ai-extraction/result-consumer.js';
 import { ExtractionJobQueue } from '../src/modules/ai-extraction/job-queue.js';
 import { validateWorkerConfig } from '../src/config/worker-env.js';
-import {
-  InMemoryDocumentRepository,
-  InMemoryExtractionJobRepository,
-  InMemoryPrescriptionRepository,
-  InMemoryUploadIntentRepository,
-} from '../src/modules/persistence/repositories.js';
+import { PrismaDocumentRepository } from '../src/modules/documents/document-repository.js';
+import { PrismaExtractionJobRepository } from '../src/modules/ai-extraction/extraction-job-repository.js';
+import { asSystem, runAsSystem } from '../src/modules/persistence/patient-context.js';
+import { createPatient, useDb, type TestPatient } from './support/db.js';
 
-const TOKEN_A = 'Bearer mock-access-jwt-userA'; // pat_userA
 const PLANTED = 'Plantedmedicine-Zorblax-9000';
 
 describe('extraction worker split (queue mode)', () => {
+  useDb();
   let storage: MemoryStorageProvider;
-  let docRepo: InMemoryDocumentRepository;
-  let jobRepo: InMemoryExtractionJobRepository;
-  let prescriptionRepo: InMemoryPrescriptionRepository;
+  // Trusted direct access to inspect rows, as the worker's result consumer sees them.
+  const docRepo = asSystem(new PrismaDocumentRepository());
+  const jobRepo = asSystem(new PrismaExtractionJobRepository());
+  let A: TestPatient;
+  let B: TestPatient;
+  let TOKEN_A: string;
   let jobsQueue: InMemoryMessageQueue;
   let resultsQueue: InMemoryMessageQueue;
   let app: ReturnType<typeof createApp>;
@@ -67,20 +68,15 @@ describe('extraction worker split (queue mode)', () => {
       .send({ documentId });
   }
 
-  beforeEach(() => {
-    const uploadIntentRepo = new InMemoryUploadIntentRepository();
-    storage = new MemoryStorageProvider(uploadIntentRepo);
-    docRepo = new InMemoryDocumentRepository();
-    jobRepo = new InMemoryExtractionJobRepository();
-    prescriptionRepo = new InMemoryPrescriptionRepository(jobRepo, docRepo);
+  beforeEach(async () => {
+    A = await createPatient();
+    B = await createPatient();
+    TOKEN_A = A.token;
+    storage = new MemoryStorageProvider();
     jobsQueue = new InMemoryMessageQueue();
     resultsQueue = new InMemoryMessageQueue();
     app = createApp({
       storageProvider: storage,
-      docRepo,
-      jobRepo,
-      prescriptionRepo,
-      uploadIntentRepo,
       extractionDispatcher: new QueueExtractionDispatcher(jobsQueue),
     });
     jobQueue = app.locals.extractionJobQueue as ExtractionJobQueue;
@@ -97,8 +93,8 @@ describe('extraction worker split (queue mode)', () => {
 
     const message = JSON.parse(jobsQueue.peekBodies()[0]);
     expect(message.jobId).toBe(res.body.data.id);
-    expect(message.patientProfileId).toBe('pat_userA');
-    expect(message.storageKey).toMatch(/^documents\/pat_userA\/[0-9a-f-]{36}$/);
+    expect(message.patientProfileId).toBe(A.patientProfileId);
+    expect(message.storageKey).toMatch(new RegExp(`^documents/${A.patientProfileId}/[0-9a-f-]{36}$`));
     // The message carries identifiers only, never document bytes.
     expect(Object.keys(message).sort()).toEqual(
       ['documentId', 'jobId', 'mimeType', 'patientProfileId', 'storageKey', 'version'],
@@ -114,7 +110,7 @@ describe('extraction worker split (queue mode)', () => {
     expect(jobsQueue.inFlightCount).toBe(0);
     expect(resultsQueue.visibleCount).toBe(1);
 
-    expect(await makeConsumer().pollOnce(0)).toBe(1);
+    expect(await runAsSystem(() => makeConsumer().pollOnce(0))).toBe(1);
 
     const polled = await request(app)
       .get(`/api/v1/prescriptions/extract-job/${jobId}`)
@@ -128,7 +124,7 @@ describe('extraction worker split (queue mode)', () => {
     const documentId = await uploadDocument();
     await submit(documentId);
     await makeWorker(new MockPrescriptionExtractionProvider({ mode: 'CLEAN' })).pollOnce(0);
-    await makeConsumer().pollOnce(0);
+    await runAsSystem(() => makeConsumer().pollOnce(0));
 
     const timeline = await request(app).get('/api/v1/timeline').set('Authorization', TOKEN_A);
     expect(timeline.status).toBe(200);
@@ -144,7 +140,7 @@ describe('extraction worker split (queue mode)', () => {
 
     for (let attempt = 0; attempt < 3; attempt++) {
       expect(await worker.pollOnce(0)).toBe(1);
-      expect(await consumer.pollOnce(0)).toBe(1);
+      expect(await runAsSystem(() => consumer.pollOnce(0))).toBe(1);
     }
 
     const job = await jobRepo.findById(jobId);
@@ -190,12 +186,12 @@ describe('extraction worker split (queue mode)', () => {
       JSON.stringify({
         version: 1,
         jobId,
-        patientProfileId: 'pat_userA',
+        patientProfileId: A.patientProfileId,
         outcome: 'SUCCEEDED',
         payload: { medicines: 'garbage' },
       }),
     );
-    await makeConsumer().pollOnce(0);
+    await runAsSystem(() => makeConsumer().pollOnce(0));
 
     const job = await jobRepo.findById(jobId);
     expect(job?.status).not.toBe('SUCCEEDED');
@@ -210,9 +206,9 @@ describe('extraction worker split (queue mode)', () => {
     const payload = await good.extractPrescription({ documentBuffer: Buffer.from('x'), mimeType: 'application/pdf' });
 
     await resultsQueue.send(
-      JSON.stringify({ version: 1, jobId, patientProfileId: 'pat_userB', outcome: 'SUCCEEDED', payload }),
+      JSON.stringify({ version: 1, jobId, patientProfileId: B.patientProfileId, outcome: 'SUCCEEDED', payload }),
     );
-    await makeConsumer().pollOnce(0);
+    await runAsSystem(() => makeConsumer().pollOnce(0));
 
     expect((await jobRepo.findById(jobId))?.status).toBe('PROCESSING');
   });
@@ -227,7 +223,7 @@ describe('extraction worker split (queue mode)', () => {
       .set('Authorization', TOKEN_A);
 
     await makeWorker(new MockPrescriptionExtractionProvider({ mode: 'CLEAN' })).pollOnce(0);
-    await makeConsumer().pollOnce(0);
+    await runAsSystem(() => makeConsumer().pollOnce(0));
 
     expect((await jobRepo.findById(jobId))?.status).toBe('CANCELLED');
   });
@@ -241,7 +237,7 @@ describe('extraction worker split (queue mode)', () => {
     await resultsQueue.send(duplicate);
 
     const consumer = makeConsumer();
-    expect(await consumer.pollOnce(0)).toBe(2);
+    expect(await runAsSystem(() => consumer.pollOnce(0))).toBe(2);
     expect((await jobRepo.findById(jobId))?.status).toBe('SUCCEEDED');
     expect((await jobRepo.findById(jobId))?.retryCount).toBe(0);
   });
@@ -275,9 +271,9 @@ describe('extraction worker split (queue mode)', () => {
       JSON.stringify({
         version: 1,
         jobId: 'job_1',
-        patientProfileId: 'pat_userA',
+        patientProfileId: A.patientProfileId,
         documentId: 'doc_1',
-        storageKey: 'documents/pat_userB/6f1c1b7e-3b0e-4f4c-9d8e-0a1b2c3d4e5f',
+        storageKey: `documents/${B.patientProfileId}/6f1c1b7e-3b0e-4f4c-9d8e-0a1b2c3d4e5f`,
         mimeType: 'application/pdf',
       }),
     );
@@ -295,7 +291,7 @@ describe('extraction worker split (queue mode)', () => {
     jobsQueue.releaseInFlight();
     await jobsQueue.receive({ maxMessages: 10 }); // the lost message is gone for good
 
-    const recovered = await jobQueue.recoverAndRedispatch(-1);
+    const recovered = await runAsSystem(() => jobQueue.recoverAndRedispatch(-1));
 
     expect(recovered).toHaveLength(1);
     expect(recovered[0].id).toBe(jobId);
@@ -311,9 +307,6 @@ describe('extraction worker split (queue mode)', () => {
     };
     const failingApp = createApp({
       storageProvider: storage,
-      docRepo,
-      jobRepo,
-      prescriptionRepo,
       extractionDispatcher: new QueueExtractionDispatcher(failing),
     });
     const prev = app;
@@ -330,9 +323,6 @@ describe('extraction worker split (queue mode)', () => {
   it('keeps in-process extraction as the default when no dispatcher is configured', async () => {
     const inlineApp = createApp({
       storageProvider: storage,
-      docRepo,
-      jobRepo,
-      prescriptionRepo,
       extractionProvider: new MockPrescriptionExtractionProvider({ mode: 'CLEAN' }),
     });
     const prev = app;

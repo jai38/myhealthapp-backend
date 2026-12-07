@@ -3,13 +3,12 @@ import net from 'net';
 import crypto from 'crypto';
 import { PDFDocument } from 'pdf-lib';
 import { S3StorageProvider } from '../src/modules/storage/storage-provider.js';
-import {
-  PrismaDocumentRepository,
-  PrismaExtractionJobRepository,
-  PrismaPrescriptionRepository,
-  PrismaUploadIntentRepository,
-} from '../src/modules/persistence/repositories.js';
-import { getPrismaClient, checkDatabaseHealth } from '../src/modules/persistence/database.js';
+import { PrismaDocumentRepository } from '../src/modules/documents/document-repository.js';
+import { PrismaExtractionJobRepository } from '../src/modules/ai-extraction/extraction-job-repository.js';
+import { PrismaPrescriptionRepository } from '../src/modules/prescriptions/prescription-repository.js';
+import { PrismaUploadIntentRepository } from '../src/modules/documents/upload-intent-repository.js';
+import { runAsSystem } from '../src/modules/persistence/patient-context.js';
+import { getPrismaClient, checkDatabaseHealth, withRowLevelSecurity } from '../src/modules/persistence/database.js';
 import { PrismaClient } from '@prisma/client';
 
 // Helper to check if a TCP port is open locally
@@ -41,7 +40,8 @@ function isPortOpen(host: string, port: number, timeoutMs = 800): Promise<boolea
   });
 }
 
-const isPostgresAvailable = await isPortOpen('localhost', 5433, 800);
+// The suite's own Postgres is always up (vitest global setup); only MinIO can be missing.
+const isPostgresAvailable = true;
 const isMinioAvailable = await isPortOpen('localhost', 9000, 800);
 
 describe.skipIf(!isPostgresAvailable || !isMinioAvailable)(
@@ -62,6 +62,9 @@ describe.skipIf(!isPostgresAvailable || !isMinioAvailable)(
     const testKeyUuid = crypto.randomUUID();
     const testStorageKey = `documents/${testPatientProfileId}/${testKeyUuid}`;
 
+    // These tests call repositories and Prisma directly, as trusted code (no request, so no patient scope).
+    const sysIt = (name: string, fn: () => Promise<void>) => it(name, () => runAsSystem(fn));
+
     beforeAll(async () => {
       prisma = getPrismaClient();
       docRepo = new PrismaDocumentRepository(prisma);
@@ -76,7 +79,7 @@ describe.skipIf(!isPostgresAvailable || !isMinioAvailable)(
       });
     });
 
-    afterAll(async () => {
+    afterAll(() => runAsSystem(async () => {
       // Reliable cleanup of isolated test data in reverse relation order
       try {
         await prisma.timelineEvent.deleteMany({ where: { patientProfileId: testPatientProfileId } });
@@ -92,9 +95,9 @@ describe.skipIf(!isPostgresAvailable || !isMinioAvailable)(
       } catch (err) {
         console.warn('Integration test cleanup warning:', err);
       }
-    });
+    }));
 
-    it('applies migrations to clean database and creates test patient and document records', async () => {
+    sysIt('applies migrations to clean database and creates test patient and document records', async () => {
       const health = await checkDatabaseHealth();
       expect(health.isConnected).toBe(true);
 
@@ -132,7 +135,7 @@ describe.skipIf(!isPostgresAvailable || !isMinioAvailable)(
       expect(doc.status).toBe('UPLOADED');
     });
 
-    it('persists extraction job, claims it, completes it, and verifies across repository reinitialization', async () => {
+    sysIt('persists extraction job, claims it, completes it, and verifies across repository reinitialization', async () => {
       // 1. Persist extraction job
       const createdJob = await jobRepo.create({
         id: testJobId,
@@ -183,16 +186,17 @@ describe.skipIf(!isPostgresAvailable || !isMinioAvailable)(
       expect(completed!.completedAt).toBeDefined();
 
       // 4. Verify durable persistence across reinitialization with fresh Prisma client
-      const freshPrisma = new PrismaClient();
+      const freshBase = new PrismaClient();
+      const freshPrisma = withRowLevelSecurity(freshBase);
       const freshJobRepo = new PrismaExtractionJobRepository(freshPrisma);
       const reloadedJob = await freshJobRepo.findById(testJobId);
       expect(reloadedJob).not.toBeNull();
       expect(reloadedJob!.status).toBe('SUCCEEDED');
       expect(reloadedJob!.extractedPayload).toEqual(clinicalPayload);
-      await freshPrisma.$disconnect();
+      await freshBase.$disconnect();
     });
 
-    it('executes prescription confirmation atomically against PostgreSQL', async () => {
+    sysIt('executes prescription confirmation atomically against PostgreSQL', async () => {
       // Atomic multi-table confirmation transaction
       const result = await rxRepo.confirmPrescriptionTransaction({
         patientProfileId: testPatientProfileId,
@@ -240,16 +244,17 @@ describe.skipIf(!isPostgresAvailable || !isMinioAvailable)(
       expect(docAfter!.status).toBe('CONFIRMED');
 
       // Verify durable existence across a fresh Prisma client
-      const freshPrisma = new PrismaClient();
+      const freshBase = new PrismaClient();
+      const freshPrisma = withRowLevelSecurity(freshBase);
       const freshRxRepo = new PrismaPrescriptionRepository(freshPrisma);
       const freshLoaded = await freshRxRepo.findById(result.prescription.id, testPatientProfileId);
       expect(freshLoaded).not.toBeNull();
       expect(freshLoaded!.prescription.doctorName).toBe('Dr. Ramesh Kumar');
       expect(freshLoaded!.items).toHaveLength(1);
-      await freshPrisma.$disconnect();
+      await freshBase.$disconnect();
     });
 
-    it('forces transaction failure and proves that no partial clinical records remain', async () => {
+    sysIt('forces transaction failure and proves that no partial clinical records remain', async () => {
       const nonExistentDocId = crypto.randomUUID();
       const doomedJobId = crypto.randomUUID();
 
@@ -296,7 +301,7 @@ describe.skipIf(!isPostgresAvailable || !isMinioAvailable)(
       expect(orphanedEvents).toHaveLength(0);
     });
 
-    it('races concurrent confirmations and verifies exactly one confirmed prescription and one timeline event', async () => {
+    sysIt('races concurrent confirmations and verifies exactly one confirmed prescription and one timeline event', async () => {
       const raceDocId = crypto.randomUUID();
       const raceJobId = crypto.randomUUID();
       const raceKeyUuid = crypto.randomUUID();
@@ -382,7 +387,7 @@ describe.skipIf(!isPostgresAvailable || !isMinioAvailable)(
       await prisma.document.deleteMany({ where: { id: raceDocId } });
     });
 
-    it('exercises actual MinIO direct upload, server-side verification, and cleanup', async () => {
+    sysIt('exercises actual MinIO direct upload, server-side verification, and cleanup', async () => {
       // 1. Generate genuine PDF buffer
       const pdfDoc = await PDFDocument.create();
       const page = pdfDoc.addPage([400, 600]);

@@ -1,74 +1,42 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import request from 'supertest';
 import { createApp } from '../src/app.js';
-import {
-  InMemoryDocumentRepository,
-  InMemoryExtractionJobRepository,
-  InMemoryPrescriptionRepository,
-  InMemoryUploadIntentRepository,
-  InMemoryTimelineRepository,
-  InMemoryMedicationRepository,
-} from '../src/modules/persistence/repositories.js';
-import { DocumentService } from '../src/modules/documents/document-service.js';
+import { PrismaDocumentRepository } from '../src/modules/documents/document-repository.js';
+import { PrismaExtractionJobRepository } from '../src/modules/ai-extraction/extraction-job-repository.js';
+import { PrismaPrescriptionRepository } from '../src/modules/prescriptions/prescription-repository.js';
+import { PrismaMedicationRepository } from '../src/modules/medications/medication-repository.js';
 import { MemoryStorageProvider } from '../src/modules/storage/storage-provider.js';
-import { ExtractionJobQueue } from '../src/modules/ai-extraction/job-queue.js';
-import { MockPrescriptionExtractionProvider } from '../src/modules/ai-extraction/provider.js';
-import { PrescriptionService } from '../src/modules/prescriptions/prescription-service.js';
-import { TimelineService } from '../src/modules/timeline/timeline-service.js';
-import { MedicationService } from '../src/modules/medications/medication-service.js';
+import { asPatient, createPatient, useDb, type TestPatient } from './support/db.js';
 
 describe('Phase 4: Medication Management & Reminders API & Clinical Integrity', () => {
+  useDb();
   let app: any;
-  let docRepo: InMemoryDocumentRepository;
-  let jobRepo: InMemoryExtractionJobRepository;
-  let prescriptionRepo: InMemoryPrescriptionRepository;
-  let uploadIntentRepo: InMemoryUploadIntentRepository;
-  let timelineRepo: InMemoryTimelineRepository;
-  let medicationRepo: InMemoryMedicationRepository;
+  const docRepo = new PrismaDocumentRepository();
+  const jobRepo = new PrismaExtractionJobRepository();
+  const prescriptionRepo = new PrismaPrescriptionRepository();
+  const medicationRepo = new PrismaMedicationRepository();
   let storageProvider: MemoryStorageProvider;
-  let documentService: DocumentService;
-  let jobQueue: ExtractionJobQueue;
-  let prescriptionService: PrescriptionService;
-  let timelineService: TimelineService;
-  let medicationService: MedicationService;
 
-  const patientA = 'pat_userA';
-  const patientB = 'pat_userB';
-  const tokenPatientA = 'mock-access-jwt-userA';
-  const tokenPatientB = 'mock-access-jwt-userB';
+  let A: TestPatient;
+  let B: TestPatient;
+  let patientA: string;
+  let patientB: string;
+  let tokenPatientA: string;
+  let tokenPatientB: string;
 
-  beforeEach(() => {
-    uploadIntentRepo = new InMemoryUploadIntentRepository();
-    docRepo = new InMemoryDocumentRepository();
-    jobRepo = new InMemoryExtractionJobRepository();
-    prescriptionRepo = new InMemoryPrescriptionRepository(jobRepo, docRepo);
-    timelineRepo = new InMemoryTimelineRepository(prescriptionRepo, docRepo);
-    medicationRepo = new InMemoryMedicationRepository(prescriptionRepo, docRepo);
-    prescriptionRepo.setMedicationRepository(medicationRepo);
-    storageProvider = new MemoryStorageProvider(uploadIntentRepo);
-    documentService = new DocumentService(storageProvider, docRepo);
-    jobQueue = new ExtractionJobQueue(new MockPrescriptionExtractionProvider(), documentService, jobRepo);
-    prescriptionService = new PrescriptionService(prescriptionRepo);
-    timelineService = new TimelineService(timelineRepo, documentService);
-    medicationService = new MedicationService(medicationRepo, documentService);
-
-    app = createApp({
-      storageProvider,
-      documentService,
-      jobQueue,
-      prescriptionService,
-      timelineService,
-      medicationService,
-      docRepo,
-      jobRepo,
-      prescriptionRepo,
-      uploadIntentRepo,
-      timelineRepo,
-      medicationRepo,
-    });
+  beforeEach(async () => {
+    A = await createPatient();
+    B = await createPatient();
+    patientA = A.patientProfileId;
+    patientB = B.patientProfileId;
+    tokenPatientA = A.token.slice('Bearer '.length);
+    tokenPatientB = B.token.slice('Bearer '.length);
+    storageProvider = new MemoryStorageProvider();
+    app = createApp({ storageProvider });
   });
 
-  const setupConfirmedPrescriptionWithMedications = async (patientId: string) => {
+  const setupConfirmedPrescriptionWithMedications = (patientId: string) =>
+    asPatient(patientId, async () => {
     const docUuid = crypto.randomUUID();
     const storageKey = `documents/${patientId}/${docUuid}`;
     await storageProvider.putObjectDirect(storageKey, Buffer.from('%PDF-1.4 test file'));
@@ -81,7 +49,8 @@ describe('Phase 4: Medication Management & Reminders API & Clinical Integrity', 
       originalFilename: 'rx-sample.pdf',
       mimeType: 'application/pdf',
       fileSizeBytes: 1024,
-      status: 'VERIFIED',
+      sha256Checksum: 'a'.repeat(64),
+      status: 'UPLOADED',
     });
 
     // 2. Create extraction job with SUCCEEDED status
@@ -104,7 +73,7 @@ describe('Phase 4: Medication Management & Reminders API & Clinical Integrity', 
         doctorName: 'Dr. Sharma',
         clinicHospitalName: 'City Hospital',
         diagnosis: 'Hypertension',
-        confirmedByUserId: 'usr-1',
+        confirmedByUserId: (patientId === patientA ? A : B).userId,
       },
       items: [
         {
@@ -134,7 +103,7 @@ describe('Phase 4: Medication Management & Reminders API & Clinical Integrity', 
     });
 
     return { doc, job, confirmResult };
-  };
+    });
 
   describe('Clinical Safety Rules & Activation Eligibility', () => {
     it('RULE A: Confirmed prescription items are created as INACTIVE by default (never automatically active)', async () => {
@@ -442,17 +411,17 @@ describe('Phase 4: Medication Management & Reminders API & Clinical Integrity', 
 
       // Create a past dose occurrence manually
       const pastTime = new Date(Date.now() - 24 * 60 * 60 * 1000);
-      await medicationRepo.createDoseLogs([
+      await asPatient(patientA, () => medicationRepo.createDoseLogs([
         {
           medicationId: medId,
           patientProfileId: patientA,
           scheduledTime: pastTime,
         },
-      ]);
+      ]));
 
       const from = new Date(Date.now() - 48 * 60 * 60 * 1000);
       const to = new Date();
-      const pastDoses = await medicationRepo.listDoseLogs(patientA, from, to);
+      const pastDoses = await asPatient(patientA, () => medicationRepo.listDoseLogs(patientA, from, to));
 
       expect(pastDoses.length).toBe(1);
       // It must still be PENDING, not falsely converted to MISSED

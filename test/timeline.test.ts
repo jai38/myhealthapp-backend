@@ -1,66 +1,40 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import request from 'supertest';
 import { createApp } from '../src/app.js';
-import {
-  InMemoryDocumentRepository,
-  InMemoryExtractionJobRepository,
-  InMemoryPrescriptionRepository,
-  InMemoryUploadIntentRepository,
-  InMemoryTimelineRepository,
-} from '../src/modules/persistence/repositories.js';
-import { DocumentService } from '../src/modules/documents/document-service.js';
+import { PrismaDocumentRepository } from '../src/modules/documents/document-repository.js';
+import { PrismaExtractionJobRepository } from '../src/modules/ai-extraction/extraction-job-repository.js';
+import { PrismaPrescriptionRepository } from '../src/modules/prescriptions/prescription-repository.js';
 import { MemoryStorageProvider } from '../src/modules/storage/storage-provider.js';
-import { ExtractionJobQueue } from '../src/modules/ai-extraction/job-queue.js';
-import { MockPrescriptionExtractionProvider } from '../src/modules/ai-extraction/provider.js';
-import { PrescriptionService } from '../src/modules/prescriptions/prescription-service.js';
-import { TimelineService } from '../src/modules/timeline/timeline-service.js';
+import { asPatient, createPatient, useDb, type TestPatient } from './support/db.js';
 
 describe('Phase 3: Medical Timeline API & Clinical Integrity', () => {
+  useDb();
   let app: any;
-  let docRepo: InMemoryDocumentRepository;
-  let jobRepo: InMemoryExtractionJobRepository;
-  let prescriptionRepo: InMemoryPrescriptionRepository;
-  let uploadIntentRepo: InMemoryUploadIntentRepository;
-  let timelineRepo: InMemoryTimelineRepository;
+  const docRepo = new PrismaDocumentRepository();
+  const jobRepo = new PrismaExtractionJobRepository();
+  const prescriptionRepo = new PrismaPrescriptionRepository();
   let storageProvider: MemoryStorageProvider;
-  let documentService: DocumentService;
-  let jobQueue: ExtractionJobQueue;
-  let prescriptionService: PrescriptionService;
-  let timelineService: TimelineService;
 
-  const patientA = 'pat_userA';
-  const patientB = 'pat_userB';
-  const tokenPatientA = 'mock-access-jwt-userA';
-  const tokenPatientB = 'mock-access-jwt-userB';
+  let A: TestPatient;
+  let B: TestPatient;
+  let patientA: string;
+  let patientB: string;
+  let tokenPatientA: string;
+  let tokenPatientB: string;
 
-  beforeEach(() => {
-    uploadIntentRepo = new InMemoryUploadIntentRepository();
-    docRepo = new InMemoryDocumentRepository();
-    jobRepo = new InMemoryExtractionJobRepository();
-    prescriptionRepo = new InMemoryPrescriptionRepository(jobRepo, docRepo);
-    timelineRepo = new InMemoryTimelineRepository(prescriptionRepo, docRepo);
-    storageProvider = new MemoryStorageProvider(uploadIntentRepo);
-    documentService = new DocumentService(storageProvider, docRepo);
-    jobQueue = new ExtractionJobQueue(new MockPrescriptionExtractionProvider(), documentService, jobRepo);
-    prescriptionService = new PrescriptionService(prescriptionRepo);
-    timelineService = new TimelineService(timelineRepo, documentService);
-
-    app = createApp({
-      storageProvider,
-      documentService,
-      jobQueue,
-      prescriptionService,
-      timelineService,
-      docRepo,
-      jobRepo,
-      prescriptionRepo,
-      uploadIntentRepo,
-      timelineRepo,
-    });
+  beforeEach(async () => {
+    A = await createPatient();
+    B = await createPatient();
+    patientA = A.patientProfileId;
+    patientB = B.patientProfileId;
+    tokenPatientA = A.token.slice('Bearer '.length);
+    tokenPatientB = B.token.slice('Bearer '.length);
+    storageProvider = new MemoryStorageProvider();
+    app = createApp({ storageProvider });
   });
 
   // Helper to create and confirm a prescription for testing
-  async function seedConfirmedPrescription(options: {
+  function seedConfirmedPrescription(options: {
     patientProfileId: string;
     prescriptionDate: string;
     dateIsUncertain?: boolean;
@@ -75,6 +49,7 @@ describe('Phase 3: Medical Timeline API & Clinical Integrity', () => {
     fileContent?: string;
     filename?: string;
   }) {
+    return asPatient(options.patientProfileId, async () => {
     const docUuid = crypto.randomUUID();
     const storageKey = `documents/${options.patientProfileId}/${docUuid}`;
     const filename = options.filename || 'rx_scan.pdf';
@@ -118,7 +93,7 @@ describe('Phase 3: Medical Timeline API & Clinical Integrity', () => {
         doctorName: options.doctorName,
         clinicHospitalName: options.clinicHospitalName,
         diagnosis: options.diagnosis,
-        confirmedByUserId: 'usr-1',
+        confirmedByUserId: (options.patientProfileId === patientA ? A : B).userId,
       },
       items: options.medicines.map((m) => ({
         nameAsWritten: m.nameAsWritten,
@@ -140,6 +115,7 @@ describe('Phase 3: Medical Timeline API & Clinical Integrity', () => {
       prescription: confirmationResult.prescription,
       timelineEvent: confirmationResult.timelineEvent,
     };
+    });
   }
 
   it('presents an empty timeline with 200 OK and totalCount: 0 when no events exist', async () => {
@@ -159,7 +135,7 @@ describe('Phase 3: Medical Timeline API & Clinical Integrity', () => {
 
   it('guarantees unreviewed AI extraction drafts NEVER enter the verified timeline', async () => {
     // 1. Create a document and a job that is still QUEUED / PROCESSING
-    const doc = await docRepo.create({
+    const doc = await asPatient(A, () => docRepo.create({
       id: crypto.randomUUID(),
       patientProfileId: patientA,
       storageKey: `documents/${patientA}/${crypto.randomUUID()}`,
@@ -168,14 +144,16 @@ describe('Phase 3: Medical Timeline API & Clinical Integrity', () => {
       fileSizeBytes: 2048,
       sha256Checksum: 'hash1',
       status: 'UPLOADED',
-    });
+    }));
 
-    await jobRepo.create({
-      patientProfileId: patientA,
-      documentId: doc.id,
-      idempotencyKey: 'idemp-unreviewed',
-      providerName: 'mock',
-    });
+    await asPatient(A, () =>
+      jobRepo.create({
+        patientProfileId: patientA,
+        documentId: doc.id,
+        idempotencyKey: 'idemp-unreviewed',
+        providerName: 'mock',
+      }),
+    );
 
     // Timeline must remain completely empty because no explicit patient confirmation occurred
     const res = await request(app)

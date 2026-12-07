@@ -4,7 +4,6 @@ import helmet from 'helmet';
 import { env } from './config/env.js';
 import { createAuthMiddleware, requireCompletedAccount } from './middleware/auth.js';
 import {
-  InMemoryPatientAccessRepository,
   PrismaPatientAccessRepository,
   requirePatientAccess,
   type PatientAccessRepository,
@@ -12,12 +11,11 @@ import {
 import { PhoneAuthService } from './modules/phone-auth/phone-auth-service.js';
 import { HealthProfileService, type IdentityFacts } from './modules/health-profile/service.js';
 import {
-  InMemoryHealthProfileStore,
   PrismaHealthProfileStore,
   type HealthProfileStore,
 } from './modules/health-profile/store.js';
 import { createHealthProfileRouter } from './modules/health-profile/routes.js';
-import { InMemoryPhoneAuthStore, type PhoneAuthStore } from './modules/phone-auth/store.js';
+import type { PhoneAuthStore } from './modules/phone-auth/phone-auth-store.js';
 import { PrismaPhoneAuthStore } from './modules/phone-auth/prisma-store.js';
 import {
   DisabledWhatsAppSender,
@@ -49,29 +47,13 @@ import { GeminiPrescriptionExtractionProvider, DEFAULT_GEMINI_MODEL } from './mo
 import { DocumentService } from './modules/documents/document-service.js';
 import { ExtractionJobQueue } from './modules/ai-extraction/job-queue.js';
 import { PrescriptionService } from './modules/prescriptions/prescription-service.js';
-import {
-  DocumentRepository,
-  ExtractionJobRepository,
-  PrescriptionRepository,
-  UploadIntentRepository,
-  PrismaDocumentRepository,
-  PrismaExtractionJobRepository,
-  PrismaPrescriptionRepository,
-  PrismaUploadIntentRepository,
-  InMemoryDocumentRepository,
-  InMemoryExtractionJobRepository,
-  InMemoryPrescriptionRepository,
-  InMemoryUploadIntentRepository,
-  TimelineRepository,
-  PrismaTimelineRepository,
-  InMemoryTimelineRepository,
-  MedicationRepository,
-  PrismaMedicationRepository,
-  InMemoryMedicationRepository,
-  PatientProfileRepository,
-  PrismaPatientProfileRepository,
-  InMemoryPatientProfileRepository,
-} from './modules/persistence/repositories.js';
+import { DocumentRepository, PrismaDocumentRepository } from './modules/documents/document-repository.js';
+import { UploadIntentRepository, PrismaUploadIntentRepository } from './modules/documents/upload-intent-repository.js';
+import { ExtractionJobRepository, PrismaExtractionJobRepository } from './modules/ai-extraction/extraction-job-repository.js';
+import { PrescriptionRepository, PrismaPrescriptionRepository } from './modules/prescriptions/prescription-repository.js';
+import { TimelineRepository, PrismaTimelineRepository } from './modules/timeline/timeline-repository.js';
+import { MedicationRepository, PrismaMedicationRepository } from './modules/medications/medication-repository.js';
+import { PatientProfileRepository, PrismaPatientProfileRepository } from './modules/auth/patient-profile-repository.js';
 import { createDocumentRouter } from './modules/documents/routes.js';
 import { createPrescriptionRouter } from './modules/prescriptions/routes.js';
 import { TimelineService } from './modules/timeline/timeline-service.js';
@@ -107,11 +89,11 @@ export interface AppOptions {
   timelineRepo?: TimelineRepository;
   medicationRepo?: MedicationRepository;
   patientProfileRepo?: PatientProfileRepository;
-  /** Phone sign-in (Phase 5). Tests pass a memory store and sender, or a whole service. */
+  /** Phone sign-in (Phase 5). Tests pass a sender or a whole service; the store is always Postgres. */
   phoneAuthService?: PhoneAuthService;
   phoneAuthStore?: PhoneAuthStore;
   whatsappSender?: WhatsAppSender;
-  /** The single access guard's store (Phase 6). Tests pass a memory one to grant or revoke. */
+  /** The single access guard's store (Phase 6). */
   patientAccessRepo?: PatientAccessRepository;
   /** S04 health profile and allergies (Phase 6). */
   healthProfileStore?: HealthProfileStore;
@@ -159,11 +141,10 @@ export const createApp = (options?: AppOptions): Express => {
     })
   );
 
-  const inMemoryStores = process.env.NODE_ENV === 'test' && !process.env.TEST_USE_POSTGRES;
   const phoneAuth =
     options?.phoneAuthService ??
     new PhoneAuthService({
-      store: options?.phoneAuthStore ?? (inMemoryStores ? new InMemoryPhoneAuthStore() : asSystem(new PrismaPhoneAuthStore(getPrismaClient()))),
+      store: options?.phoneAuthStore ?? asSystem(new PrismaPhoneAuthStore(getPrismaClient())),
       sender: options?.whatsappSender ?? whatsappSenderFromEnv(),
       hmacSecret: env.OTP_HMAC_SECRET,
       jwtSecret: env.JWT_SECRET,
@@ -212,38 +193,28 @@ export const createApp = (options?: AppOptions): Express => {
   // The single access guard every patient-data route goes through (Phase 6 task 2).
   const patientAccessRepo =
     options?.patientAccessRepo ??
-    (inMemoryStores
-      ? new InMemoryPatientAccessRepository(
-          // Memory mode: the mock sign-in maps user X to patient pat_X; phone sign-ins own their patient.
-          (userId, patientProfileId) => patientProfileId === `pat_${userId}` || phoneAuth.ownsPatient(userId, patientProfileId),
-        )
-      : asSystem(new PrismaPatientAccessRepository(getPrismaClient())));
+    asSystem(new PrismaPatientAccessRepository(getPrismaClient()));
   const patientGuard = [authMiddleware, requirePatientAccess(patientAccessRepo), requireCompletedAccount];
 
-  // Repositories initialization (PostgreSQL Prisma default in prod/dev, In-Memory test double in unit test mode)
-  const useInMemoryDb = process.env.NODE_ENV === 'test' && !process.env.TEST_USE_POSTGRES;
+  // Repositories: every environment, tests included, uses the Prisma (PostgreSQL) ones.
   const patientProfileRepo: PatientProfileRepository =
     options?.patientProfileRepo ??
-    (useInMemoryDb ? new InMemoryPatientProfileRepository() : new PrismaPatientProfileRepository());
+    new PrismaPatientProfileRepository();
   const docRepo =
     options?.docRepo ??
-    (useInMemoryDb ? new InMemoryDocumentRepository() : new PrismaDocumentRepository());
+    new PrismaDocumentRepository();
 
   const jobRepo =
     options?.jobRepo ??
-    (useInMemoryDb ? new InMemoryExtractionJobRepository() : new PrismaExtractionJobRepository());
+    new PrismaExtractionJobRepository();
 
   const prescriptionRepo =
     options?.prescriptionRepo ??
-    (useInMemoryDb
-      ? new InMemoryPrescriptionRepository(jobRepo, docRepo)
-      : new PrismaPrescriptionRepository());
+    new PrismaPrescriptionRepository();
 
   const uploadIntentRepo =
     options?.uploadIntentRepo ??
-    (useInMemoryDb
-      ? new InMemoryUploadIntentRepository()
-      : new PrismaUploadIntentRepository());
+    new PrismaUploadIntentRepository();
 
   // Storage initialization: S3StorageProvider by default; MemoryStorageProvider only when explicitly configured
   const useMemoryStorage =
@@ -291,28 +262,14 @@ export const createApp = (options?: AppOptions): Express => {
 
   const timelineRepo =
     options?.timelineRepo ??
-    (useInMemoryDb
-      ? new InMemoryTimelineRepository(
-          prescriptionRepo as InMemoryPrescriptionRepository,
-          docRepo as InMemoryDocumentRepository
-        )
-      : new PrismaTimelineRepository());
+    new PrismaTimelineRepository();
 
   const timelineService =
     options?.timelineService ?? new TimelineService(timelineRepo, documentService);
 
   const medicationRepo =
     options?.medicationRepo ??
-    (useInMemoryDb
-      ? new InMemoryMedicationRepository(
-          prescriptionRepo as InMemoryPrescriptionRepository,
-          docRepo as InMemoryDocumentRepository
-        )
-      : new PrismaMedicationRepository());
-
-  if (useInMemoryDb && prescriptionRepo instanceof InMemoryPrescriptionRepository) {
-    prescriptionRepo.setMedicationRepository(medicationRepo as InMemoryMedicationRepository);
-  }
+    new PrismaMedicationRepository();
 
   const medicationService =
     options?.medicationService ?? new MedicationService(medicationRepo, documentService);
@@ -356,7 +313,7 @@ export const createApp = (options?: AppOptions): Express => {
 
   // S04 health profile and allergies (Phase 6 tasks 5 and 6), behind the access guard.
   const healthProfileService = new HealthProfileService(
-    options?.healthProfileStore ?? (useInMemoryDb ? new InMemoryHealthProfileStore() : new PrismaHealthProfileStore(getPrismaClient())),
+    options?.healthProfileStore ?? new PrismaHealthProfileStore(getPrismaClient()),
     async (userId, patientProfileId): Promise<IdentityFacts> => {
       const phone = await phoneAuth.accountSummary(userId);
       if (phone) {

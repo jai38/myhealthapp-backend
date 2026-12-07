@@ -152,7 +152,8 @@ export class MockAuthProviderAdapter implements AuthProviderAdapter {
     }
     if (token.startsWith('mock-access-jwt-')) {
       const userId = token.replace('mock-access-jwt-', '').replace('refreshed-', '');
-      return { userId, email: `patient-${userId}@example.com`, patientProfileId: `pat_${userId}` };
+      // No patient id: the sign-in middleware looks the profile up from the user, as it does for any account.
+      return { userId, email: `patient-${userId}@example.com` };
     }
     try {
       const decoded = jwt.verify(token, env.JWT_SECRET, { algorithms: ['HS256'] }) as {

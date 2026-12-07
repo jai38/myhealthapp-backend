@@ -1,7 +1,7 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { MedicationService, ACTION_TIME_SKEW_MS } from './medication-service.js';
-import { MedicationStatusType, SKIP_REASONS } from '../persistence/repositories.js';
+import { MedicationStatusType, SKIP_REASONS } from './medication-repository.js';
 import { fieldErrors } from '../../middleware/validation.js';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

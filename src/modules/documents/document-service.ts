@@ -8,7 +8,7 @@ import {
   DocumentRepository,
   DocumentRecord,
   DocumentStatus,
-} from '../persistence/repositories.js';
+} from './document-repository.js';
 
 export { DocumentRecord, DocumentStatus };
 

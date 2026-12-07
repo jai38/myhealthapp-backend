@@ -13,18 +13,10 @@ import request from 'supertest';
 import { createApp } from '../../src/app.js';
 import { DatabaseAuthProviderAdapter } from '../../src/modules/auth/auth-adapter.js';
 import { MemoryEmailSender } from '../../src/modules/auth/email-service.js';
-import { createFakePrisma } from './fake-prisma.js';
-import {
-  API,
-  TOKEN_A,
-  TOKEN_B,
-  PLANTED,
-  buildWorld,
-  seedPatientA,
-  reviewBody,
-  uploadDocument,
-  PATIENT_A,
-} from './helpers.js';
+import { getPrismaClient } from '../../src/modules/persistence/database.js';
+import { asSystem } from '../../src/modules/persistence/patient-context.js';
+import { sys, useDb } from '../support/db.js';
+import { API, PLANTED, buildWorld, seedPatientA, reviewBody, uploadDocument } from './helpers.js';
 
 const PLANTED_NAME = 'Plantedperson Wobblesworth';
 const PLANTED_EMAIL = 'planted.person.wobblesworth@example.com';
@@ -61,38 +53,40 @@ const leaks = (lines: string[]) =>
   lines.flatMap((l) => ALL_PLANTED.filter((p) => l.includes(p)).map((p) => `${p} in ${l.slice(0, 120)}`));
 
 describe('Invariant: no health data in logs', () => {
+  useDb();
+
   it('a full patient journey, including failures, writes none of the planted strings', async () => {
     const cap = startCapture();
     let sawOutput = false;
     try {
-      const w = buildWorld();
+      const w = await buildWorld();
       const a = await seedPatientA(w); // planted drug, doctor, diagnosis, clinic, instructions, filename
 
       // Dose notes and manual medication with planted text
-      await request(w.app).post(`${API}/medications/doses/${a.doseId}/action`).set('Authorization', TOKEN_A)
+      await request(w.app).post(`${API}/medications/doses/${a.doseId}/action`).set('Authorization', w.A.token)
         .send({ action: 'TAKEN', notes: PLANTED.note });
-      await request(w.app).post(`${API}/medications`).set('Authorization', TOKEN_A)
+      await request(w.app).post(`${API}/medications`).set('Authorization', w.A.token)
         .send({ nameAsWritten: 'Manual-Planted-Med', notes: PLANTED.note, prescribedInstructions: PLANTED.instructions });
-      await request(w.app).post(`${API}/medications/${a.manualMedicationId}/discontinue`).set('Authorization', TOKEN_A)
+      await request(w.app).post(`${API}/medications/${a.manualMedicationId}/discontinue`).set('Authorization', w.A.token)
         .send({ reason: PLANTED.note });
 
       // Failure paths with planted text in the payload
-      await request(w.app).post(`${API}/prescriptions/${a.jobId}/confirm`).set('Authorization', TOKEN_A).send(reviewBody());
-      await request(w.app).post(`${API}/prescriptions/${a.jobId}/confirm`).set('Authorization', TOKEN_B).send(reviewBody());
-      await request(w.app).post(`${API}/prescriptions/${a.queuedJobId}/confirm`).set('Authorization', TOKEN_A)
+      await request(w.app).post(`${API}/prescriptions/${a.jobId}/confirm`).set('Authorization', w.A.token).send(reviewBody());
+      await request(w.app).post(`${API}/prescriptions/${a.jobId}/confirm`).set('Authorization', w.B.token).send(reviewBody());
+      await request(w.app).post(`${API}/prescriptions/${a.queuedJobId}/confirm`).set('Authorization', w.A.token)
         .send({ medicines: [{ name_as_written: PLANTED.drug, dosage_form: 'NOT_A_FORM' }] });
-      await request(w.app).post(`${API}/medications/doses/${a.doseId}/action`).set('Authorization', TOKEN_A)
+      await request(w.app).post(`${API}/medications/doses/${a.doseId}/action`).set('Authorization', w.A.token)
         .send({ action: 'BOGUS', notes: PLANTED.note });
-      await request(w.app).post(`${API}/documents/confirm-upload`).set('Authorization', TOKEN_B)
-        .send({ storageKey: `documents/${PATIENT_A}/${PLANTED.filename}` });
-      await request(w.app).get(`${API}/timeline?search=${encodeURIComponent(PLANTED.drug)}&limit=9999`).set('Authorization', TOKEN_A);
-      await uploadDocument(w, TOKEN_A, PATIENT_A, PLANTED.filename);
+      await request(w.app).post(`${API}/documents/confirm-upload`).set('Authorization', w.B.token)
+        .send({ storageKey: `documents/${w.A.patientProfileId}/${PLANTED.filename}` });
+      await request(w.app).get(`${API}/timeline?search=${encodeURIComponent(PLANTED.drug)}&limit=9999`).set('Authorization', w.A.token);
+      await uploadDocument(w, w.A, PLANTED.filename);
 
       // A forced 500 whose error message contains PHI must still not be logged.
       const throwing = createApp({
         timelineService: { getTimeline: async () => { throw new Error(`boom ${PLANTED.drug} ${PLANTED.diagnosis}`); } } as any,
       });
-      await request(throwing).get(`${API}/timeline`).set('Authorization', TOKEN_A);
+      await request(throwing).get(`${API}/timeline`).set('Authorization', w.A.token);
 
       sawOutput = true;
     } finally {
@@ -104,9 +98,8 @@ describe('Invariant: no health data in logs', () => {
 
   it('auth flows (signup, verify, login, reset, delete) log no email, name or token', async () => {
     const cap = startCapture();
-    const fake = createFakePrisma();
     const sender = new MemoryEmailSender();
-    const adapter = new DatabaseAuthProviderAdapter(fake.client, sender);
+    const adapter = asSystem(new DatabaseAuthProviderAdapter(getPrismaClient(), sender));
     const app = createApp({ authAdapter: adapter });
     const tokens: string[] = [];
     try {
@@ -134,10 +127,11 @@ describe('Invariant: no health data in logs', () => {
 });
 
 describe('Invariant: audit records hold IDs and action codes only', () => {
+  useDb();
+
   it('audit rows written by real auth flows contain only the allowed columns and no planted text', async () => {
-    const fake = createFakePrisma();
     const sender = new MemoryEmailSender();
-    const app = createApp({ authAdapter: new DatabaseAuthProviderAdapter(fake.client, sender) });
+    const app = createApp({ authAdapter: asSystem(new DatabaseAuthProviderAdapter(getPrismaClient(), sender)) });
 
     await request(app).post(`${API}/auth/signup`).send({ email: PLANTED_EMAIL, password: PASSWORD, fullName: PLANTED_NAME });
     const ver = [...sender.outbox].reverse().find((m) => m.kind === 'verification')!.token;
@@ -149,7 +143,7 @@ describe('Invariant: audit records hold IDs and action codes only', () => {
     await request(app).post(`${API}/auth/refresh`).send({ refreshToken: login.body.data.session.refreshToken });
     await request(app).delete(`${API}/auth/account`).set('Authorization', `Bearer ${login.body.data.session.accessToken}`);
 
-    const rows = fake.tables.auditEvent;
+    const rows = await sys(() => getPrismaClient().auditEvent.findMany());
     expect(rows.length).toBeGreaterThanOrEqual(4);
     const allowed = new Set(['id', 'userId', 'action', 'resourceType', 'resourceId', 'createdAt']);
     for (const row of rows) {

@@ -12,7 +12,7 @@ Node 22, Express 4, TypeScript strict, Prisma 5, PostgreSQL. ESM with `.js` impo
 npm ci
 npx prisma generate
 npm run typecheck
-npm test                 # the Docker integration suite skips without containers
+npm test                 # needs Postgres (docker compose up -d postgres); runs as the non-bypass role rls_test. The MinIO suite skips without MinIO
 docker compose up -d     # local Postgres on 5433, MinIO on 9000/9001
 npm run dev              # port 4000
 npm run seed:dev -- --target dev --reset   # synthetic dev data; refuses prod

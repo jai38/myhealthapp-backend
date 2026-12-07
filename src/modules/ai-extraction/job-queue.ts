@@ -10,7 +10,7 @@ import {
   ExtractionJobRepository,
   ExtractionJobRecord,
   JobStatus,
-} from '../persistence/repositories.js';
+} from './extraction-job-repository.js';
 
 export { ExtractionJobRecord, JobStatus };
 

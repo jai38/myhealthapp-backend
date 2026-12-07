@@ -13,7 +13,7 @@ import {
   type ProfileUpdate,
   type ProfileView,
   type RefreshRow,
-} from './store.js';
+} from './phone-auth-store.js';
 import { runTransaction } from '../persistence/database.js';
 
 const FINAL_DELIVERY: OtpDelivery[] = ['DELIVERED', 'WHATSAPP_UNAVAILABLE', 'FAILED'];

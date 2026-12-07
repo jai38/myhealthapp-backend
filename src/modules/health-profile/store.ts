@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import type { AllergyCategory } from './allergens.js';
 import type { HeightUnit, WeightUnit } from './units.js';
@@ -45,52 +44,6 @@ export interface HealthProfileStore {
   updateAllergy(patientProfileId: string, id: string, patch: Partial<AllergyInput>): Promise<AllergyRow | null>;
   /** Sets deletedAt; the row and its values stay as history. False when not this patient's or already deleted. */
   softDeleteAllergy(patientProfileId: string, id: string, now: Date): Promise<boolean>;
-}
-
-const EMPTY: HealthProfileRow = { heightCm: null, heightUnit: null, weightKg: null, weightUnit: null, bloodGroup: null, allergyStatus: null };
-
-export class InMemoryHealthProfileStore implements HealthProfileStore {
-  readonly profiles = new Map<string, HealthProfileRow>();
-  readonly allergies = new Map<string, AllergyRow>();
-
-  async getProfile(pid: string) {
-    const p = this.profiles.get(pid);
-    return p ? { ...p } : null;
-  }
-
-  async upsertProfile(pid: string, patch: Partial<HealthProfileRow>) {
-    const next = { ...(this.profiles.get(pid) ?? EMPTY), ...patch };
-    this.profiles.set(pid, next);
-    return { ...next };
-  }
-
-  async listActiveAllergies(pid: string) {
-    return [...this.allergies.values()]
-      .filter((a) => a.patientProfileId === pid && !a.deletedAt)
-      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
-      .map((a) => ({ ...a }));
-  }
-
-  async createAllergy(pid: string, input: AllergyInput) {
-    const now = new Date();
-    const row: AllergyRow = { ...input, id: crypto.randomUUID(), patientProfileId: pid, createdAt: now, updatedAt: now, deletedAt: null };
-    this.allergies.set(row.id, row);
-    return { ...row };
-  }
-
-  async updateAllergy(pid: string, id: string, patch: Partial<AllergyInput>) {
-    const a = this.allergies.get(id);
-    if (!a || a.patientProfileId !== pid || a.deletedAt) return null;
-    Object.assign(a, patch, { updatedAt: new Date() });
-    return { ...a };
-  }
-
-  async softDeleteAllergy(pid: string, id: string, now: Date) {
-    const a = this.allergies.get(id);
-    if (!a || a.patientProfileId !== pid || a.deletedAt) return false;
-    a.deletedAt = now;
-    return true;
-  }
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

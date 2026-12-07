@@ -6,22 +6,28 @@ import path from 'node:path';
 import type { Express } from 'express';
 import { createApp } from '../src/app.js';
 import { env } from '../src/config/env.js';
-import { InMemoryHealthProfileStore } from '../src/modules/health-profile/store.js';
 import { PhoneAuthService } from '../src/modules/phone-auth/phone-auth-service.js';
-import { InMemoryPhoneAuthStore } from '../src/modules/phone-auth/store.js';
+import { PrismaPhoneAuthStore } from '../src/modules/phone-auth/prisma-store.js';
+import { getPrismaClient } from '../src/modules/persistence/database.js';
+import { asSystem } from '../src/modules/persistence/patient-context.js';
+import { createPatient, sys, useDb, type TestPatient } from './support/db.js';
 import { MemoryWhatsAppSender } from '../src/modules/phone-auth/whatsapp-sender.js';
 import { toCentimetres, toKilograms } from '../src/modules/health-profile/units.js';
 
 const API = '/api/v1';
-const A = 'Bearer mock-access-jwt-userA';
-const B = 'Bearer mock-access-jwt-userB';
+let A: string;
+let B: string;
 
 describe('Phase 6: health profile and allergies (tasks 5 and 6)', () => {
+  useDb();
   let app: Express;
-  let store: InMemoryHealthProfileStore;
-  beforeEach(() => {
-    store = new InMemoryHealthProfileStore();
-    app = createApp({ healthProfileStore: store });
+  let patientA: TestPatient;
+  beforeEach(async () => {
+    // Mock email-style accounts with no name given: signup stores the placeholder until S03.
+    patientA = await createPatient({ fullName: 'Patient Profile', emailAccount: true });
+    A = patientA.token;
+    B = (await createPatient({ fullName: 'Patient Profile', emailAccount: true })).token;
+    app = createApp();
   });
 
   const get = (token = A) => request(app).get(`${API}/patient/health-profile`).set('Authorization', token);
@@ -43,7 +49,7 @@ describe('Phase 6: health profile and allergies (tasks 5 and 6)', () => {
       expect(res.status).toBe(200);
       expect(res.body.data).toMatchObject({ heightCm: 162.56, heightUnit: 'in', heightValue: 64, weightUnit: 'lb', weightValue: 130 });
       // Stored exactly in decimal: 130 × 0.45359237 = 58.9670081, with no floating-point drift.
-      const stored = store.profiles.get('pat_userA')!;
+      const stored = (await sys(() => getPrismaClient().healthProfile.findUnique({ where: { patientProfileId: patientA.patientProfileId } })))!;
       expect(stored.heightCm!.toString()).toBe('162.56');
       expect(stored.weightKg!.toString()).toBe('58.9670081');
     });
@@ -78,7 +84,7 @@ describe('Phase 6: health profile and allergies (tasks 5 and 6)', () => {
       expect((await put({ weight: { value: 58.25, unit: 'kg' } })).status).toBe(400);
       expect((await put({ height: { value: 160, unit: 'ft' } })).status).toBe(400);
       expect((await put({ bloodGroup: 'Z_POS' })).status).toBe(400);
-      expect((await put({ patientProfileId: 'pat_userB' })).status).toBe(400);
+      expect((await put({ patientProfileId: crypto.randomUUID() })).status).toBe(400);
     });
 
     it('"I don\'t know" blood group counts as answered, never guessed', async () => {
@@ -104,8 +110,8 @@ describe('Phase 6: health profile and allergies (tasks 5 and 6)', () => {
 
     it('a phone account after S03 has the 4 S03 items done', async () => {
       const sender = new MemoryWhatsAppSender();
-      const phoneAuth = new PhoneAuthService({ store: new InMemoryPhoneAuthStore(), sender, hmacSecret: env.OTP_HMAC_SECRET, jwtSecret: env.JWT_SECRET, dailyCap: 10 });
-      const phoneApp = createApp({ phoneAuthService: phoneAuth, healthProfileStore: new InMemoryHealthProfileStore() });
+      const phoneAuth = new PhoneAuthService({ store: asSystem(new PrismaPhoneAuthStore(getPrismaClient())), sender, hmacSecret: env.OTP_HMAC_SECRET, jwtSecret: env.JWT_SECRET, dailyCap: 10 });
+      const phoneApp = createApp({ phoneAuthService: phoneAuth });
       const r = await request(phoneApp).post(`${API}/auth/otp/request`).send({ phone: '9876500001', installId: crypto.randomUUID(), termsVersion: 't' });
       const v = await request(phoneApp).post(`${API}/auth/otp/verify`).send({ requestId: r.body.data.requestId, code: sender.lastCodeFor('+919876500001'), device: { installId: crypto.randomUUID(), name: 'p', platform: 'android' } });
       const token = `Bearer ${v.body.data.accessToken}`;
@@ -165,7 +171,7 @@ describe('Phase 6: health profile and allergies (tasks 5 and 6)', () => {
       const del = await request(app).delete(`${API}/patient/allergies/${id}`).set('Authorization', A);
       expect(del.status).toBe(204);
       expect((await get()).body.data.allergies).toEqual([]);
-      const kept = store.allergies.get(id)!;
+      const kept = (await sys(() => getPrismaClient().allergy.findUnique({ where: { id } })))!;
       expect(kept.deletedAt).toBeInstanceOf(Date);
       expect(kept.allergenAsTyped).toBe('Latex');
       expect((await request(app).delete(`${API}/patient/allergies/${id}`).set('Authorization', A)).status).toBe(404);

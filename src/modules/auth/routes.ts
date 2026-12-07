@@ -2,7 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { AuthError, AuthProviderAdapter } from './auth-adapter.js';
 import { fieldErrors } from '../../middleware/validation.js';
-import type { PatientProfileRepository } from '../persistence/repositories.js';
+import type { PatientProfileRepository } from './patient-profile-repository.js';
 import type { PhoneAuthService } from '../phone-auth/phone-auth-service.js';
 
 // bcrypt only uses the first 72 bytes, so longer passwords would be silently truncated.
