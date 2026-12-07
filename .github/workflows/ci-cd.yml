@@ -92,5 +92,18 @@ jobs:
           npx vitest run test/rls.postgres.test.ts --reporter=json --outputFile=rls.json > /dev/null
           node -e "const r=require('./rls.json'); if (r.numPassedTests < 8 || r.numPendingTests > 0) { console.error('RLS suite did not run'); process.exit(1); }"
 
+      # Plan v2 B10: the dev seed had no CI coverage, so a Phase 6 dev deploy failed at the seed step
+      # with no known cause. Migrate a fresh database, seed it as a non-superuser, non-bypass role that
+      # owns the tables (as the API's role does), log the role, and fail unless every main table has rows.
+      - name: Dev seed on Postgres as a non-bypass role
+        env:
+          SEED_ADMIN_URL: postgresql://healthuser:healthpassword@localhost:5433/seed_test
+          STORAGE_ENDPOINT: http://localhost:9000
+          STORAGE_BUCKET: myhealthapp-documents
+        run: |
+          PGPASSWORD=healthpassword psql -h localhost -p 5433 -U healthuser -d myhealthapp_dev -c 'DROP DATABASE IF EXISTS seed_test' -c 'CREATE DATABASE seed_test'
+          DATABASE_URL="$SEED_ADMIN_URL" npx prisma migrate deploy
+          ADMIN_URL="$SEED_ADMIN_URL" bash scripts/ci-seed-check.sh
+
       - name: Verify Production Build
         run: npm run build

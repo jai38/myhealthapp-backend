@@ -10,7 +10,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import crypto from 'node:crypto';
 import { PrismaClient } from '@prisma/client';
 import { withRowLevelSecurity, runTransaction } from '../src/modules/persistence/database.js';
-import { runAsPatient } from '../src/modules/persistence/patient-context.js';
+import { runAsPatient, runAsSystem } from '../src/modules/persistence/patient-context.js';
 
 const ADMIN_URL = process.env.TEST_RLS_DATABASE_URL;
 const ROLE = 'ayoreni_rls_test_app';
@@ -135,8 +135,14 @@ describe.skipIf(!ADMIN_URL)('row-level security on Postgres', () => {
     expect(rows.filter((r) => !r.rls || !r.forced).map((r) => r.table)).toEqual([]);
   });
 
-  it('system code (no patient request) sees both, as sign-in and background jobs need', async () => {
-    const meds = await app.medication.findMany({ where: { id: { in: [A.med, B.med] } } });
+  it('no context means no access: a query outside any scope reads nothing and writes nothing', async () => {
+    expect(await app.medication.findMany({ where: { id: { in: [A.med, B.med] } } })).toEqual([]);
+    expect(await app.patientProfile.findMany({ where: { id: { in: [A.patient, B.patient] } } })).toEqual([]);
+    await expect(app.medication.create({ data: { patientProfileId: A.patient, nameAsWritten: 'x', dosageForm: 'TABLET' } })).rejects.toThrow();
+  });
+
+  it('runAsSystem sees every patient, as sign-in and background jobs need', async () => {
+    const meds = await runAsSystem(async () => await app.medication.findMany({ where: { id: { in: [A.med, B.med] } } }));
     expect(meds.map((m) => m.id).sort()).toEqual([A.med, B.med].sort());
   });
 });

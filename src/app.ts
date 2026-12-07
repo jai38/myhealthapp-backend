@@ -87,6 +87,7 @@ import {
 } from './modules/auth/auth-adapter.js';
 import { createAuthRouter } from './modules/auth/routes.js';
 import { getPrismaClient } from './modules/persistence/database.js';
+import { asSystem, runAsSystem } from './modules/persistence/patient-context.js';
 
 export interface AppOptions {
   /** Overrides the env-derived app-status values (tests). */
@@ -165,7 +166,7 @@ export const createApp = (options?: AppOptions): Express => {
   const phoneAuth =
     options?.phoneAuthService ??
     new PhoneAuthService({
-      store: options?.phoneAuthStore ?? (inMemoryStores ? new InMemoryPhoneAuthStore() : new PrismaPhoneAuthStore(getPrismaClient())),
+      store: options?.phoneAuthStore ?? (inMemoryStores ? new InMemoryPhoneAuthStore() : asSystem(new PrismaPhoneAuthStore(getPrismaClient()))),
       sender: options?.whatsappSender ?? whatsappSenderFromEnv(),
       hmacSecret: env.OTP_HMAC_SECRET,
       jwtSecret: env.JWT_SECRET,
@@ -206,7 +207,7 @@ export const createApp = (options?: AppOptions): Express => {
     // Tests always default to the mock adapter so a developer's local AUTH_PROVIDER can never
     // route a test run into a real database.
     (env.AUTH_PROVIDER === 'node-internal' && process.env.NODE_ENV !== 'test'
-      ? new DatabaseAuthProviderAdapter(getPrismaClient())
+      ? asSystem(new DatabaseAuthProviderAdapter(getPrismaClient()))
       : new MockAuthProviderAdapter());
 
   const authMiddleware = createAuthMiddleware(authAdapter, (token) => phoneAuth.verifyAccessToken(token));
@@ -219,7 +220,7 @@ export const createApp = (options?: AppOptions): Express => {
           // Memory mode: the mock sign-in maps user X to patient pat_X; phone sign-ins own their patient.
           (userId, patientProfileId) => patientProfileId === `pat_${userId}` || phoneAuth.ownsPatient(userId, patientProfileId),
         )
-      : new PrismaPatientAccessRepository(getPrismaClient()));
+      : asSystem(new PrismaPatientAccessRepository(getPrismaClient())));
   const patientGuard = [authMiddleware, requirePatientAccess(patientAccessRepo), requireCompletedAccount];
 
   // Foundation endpoint: Authenticated Patient Profile (derived server-side)
@@ -356,8 +357,9 @@ export const createApp = (options?: AppOptions): Express => {
   app.use(
     `${env.API_PREFIX}/auth`,
     createAuthRouter(authAdapter, authMiddleware, {
-      purgePatientData: (patientProfileId) => documentService.purgeByPatientProfile(patientProfileId),
-      patientProfileRepo,
+      // Account deletion and the account summary run behind the sign-in token only, with no patient scope.
+      purgePatientData: (patientProfileId) => runAsSystem(() => documentService.purgeByPatientProfile(patientProfileId)),
+      patientProfileRepo: asSystem(patientProfileRepo),
       phoneAuth,
     })
   );
