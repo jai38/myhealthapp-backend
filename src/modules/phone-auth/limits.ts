@@ -19,6 +19,17 @@ export const PHONE_AUTH_LIMITS = {
   numberDayWindowSeconds: 24 * 60 * 60,
   maxCodesPerInstallPerHour: 10,
   maxCodesPerIpPerHour: 20,
+
+  // SMS is the paid backup, so it has its own, stricter limits on top of the ones above (which count
+  // codes on both channels, so switching channel never gives extra tries).
+  /** SMS codes per number in any 10 minutes. */
+  maxSmsPerNumber: 2,
+  /** SMS codes per number in any 24 hours. */
+  maxSmsPerNumberPerDay: 4,
+  maxSmsPerInstallPerHour: 3,
+  maxSmsPerIpPerHour: 6,
+  /** The WhatsApp attempt that unlocks SMS must be this recent (the current flow), from the same install. */
+  smsAfterWhatsAppWindowSeconds: 10 * 60,
   /** Request rows (with the number) are deleted this long after they were made. */
   requestRetentionSeconds: 24 * 60 * 60,
 

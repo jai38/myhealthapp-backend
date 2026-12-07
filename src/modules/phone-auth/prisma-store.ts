@@ -6,7 +6,9 @@ import {
   type ConsentKind,
   type CountKey,
   type DeviceRow,
+  type OtpChannel,
   type OtpDelivery,
+  type OtpPurpose,
   type OtpRequestRow,
   type PhoneAuthStore,
   type PhoneUserRow,
@@ -76,18 +78,25 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
     });
   }
 
-  async countOtpRequests(key: CountKey, since: Date): Promise<number> {
-    const where = key === 'all' ? { createdAt: { gte: since } } : { ...key, createdAt: { gte: since } };
-    return this.prisma.otpRequest.count({ where });
+  async countOtpRequests(key: CountKey, since: Date, channel?: OtpChannel): Promise<number> {
+    const base = key === 'all' ? { createdAt: { gte: since } } : { ...key, createdAt: { gte: since } };
+    return this.prisma.otpRequest.count({ where: channel ? { ...base, channel } : base });
   }
 
-  async otpRequestTimes(phoneHmac: string, since: Date): Promise<Date[]> {
+  async otpRequestTimes(phoneHmac: string, since: Date, channel?: OtpChannel): Promise<Date[]> {
     const rows = await this.prisma.otpRequest.findMany({
-      where: { phoneHmac, createdAt: { gte: since } },
+      where: { phoneHmac, createdAt: { gte: since }, ...(channel ? { channel } : {}) },
       select: { createdAt: true },
       orderBy: { createdAt: 'asc' },
     });
     return rows.map((r) => r.createdAt);
+  }
+
+  async hasWhatsAppAttempt(phoneHmac: string, installIdHmac: string, purpose: OtpPurpose, since: Date): Promise<boolean> {
+    const n = await this.prisma.otpRequest.count({
+      where: { phoneHmac, installIdHmac, purpose, channel: 'WHATSAPP', createdAt: { gte: since } },
+    });
+    return n > 0;
   }
 
   async getOtpRequest(id: string): Promise<OtpRequestRow | null> {

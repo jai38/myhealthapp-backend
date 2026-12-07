@@ -23,6 +23,8 @@ import {
   MetaCloudWhatsAppSender,
   type WhatsAppSender,
 } from './modules/phone-auth/whatsapp-sender.js';
+import { DisabledSmsSender, MemorySmsSender, ProviderSmsSender, type SmsSender } from './modules/phone-auth/sms-sender.js';
+import { parseCountryList } from './modules/phone-auth/phone.js';
 import {
   createPhoneAccountRouter,
   createPhoneAuthRouter,
@@ -93,10 +95,25 @@ export interface AppOptions {
   phoneAuthService?: PhoneAuthService;
   phoneAuthStore?: PhoneAuthStore;
   whatsappSender?: WhatsAppSender;
+  smsSender?: SmsSender;
   /** The single access guard's store (Phase 6). */
   patientAccessRepo?: PatientAccessRepository;
   /** S04 health profile and allergies (Phase 6). */
   healthProfileStore?: HealthProfileStore;
+}
+
+function smsSenderFromEnv(): SmsSender {
+  const provider = env.SMS_PROVIDER;
+  if (provider === 'disabled') return new DisabledSmsSender();
+  if (provider === 'memory') return new MemorySmsSender();
+  return new ProviderSmsSender({
+    provider,
+    senderId: env.SMS_SENDER_ID,
+    dltEntityId: env.SMS_DLT_ENTITY_ID,
+    dltTemplateId: env.SMS_DLT_TEMPLATE_ID,
+    apiKey: env.SMS_PROVIDER_API_KEY,
+    apiSecret: env.SMS_PROVIDER_API_SECRET,
+  });
 }
 
 function whatsappSenderFromEnv(): WhatsAppSender {
@@ -146,6 +163,10 @@ export const createApp = (options?: AppOptions): Express => {
     new PhoneAuthService({
       store: options?.phoneAuthStore ?? asSystem(new PrismaPhoneAuthStore(getPrismaClient())),
       sender: options?.whatsappSender ?? whatsappSenderFromEnv(),
+      smsSender: options?.smsSender ?? smsSenderFromEnv(),
+      allowedCountries: parseCountryList(env.OTP_ALLOWED_COUNTRIES),
+      smsCountries: parseCountryList(env.SMS_ENABLED_COUNTRIES),
+      smsDailyCap: env.SMS_DAILY_CAP,
       hmacSecret: env.OTP_HMAC_SECRET,
       jwtSecret: env.JWT_SECRET,
       dailyCap: env.OTP_DAILY_CAP,

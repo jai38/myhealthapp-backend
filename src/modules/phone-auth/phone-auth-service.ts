@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import { PHONE_AUTH_LIMITS as L } from './limits.js';
-import { normalizeIndianMobile } from './phone.js';
+import { countryOf, parsePhone } from './phone.js';
 import {
   KeyedHasher,
   generateOtpCode,
@@ -10,8 +10,9 @@ import {
   randomToken,
   sha256Hex,
 } from './keyed-hash.js';
-import type { PhoneAuthStore, OtpDelivery, PhoneUserRow, DeviceRow } from './phone-auth-store.js';
+import type { PhoneAuthStore, OtpChannel, OtpDelivery, OtpPurpose, PhoneUserRow, DeviceRow } from './phone-auth-store.js';
 import { WhatsAppSendError, type WhatsAppSender } from './whatsapp-sender.js';
+import { DisabledSmsSender, type SmsSender } from './sms-sender.js';
 
 /**
  * Phone sign-in with WhatsApp codes (Phase 5 tasks 7-9).
@@ -25,6 +26,9 @@ import { WhatsAppSendError, type WhatsAppSender } from './whatsapp-sender.js';
  *   until support confirms the person.
  * - Nothing here logs. The only output is a count metric with no number, code or name in it.
  */
+
+const DISABLED_SMS = new DisabledSmsSender();
+const DEFAULT_SMS_DAILY_CAP = 500;
 
 export type DevicePlatform = 'ios' | 'android' | 'web' | 'other';
 
@@ -43,13 +47,19 @@ export interface SessionTokens {
 }
 
 export type RequestCodeResult =
-  | { ok: true; requestId: string }
+  | { ok: true; requestId: string; channel: OtpChannel; smsAvailable: boolean }
   | { ok: false; error: 'INVALID_PHONE' }
+  /** A valid number in a country we don't serve yet. */
+  | { ok: false; error: 'UNSUPPORTED_COUNTRY' }
   | { ok: false; error: 'OTP_UNAVAILABLE' }
+  /** WhatsApp said at once that the number has no WhatsApp. The request counts, and SMS may now be asked for. */
+  | { ok: false; error: 'WHATSAPP_UNAVAILABLE'; smsAvailable: boolean }
+  /** SMS asked for while it is off for the country, over the daily SMS cap, or before WhatsApp was tried. */
+  | { ok: false; error: 'SMS_UNAVAILABLE' }
   | {
       ok: false;
       error: 'RATE_LIMITED';
-      reason: 'RESEND_TOO_SOON' | 'TOO_MANY_CODES' | 'NUMBER_LOCKED' | 'DAILY_LIMIT';
+      reason: 'RESEND_TOO_SOON' | 'TOO_MANY_CODES' | 'TOO_MANY_SMS' | 'NUMBER_LOCKED' | 'DAILY_LIMIT';
       retryAfterSeconds: number;
     };
 
@@ -87,6 +97,14 @@ export interface VerifiedPhoneToken {
 export interface PhoneAuthOptions {
   store: PhoneAuthStore;
   sender: WhatsAppSender;
+  /** The SMS backup (S01/S02 v1.2). Defaults to off. */
+  smsSender?: SmsSender;
+  /** ISO country codes whose numbers may sign in. Defaults to India only. */
+  allowedCountries?: string[];
+  /** ISO country codes where SMS is switched on (per-country switch). Defaults to none. */
+  smsCountries?: string[];
+  /** SMS codes across the whole service per UTC day; above it SMS is no longer offered. */
+  smsDailyCap?: number;
   hmacSecret: string;
   jwtSecret: string;
   dailyCap: number;
@@ -94,7 +112,10 @@ export interface PhoneAuthOptions {
   fixedCode?: string;
   testNumbers?: string[];
   /** Counts only, never a number, code or name. Defaults to nothing. */
-  metric?: (name: 'OtpCodesSent' | 'OtpDailyCapReached' | 'OtpSendFailed', value: number) => void;
+  metric?: (
+    name: 'OtpCodesSent' | 'OtpDailyCapReached' | 'OtpSendFailed' | 'OtpSmsSent' | 'OtpSmsSendFailed' | 'OtpSmsCapReached',
+    value: number,
+  ) => void;
   clock?: () => Date;
 }
 
@@ -113,26 +134,64 @@ export class PhoneAuthService {
     return this.opts.sender.enabled;
   }
 
+  private get allowedCountries(): string[] {
+    return this.opts.allowedCountries ?? ['IN'];
+  }
+
+  private get smsSender(): SmsSender {
+    return this.opts.smsSender ?? DISABLED_SMS;
+  }
+
+  /** The per-country SMS switch and a working sender (not the daily cap, which needs a count). */
+  private smsSwitchedOn(country: string | undefined): boolean {
+    return Boolean(country) && this.smsSender.enabled && (this.opts.smsCountries ?? []).includes(country!);
+  }
+
+  /** Whether SMS is on for this country right now: switched on, and today's SMS cap not reached. */
+  private async smsAvailableFor(country: string | undefined, now: Date): Promise<boolean> {
+    if (!this.smsSwitchedOn(country)) return false;
+    const dayStart = new Date(now);
+    dayStart.setUTCHours(0, 0, 0, 0);
+    return (await this.opts.store.countOtpRequests('all', dayStart, 'SMS')) < (this.opts.smsDailyCap ?? DEFAULT_SMS_DAILY_CAP);
+  }
+
   // -------------------------------------------------------------------------
   // POST /auth/otp/request
   // -------------------------------------------------------------------------
 
-  async requestCode(input: { phone: unknown; installId: string; ip: string; termsVersion: string }): Promise<RequestCodeResult> {
-    const phoneE164 = normalizeIndianMobile(input.phone);
-    if (!phoneE164) return { ok: false, error: 'INVALID_PHONE' };
-    return this.issueCode(phoneE164, input, { purpose: 'SIGN_IN', termsVersion: input.termsVersion, userId: null });
+  async requestCode(input: {
+    phone: unknown;
+    installId: string;
+    ip: string;
+    termsVersion: string;
+    channel?: OtpChannel;
+  }): Promise<RequestCodeResult> {
+    const parsed = parsePhone(input.phone, this.allowedCountries);
+    if (!parsed.ok) return { ok: false, error: parsed.error };
+    return this.issueCode(parsed.phone.e164, parsed.phone.country, input, {
+      purpose: 'SIGN_IN',
+      termsVersion: input.termsVersion,
+      userId: null,
+      channel: input.channel ?? 'WHATSAPP',
+    });
   }
 
   /**
    * Sends a code to a number, under every limit (by the number's keyed hash, install, IP, daily cap).
    * The number is never looked up here, so the reply is the same for known and unknown numbers.
+   *
+   * Limits count codes on both channels, so switching channel never gives extra tries. SMS adds its own,
+   * stricter limits, is refused unless WhatsApp was tried first for this number from this install, and
+   * only runs where the per-country SMS switch is on.
    */
   private async issueCode(
     phoneE164: string,
+    country: string,
     input: { installId: string; ip: string },
-    meta: { purpose: 'SIGN_IN' | 'PHONE_CHANGE'; termsVersion: string | null; userId: string | null },
+    meta: { purpose: OtpPurpose; termsVersion: string | null; userId: string | null; channel: OtpChannel },
   ): Promise<RequestCodeResult> {
-    if (!this.opts.sender.enabled) return { ok: false, error: 'OTP_UNAVAILABLE' };
+    const { channel } = meta;
+    if (channel === 'WHATSAPP' && !this.opts.sender.enabled) return { ok: false, error: 'OTP_UNAVAILABLE' };
 
     const now = this.now();
     const { store } = this.opts;
@@ -142,7 +201,18 @@ export class PhoneAuthService {
     const installIdHmac = this.hasher.hash('install', input.installId);
     const ipHmac = this.hasher.hash('ip', input.ip);
 
-    const limited = await this.checkRequestLimits(phoneHmac, installIdHmac, ipHmac, now);
+    if (channel === 'SMS') {
+      if (!(await this.smsAvailableFor(country, now))) {
+        if (this.smsSwitchedOn(country)) this.metric('OtpSmsCapReached', 1);
+        return { ok: false, error: 'SMS_UNAVAILABLE' };
+      }
+      const since = new Date(now.getTime() - L.smsAfterWhatsAppWindowSeconds * 1000);
+      if (!(await store.hasWhatsAppAttempt(phoneHmac, installIdHmac, meta.purpose, since))) {
+        return { ok: false, error: 'SMS_UNAVAILABLE' };
+      }
+    }
+
+    const limited = await this.checkRequestLimits(phoneHmac, installIdHmac, ipHmac, now, channel);
     if (limited) return limited;
 
     const isTestNumber = Boolean(this.opts.fixedCode) && (this.opts.testNumbers ?? []).includes(phoneE164);
@@ -158,6 +228,7 @@ export class PhoneAuthService {
         ipHmac,
         termsVersion: meta.termsVersion,
         purpose: meta.purpose,
+        channel,
         userId: meta.userId,
         expiresAt: new Date(now.getTime() + L.codeTtlSeconds * 1000),
       },
@@ -166,20 +237,32 @@ export class PhoneAuthService {
 
     if (isTestNumber) {
       await store.setDelivery(row.id, 'SENT');
+    } else if (channel === 'SMS') {
+      try {
+        const sent = await this.smsSender.sendCode(phoneE164, code);
+        await store.setDelivery(row.id, 'SENT', sent.providerMessageId);
+        this.metric('OtpSmsSent', 1);
+      } catch {
+        await store.setDelivery(row.id, 'FAILED');
+        this.metric('OtpSmsSendFailed', 1);
+      }
     } else {
       try {
         const sent = await this.opts.sender.sendCode(phoneE164, code);
         await store.setDelivery(row.id, 'SENT', sent.providerMessageId);
         this.metric('OtpCodesSent', 1);
       } catch (err) {
-        // The reply stays the same; the app learns the outcome from the status call.
-        const delivery: OtpDelivery = err instanceof WhatsAppSendError && err.kind === 'UNAVAILABLE' ? 'WHATSAPP_UNAVAILABLE' : 'FAILED';
-        await store.setDelivery(row.id, delivery);
+        const unavailable = err instanceof WhatsAppSendError && err.kind === 'UNAVAILABLE';
+        await store.setDelivery(row.id, unavailable ? 'WHATSAPP_UNAVAILABLE' : 'FAILED');
         this.metric('OtpSendFailed', 1);
+        // WhatsApp said at once that the number isn't on it: tell the app now (S01 moment 1). The code
+        // request still counts toward every limit and counts as the WhatsApp attempt SMS needs.
+        if (unavailable) return { ok: false, error: 'WHATSAPP_UNAVAILABLE', smsAvailable: await this.smsAvailableFor(country, now) };
+        // Any other failure: the reply stays the same; the app learns the outcome from the status call.
       }
     }
 
-    return { ok: true, requestId: row.id };
+    return { ok: true, requestId: row.id, channel, smsAvailable: await this.smsAvailableFor(country, now) };
   }
 
   private async checkRequestLimits(
@@ -187,6 +270,7 @@ export class PhoneAuthService {
     installIdHmac: string,
     ipHmac: string,
     now: Date,
+    channel: OtpChannel,
   ): Promise<RequestCodeResult | null> {
     const { store } = this.opts;
     const t = now.getTime();
@@ -209,6 +293,34 @@ export class PhoneAuthService {
       (await store.countOtpRequests({ ipHmac }, hourAgo)) >= L.maxCodesPerIpPerHour
     ) {
       return { ok: false, error: 'RATE_LIMITED', reason: 'TOO_MANY_CODES', retryAfterSeconds: 60 * 60 };
+    }
+
+    if (channel === 'SMS') return this.smsLimit(phoneHmac, installIdHmac, ipHmac, now);
+    return null;
+  }
+
+  /** The stricter SMS-only limits (on top of the cross-channel ones already checked). */
+  private async smsLimit(phoneHmac: string, installIdHmac: string, ipHmac: string, now: Date): Promise<RequestCodeResult | null> {
+    const { store } = this.opts;
+    const t = now.getTime();
+    const secs = (ms: number) => Math.max(1, Math.ceil(ms / 1000));
+    const limited = (retryAfterSeconds: number): RequestCodeResult => ({ ok: false, error: 'RATE_LIMITED', reason: 'TOO_MANY_SMS', retryAfterSeconds });
+
+    const day = await store.otpRequestTimes(phoneHmac, new Date(t - L.numberDayWindowSeconds * 1000 + 1), 'SMS');
+    const windowStart = t - L.numberWindowSeconds * 1000 + 1;
+    const recent = day.filter((d) => d.getTime() >= windowStart);
+    if (recent.length >= L.maxSmsPerNumber) {
+      return limited(secs(recent[recent.length - L.maxSmsPerNumber]!.getTime() + L.numberWindowSeconds * 1000 - t));
+    }
+    if (day.length >= L.maxSmsPerNumberPerDay) {
+      return limited(secs(day[day.length - L.maxSmsPerNumberPerDay]!.getTime() + L.numberDayWindowSeconds * 1000 - t));
+    }
+    const hourAgo = new Date(t - 60 * 60 * 1000 + 1);
+    if (
+      (await store.countOtpRequests({ installIdHmac }, hourAgo, 'SMS')) >= L.maxSmsPerInstallPerHour ||
+      (await store.countOtpRequests({ ipHmac }, hourAgo, 'SMS')) >= L.maxSmsPerIpPerHour
+    ) {
+      return limited(60 * 60);
     }
     return null;
   }
@@ -265,9 +377,14 @@ export class PhoneAuthService {
   // GET /auth/otp/request/:requestId and the delivery webhook
   // -------------------------------------------------------------------------
 
-  async deliveryStatus(requestId: string): Promise<OtpDelivery | null> {
+  async deliveryStatus(requestId: string): Promise<{ delivery: OtpDelivery; channel: OtpChannel; smsAvailable: boolean } | null> {
     const row = await this.opts.store.getOtpRequest(requestId);
-    return row ? row.delivery : null;
+    if (!row) return null;
+    return {
+      delivery: row.delivery,
+      channel: row.channel,
+      smsAvailable: await this.smsAvailableFor(countryOf(row.phoneE164), this.now()),
+    };
   }
 
   async recordDelivery(providerMessageId: string, delivery: OtpDelivery): Promise<void> {
@@ -529,13 +646,24 @@ export class PhoneAuthService {
    * on the new number. It doesn't say whether another account has the number: that only shows at
    * confirm, to someone who proved they hold it.
    */
-  async requestPhoneChange(input: { userId: string; newPhone: unknown; installId: string; ip: string }): Promise<RequestCodeResult | { ok: false; error: 'SAME_NUMBER' }> {
-    const phoneE164 = normalizeIndianMobile(input.newPhone);
-    if (!phoneE164) return { ok: false, error: 'INVALID_PHONE' };
+  async requestPhoneChange(input: {
+    userId: string;
+    newPhone: unknown;
+    installId: string;
+    ip: string;
+    channel?: OtpChannel;
+  }): Promise<RequestCodeResult | { ok: false; error: 'SAME_NUMBER' }> {
+    const parsed = parsePhone(input.newPhone, this.allowedCountries);
+    if (!parsed.ok) return { ok: false, error: parsed.error };
     const user = await this.opts.store.getUser(input.userId);
     if (!user) return { ok: false, error: 'INVALID_PHONE' };
-    if (user.phoneE164 === phoneE164) return { ok: false, error: 'SAME_NUMBER' };
-    return this.issueCode(phoneE164, input, { purpose: 'PHONE_CHANGE', termsVersion: null, userId: input.userId });
+    if (user.phoneE164 === parsed.phone.e164) return { ok: false, error: 'SAME_NUMBER' };
+    return this.issueCode(parsed.phone.e164, parsed.phone.country, input, {
+      purpose: 'PHONE_CHANGE',
+      termsVersion: null,
+      userId: input.userId,
+      channel: input.channel ?? 'WHATSAPP',
+    });
   }
 
   /**
