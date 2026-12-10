@@ -3,12 +3,16 @@ import { Prisma } from '@prisma/client';
 import { runTransaction } from '../persistence/database.js';
 import { recordAudit } from './audit.js';
 import type { StorageProvider } from '../storage/storage-provider.js';
+import { isDocumentType, type DocumentType } from '../ai-extraction/document-types.js';
+import { ReadingService } from './reading-service.js';
+import { readingStatusOf, type ReadingStatusApi } from './reading-view.js';
 
 /**
  * Plan v2 Phase 4 T1: health records. A record is one PDF (up to 10 pages) or 1 to 10 images, as ordered
  * pages. Every page is a Document that already went through upload-intent, PUT and confirm-upload, so the
  * magic-byte, size, page, dimension and SHA-256 checks and the key documents/<patient>/<uuid> are unchanged.
- * Nothing is read by AI yet: the status is always NOT_READ and the document date is unknown (D2).
+ * Phase 5: creating a record queues its reading (D2); the type, the checked items and the save live in
+ * review-service.ts. The document date is only ever a value the person confirmed (B3).
  * Delete hides the record and keeps the stored files (D3). Audit rows hold ids and action codes only, and
  * no title or file name is ever logged.
  */
@@ -31,18 +35,30 @@ export interface RecordPageView {
   imageHeight: number | null;
   /** PDF only: how many pages the file has. */
   pdfPageCount: number | null;
+  /** Only on a record made by splitting a PDF: the pages of the file this record covers. */
+  pdfPageFrom?: number;
+  pdfPageTo?: number;
 }
 
 export interface RecordSummary {
   id: string;
   title: string;
   titleIsDefault: boolean;
-  status: 'NOT_READ';
+  /** Older clients: the same as readingStatus, upper-case. */
+  status: 'NOT_READ' | 'READING' | 'READ' | 'FAILED';
+  readingStatus: ReadingStatusApi;
+  verificationStatus: 'unverified' | 'partially_verified' | 'verified';
+  documentType: DocumentType | null;
+  typeConfirmed: boolean;
+  saved: boolean;
+  savedAt?: string;
+  isRestricted: boolean;
+  previousVersionId?: string;
   fileType: RecordFileType;
-  /** Image pages, or the PDF's page count. */
+  /** Image pages, or the PDF's page count (or the pages of a split segment). */
   pageCount: number;
-  /** Always null until a record is read (D2): the upload date is never used as the document date. */
-  documentDate: null;
+  /** Only from a value the person confirmed; null otherwise. Never the upload date (B3). */
+  documentDate: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -66,29 +82,44 @@ export function defaultRecordTitle(createdAt: Date): string {
   return `Health record · ${ist.getUTCDate()} ${MONTHS[ist.getUTCMonth()]} ${ist.getUTCFullYear()}`;
 }
 
-type RecordWithPages = Prisma.HealthRecordGetPayload<{
-  include: { pages: { include: { document: true } } };
-}>;
+export const recordInclude = {
+  pages: { orderBy: { position: 'asc' as const }, include: { document: true } },
+  readings: { where: { supersededAt: null }, select: { status: true } },
+} satisfies Prisma.HealthRecordInclude;
 
-const withPages = { pages: { orderBy: { position: 'asc' as const }, include: { document: true } } };
+export type RecordRow = Prisma.HealthRecordGetPayload<{ include: typeof recordInclude }>;
 
-function summarize(row: RecordWithPages): RecordSummary {
+const isoDate = (d: Date | null): string | null => (d ? d.toISOString().slice(0, 10) : null);
+
+export function summarize(row: RecordRow): RecordSummary {
   const first = row.pages[0]?.document;
   const isPdf = first?.mimeType === 'application/pdf';
+  const page = row.pages[0];
+  const splitPages = isPdf && page?.pdfPageFrom && page.pdfPageTo ? page.pdfPageTo - page.pdfPageFrom + 1 : null;
+  const readingStatus = readingStatusOf(row.readings[0]?.status);
+  const type = row.documentType && isDocumentType(row.documentType) ? row.documentType : null;
   return {
     id: row.id,
     title: row.title ?? defaultRecordTitle(row.createdAt),
     titleIsDefault: row.title === null,
-    status: 'NOT_READ',
+    status: readingStatus.toUpperCase() as RecordSummary['status'],
+    readingStatus,
+    verificationStatus: row.verificationStatus as RecordSummary['verificationStatus'],
+    documentType: type,
+    typeConfirmed: type !== null,
+    saved: row.savedAt !== null,
+    ...(row.savedAt ? { savedAt: row.savedAt.toISOString() } : {}),
+    isRestricted: row.isRestricted,
+    ...(row.previousVersionId ? { previousVersionId: row.previousVersionId } : {}),
     fileType: isPdf ? 'PDF' : 'IMAGES',
-    pageCount: isPdf ? (first?.pageCount ?? 1) : row.pages.length,
-    documentDate: null,
+    pageCount: isPdf ? (splitPages ?? first?.pageCount ?? 1) : row.pages.length,
+    documentDate: isoDate(row.documentDate),
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
 }
 
-function detail(row: RecordWithPages): RecordDetail {
+export function toDetail(row: RecordRow): RecordDetail {
   return {
     ...summarize(row),
     pages: row.pages.map((p) => ({
@@ -99,6 +130,7 @@ function detail(row: RecordWithPages): RecordDetail {
       imageWidth: p.document.imageWidth,
       imageHeight: p.document.imageHeight,
       pdfPageCount: p.document.mimeType === 'application/pdf' ? p.document.pageCount : null,
+      ...(p.pdfPageFrom && p.pdfPageTo ? { pdfPageFrom: p.pdfPageFrom, pdfPageTo: p.pdfPageTo } : {}),
     })),
   };
 }
@@ -107,6 +139,7 @@ export class RecordService {
   constructor(
     private readonly prisma: PrismaClient,
     private readonly storage: StorageProvider,
+    private readonly readings: ReadingService,
   ) {}
 
   /** `documentIds` are confirmed uploads, in page order. */
@@ -119,15 +152,15 @@ export class RecordService {
       return { ok: false, status: 400, code: 'TOO_MANY_PAGES', message: `A record holds up to ${MAX_IMAGE_PAGES} pages` };
     }
     try {
-      return await runTransaction(this.prisma, async (tx) => {
+      const created = await runTransaction(this.prisma, async (tx) => {
         // The scoped client and the explicit patient filter both apply: another patient's upload, a
         // missing one and one that was never confirmed all look the same (404, rule 4).
         const docs = await tx.document.findMany({
           where: { id: { in: documentIds }, patientProfileId, kind: 'UPLOAD' },
-          include: { recordPage: { select: { id: true } } },
+          include: { recordPages: { where: { isSplitCopy: false }, select: { id: true } } },
         });
         if (docs.length !== documentIds.length) return UPLOAD_NOT_FOUND;
-        if (docs.some((d) => d.recordPage)) {
+        if (docs.some((d) => d.recordPages.length > 0)) {
           return { ok: false as const, status: 409 as const, code: 'UPLOAD_ALREADY_USED', message: 'An upload is already part of a record' };
         }
         const byId = new Map(docs.map((d) => [d.id, d]));
@@ -154,11 +187,18 @@ export class RecordService {
             patientProfileId,
             pages: { create: ordered.map((d, i) => ({ patientProfileId, documentId: d.id, position: i + 1 })) },
           },
-          include: withPages,
         });
         await recordAudit(tx, { userId, kind: 'CREATED', resourceId: record.id });
-        return { ok: true as const, value: detail(record) };
+        // D2: reading starts by itself. The job starts after this transaction commits.
+        const reading = await this.readings.createReading(tx, { recordId: record.id, patientProfileId, userId, requestedType: null });
+        const row = await tx.healthRecord.findUniqueOrThrow({ where: { id: record.id }, include: recordInclude });
+        return { ok: true as const, value: { detail: toDetail(row), readingId: reading.id } };
       });
+      if (created.ok) {
+        this.readings.kick(created.value.readingId, patientProfileId);
+        return { ok: true, value: created.value.detail };
+      }
+      return created;
     } catch (err) {
       // Two requests claiming the same upload: the unique key lets one win.
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
@@ -168,18 +208,27 @@ export class RecordService {
     }
   }
 
-  async list(patientProfileId: string): Promise<RecordSummary[]> {
+  /** `pending` = saved records still to review (unverified or partially verified): S06 Records to Review. */
+  async list(patientProfileId: string, opts: { pending?: boolean } = {}): Promise<RecordSummary[]> {
     const rows = await this.prisma.healthRecord.findMany({
-      where: { patientProfileId, deletedAt: null },
+      where: {
+        patientProfileId,
+        deletedAt: null,
+        ...(opts.pending ? { savedAt: { not: null }, verificationStatus: { in: ['unverified', 'partially_verified'] } } : {}),
+      },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      include: withPages,
+      include: recordInclude,
     });
-    return rows.map(summarize);
+    // A restricted record is never named in a list (CLR-08): the date and title stay behind the unlock.
+    return rows.map((r) => {
+      const s = summarize(r);
+      return r.isRestricted ? { ...s, title: 'Restricted record', titleIsDefault: false, documentDate: null } : s;
+    });
   }
 
   async get(patientProfileId: string, id: string): Promise<RecordResult<RecordDetail>> {
-    const row = await this.prisma.healthRecord.findFirst({ where: { id, patientProfileId, deletedAt: null }, include: withPages });
-    return row ? { ok: true, value: detail(row) } : NOT_FOUND;
+    const row = await this.prisma.healthRecord.findFirst({ where: { id, patientProfileId, deletedAt: null }, include: recordInclude });
+    return row ? { ok: true, value: toDetail(row) } : NOT_FOUND;
   }
 
   async rename(userId: string, patientProfileId: string, id: string, title: string): Promise<RecordResult<RecordDetail>> {
@@ -187,8 +236,8 @@ export class RecordService {
       const changed = await tx.healthRecord.updateMany({ where: { id, patientProfileId, deletedAt: null }, data: { title } });
       if (changed.count !== 1) return NOT_FOUND;
       await recordAudit(tx, { userId, kind: 'RENAMED', resourceId: id });
-      const row = await tx.healthRecord.findFirstOrThrow({ where: { id, patientProfileId }, include: withPages });
-      return { ok: true as const, value: detail(row) };
+      const row = await tx.healthRecord.findFirstOrThrow({ where: { id, patientProfileId }, include: recordInclude });
+      return { ok: true as const, value: toDetail(row) };
     });
   }
 

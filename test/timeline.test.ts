@@ -2,8 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import request from 'supertest';
 import { createApp } from '../src/app.js';
 import { PrismaDocumentRepository } from '../src/modules/documents/document-repository.js';
-import { PrismaExtractionJobRepository } from '../src/modules/ai-extraction/extraction-job-repository.js';
-import { PrismaPrescriptionRepository } from '../src/modules/prescriptions/prescription-repository.js';
+import { createConfirmedPrescription } from './support/legacy-prescription.js';
 import { MemoryStorageProvider } from '../src/modules/storage/storage-provider.js';
 import { asPatient, createPatient, useDb, type TestPatient } from './support/db.js';
 
@@ -11,8 +10,6 @@ describe('Phase 3: Medical Timeline API & Clinical Integrity', () => {
   useDb();
   let app: any;
   const docRepo = new PrismaDocumentRepository();
-  const jobRepo = new PrismaExtractionJobRepository();
-  const prescriptionRepo = new PrismaPrescriptionRepository();
   let storageProvider: MemoryStorageProvider;
 
   let A: TestPatient;
@@ -70,23 +67,10 @@ describe('Phase 3: Medical Timeline API & Clinical Integrity', () => {
       pageCount: 1,
     });
 
-    // 3. Create succeeded extraction job
-    const job = await jobRepo.create({
-      patientProfileId: options.patientProfileId,
-      documentId: doc.id,
-      idempotencyKey: `idemp-${docUuid}`,
-      providerName: 'mock',
-      status: 'SUCCEEDED',
-      retryCount: 0,
-      maxRetries: 3,
-      extractedPayload: { medicines: [] },
-    });
-
     // 4. Confirm prescription
-    const confirmationResult = await prescriptionRepo.confirmPrescriptionTransaction({
+    const confirmationResult = await createConfirmedPrescription({
       patientProfileId: options.patientProfileId,
       documentId: doc.id,
-      jobId: job.id,
       prescription: {
         prescriptionDate: options.prescriptionDate,
         dateIsUncertain: options.dateIsUncertain ?? false,
@@ -111,7 +95,6 @@ describe('Phase 3: Medical Timeline API & Clinical Integrity', () => {
 
     return {
       doc,
-      job,
       prescription: confirmationResult.prescription,
       timelineEvent: confirmationResult.timelineEvent,
     };
@@ -134,7 +117,7 @@ describe('Phase 3: Medical Timeline API & Clinical Integrity', () => {
   });
 
   it('guarantees unreviewed AI extraction drafts NEVER enter the verified timeline', async () => {
-    // 1. Create a document and a job that is still QUEUED / PROCESSING
+    // 1. Create an uploaded document that was never confirmed
     const doc = await asPatient(A, () => docRepo.create({
       id: crypto.randomUUID(),
       patientProfileId: patientA,
@@ -146,14 +129,6 @@ describe('Phase 3: Medical Timeline API & Clinical Integrity', () => {
       status: 'UPLOADED',
     }));
 
-    await asPatient(A, () =>
-      jobRepo.create({
-        patientProfileId: patientA,
-        documentId: doc.id,
-        idempotencyKey: 'idemp-unreviewed',
-        providerName: 'mock',
-      }),
-    );
 
     // Timeline must remain completely empty because no explicit patient confirmation occurred
     const res = await request(app)

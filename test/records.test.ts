@@ -58,7 +58,8 @@ describe('Plan v2 Phase 4 T1: health records', () => {
     a = await createPatient({ fullName: 'Asha Test' });
     b = await createPatient({ fullName: 'Ravi Test' });
     storage = new MemoryStorageProvider();
-    app = createApp({ storageProvider: storage });
+    // Reading is covered in reading.test.ts; here it stays queued so these tests are deterministic.
+    app = createApp({ storageProvider: storage, readingAutoStart: false });
   });
 
   const as = (p: TestPatient) => ({
@@ -88,12 +89,12 @@ describe('Plan v2 Phase 4 T1: health records', () => {
   };
 
   describe('create and read', () => {
-    it('makes a record from image pages, in the order sent, with the default title and NOT_READ status', async () => {
+    it('makes a record from image pages, in the order sent, with the default title, and a reading queued', async () => {
       const ids = await uploadImages(a, 3);
       const res = await as(a).post('/records', { documentIds: [ids[2], ids[0], ids[1]] });
       expect(res.status).toBe(201);
       const rec = res.body.data;
-      expect(rec).toMatchObject({ status: 'NOT_READ', fileType: 'IMAGES', pageCount: 3, documentDate: null, titleIsDefault: true });
+      expect(rec).toMatchObject({ status: 'READING', readingStatus: 'reading', verificationStatus: 'unverified', fileType: 'IMAGES', pageCount: 3, documentDate: null, titleIsDefault: true });
       expect(rec.title).toBe(defaultRecordTitle(new Date(rec.createdAt)));
       expect(rec.title).toMatch(/^Health record · \d{1,2} [A-Z][a-z]{2} \d{4}$/);
       expect(rec.pages.map((p: any) => p.position)).toEqual([1, 2, 3]);
@@ -193,7 +194,7 @@ describe('Plan v2 Phase 4 T1: health records', () => {
       );
       const list = (await as(a).get('/records')).body.data;
       expect(list.map((r: any) => r.id)).toEqual([r2.id, r1.id]);
-      expect(list[0]).toMatchObject({ status: 'NOT_READ', pageCount: 2, documentDate: null });
+      expect(list[0]).toMatchObject({ status: 'READING', pageCount: 2, documentDate: null });
       expect(list[0].pages).toBeUndefined();
       expect((await as(b).get('/records')).body.data).toEqual([]);
     });
@@ -328,7 +329,7 @@ describe('Plan v2 Phase 4 T1: health records', () => {
         (process.stderr as any).write = orig.err;
       }
       const audit = await sys(() => getPrismaClient().auditEvent.findMany({ where: { resourceType: 'HEALTH_RECORD' }, orderBy: { createdAt: 'asc' } }));
-      expect(audit.map((r) => r.action)).toEqual(['HEALTH_RECORD_CREATED', 'HEALTH_RECORD_RENAMED', 'HEALTH_RECORD_DELETED']);
+      expect(audit.map((r) => r.action)).toEqual(['HEALTH_RECORD_CREATED', 'HEALTH_RECORD_READING_QUEUED', 'HEALTH_RECORD_RENAMED', 'HEALTH_RECORD_DELETED']);
       for (const row of audit) {
         expect(row.userId).toBe(a.userId);
         expect(row.resourceId).toBe(rec.id);

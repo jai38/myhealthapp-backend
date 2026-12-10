@@ -1,52 +1,51 @@
 import { ZodError } from 'zod';
-import { PrescriptionExtractionProvider } from './provider.js';
-import { ExtractedPrescriptionPayloadSchema } from '../prescriptions/schemas.js';
-import { MessageQueue } from './message-queue.js';
+import type { ReadingProvider } from './provider.js';
+import { runReading } from './pipeline.js';
+import type { MessageQueue } from './message-queue.js';
 import {
-  ExtractionResultMessage,
-  ExtractionWorkMessage,
-  ExtractionWorkMessageSchema,
+  ReadingResultMessage,
+  ReadingWorkMessage,
+  ReadingWorkMessageSchema,
+  type FailureCode,
 } from './messages.js';
-import { DocumentReader } from '../storage/object-reader.js';
+import type { DocumentReader } from '../storage/object-reader.js';
 
 export interface ExtractionWorkerDeps {
   jobs: MessageQueue;
   results: MessageQueue;
   reader: DocumentReader;
-  provider: PrescriptionExtractionProvider;
+  provider: ReadingProvider;
   processingTimeoutMs?: number;
   /** Receives short, PHI-free lines (identifiers and counts only). */
   log?: (line: string) => void;
 }
 
 /**
- * Turns an error into a short, fixed description. Provider and storage errors can quote document
- * text or response bodies, so their messages never leave the worker.
+ * Turns an error into a fixed code. Provider and storage errors can quote document text or response bodies,
+ * so their messages never leave the worker.
  */
-export function describeFailure(err: unknown): string {
+export function describeFailure(err: unknown): FailureCode {
   const message = err instanceof Error ? err.message : '';
-  if (err instanceof ZodError) return 'Provider returned an invalid extraction';
-  if (/timed out|timeout/i.test(message)) return 'Extraction timed out';
-  if (/429|rate limit/i.test(message)) return 'Provider rate limit';
-  if (/not found in storage|Forbidden: Storage key|exceeded maximum size/i.test(message)) {
-    return 'Document could not be read';
-  }
-  return 'Provider error';
+  if (err instanceof ZodError || /invalid json|returned no text/i.test(message)) return 'INVALID_OUTPUT';
+  if (/timed out|timeout/i.test(message)) return 'TIMEOUT';
+  if (/429|rate limit/i.test(message)) return 'RATE_LIMIT';
+  if (/not found in storage|Forbidden: Storage key|exceeded maximum size/i.test(message)) return 'UNREADABLE_FILE';
+  return 'PROVIDER_ERROR';
 }
 
 /**
- * Reads one extraction job at a time from the jobs queue, runs the provider, and answers on the
- * results queue. It holds no database access: the API records the outcome.
+ * Reads one reading job at a time from the jobs queue, runs the reading, and answers on the results queue. It
+ * holds no database access: the API records the outcome.
  *
- * A job message is deleted only after its result has been sent. If the result cannot be sent, or the
- * process dies first, the message becomes visible again and is retried, then dead-lettered.
+ * A job message is deleted only after its result has been sent. If the result cannot be sent, or the process
+ * dies first, the message becomes visible again and is retried, then dead-lettered.
  */
 export class ExtractionWorker {
   private readonly processingTimeoutMs: number;
   private readonly log: (line: string) => void;
 
   constructor(private readonly deps: ExtractionWorkerDeps) {
-    this.processingTimeoutMs = deps.processingTimeoutMs ?? 60_000;
+    this.processingTimeoutMs = deps.processingTimeoutMs ?? 120_000;
     this.log = deps.log ?? (() => {});
   }
 
@@ -78,56 +77,42 @@ export class ExtractionWorker {
 
   /** Returns true when the message is finished and can be deleted. */
   private async handle(body: string): Promise<boolean> {
-    let work: ExtractionWorkMessage;
+    let work: ReadingWorkMessage;
     try {
-      work = ExtractionWorkMessageSchema.parse(JSON.parse(body));
+      work = ReadingWorkMessageSchema.parse(JSON.parse(body));
     } catch {
       // Never delete a message we cannot read: it ends up in the dead-letter queue for a person to inspect.
       this.log('worker skipped an unreadable job message');
       return false;
     }
 
-    let result: ExtractionResultMessage;
+    let result: ReadingResultMessage;
     try {
-      const buffer = await this.deps.reader.getObjectBuffer(work.storageKey, work.patientProfileId);
-      const payload = await this.extractWithTimeout(buffer, work.mimeType);
-      result = {
-        version: 1,
-        jobId: work.jobId,
-        patientProfileId: work.patientProfileId,
-        outcome: 'SUCCEEDED',
-        payload,
-      };
+      const pages = [];
+      for (const p of work.pages) {
+        pages.push({ mimeType: p.mimeType, data: await this.deps.reader.getObjectBuffer(p.storageKey, work.patientProfileId) });
+      }
+      const payload = await this.withTimeout(
+        runReading(this.deps.provider, { pages, pageCount: work.pageCount, pageRange: work.pageRange }, work.requestedType),
+      );
+      result = { version: 2, readingId: work.readingId, patientProfileId: work.patientProfileId, outcome: 'SUCCEEDED', payload };
     } catch (err: unknown) {
-      result = {
-        version: 1,
-        jobId: work.jobId,
-        patientProfileId: work.patientProfileId,
-        outcome: 'FAILED',
-        error: describeFailure(err),
-      };
+      result = { version: 2, readingId: work.readingId, patientProfileId: work.patientProfileId, outcome: 'FAILED', failureCode: describeFailure(err) };
     }
 
     // If this throws, the job message is not deleted and will be retried.
     await this.deps.results.send(JSON.stringify(result));
-    this.log(`worker finished job ${work.jobId}: ${result.outcome}`);
+    this.log(`worker finished reading ${work.readingId}: ${result.outcome}`);
     return true;
   }
 
-  private async extractWithTimeout(buffer: Buffer, mimeType: string) {
+  private async withTimeout<T>(work: Promise<T>): Promise<T> {
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(
-        () => reject(new Error(`Processing timed out after ${this.processingTimeoutMs}ms`)),
-        this.processingTimeoutMs,
-      );
+      timer = setTimeout(() => reject(new Error(`Processing timed out after ${this.processingTimeoutMs}ms`)), this.processingTimeoutMs);
     });
     try {
-      const raw = await Promise.race([
-        this.deps.provider.extractPrescription({ documentBuffer: buffer, mimeType, regionHint: 'IN' }),
-        timeout,
-      ]);
-      return ExtractedPrescriptionPayloadSchema.parse(raw);
+      return await Promise.race([work, timeout]);
     } finally {
       if (timer) clearTimeout(timer);
     }

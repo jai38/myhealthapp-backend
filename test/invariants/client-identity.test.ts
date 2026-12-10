@@ -11,7 +11,6 @@ import {
   buildWorld,
   seedPatientA,
   uploadDocument,
-  reviewBody,
   type PatientAResources,
   type World,
 } from './helpers.js';
@@ -73,32 +72,27 @@ describe('Invariant: a client-supplied patientProfileId is ignored', () => {
     expect(JSON.stringify(aList.body)).not.toContain('Spoof-Med-B');
   });
 
-  it('extract-job and confirm: records land under User B, not the id in the body', async () => {
+  it('records: a record lands under User B; a body naming User A is refused and creates nothing', async () => {
     const doc = await uploadDocument(w, w.B, 'b.pdf');
-    const job = await asB('post', `${API}/prescriptions/extract-job`).send({
-      documentId: doc.documentId,
+    const spoof = await asB('post', `${API}/records`).send({
+      documentIds: [doc.documentId],
       patientProfileId: w.A.patientProfileId,
     });
-    expect(job.status).toBe(202);
-    expect(job.body.data.patientProfileId).toBe(w.B.patientProfileId);
+    expect(spoof.status).toBe(400);
+    expect((await request(w.app).get(`${API}/records`).set('Authorization', w.B.token)).body.data).toEqual([]);
 
-    const confirmed = await asB('post', `${API}/prescriptions/${job.body.data.id}/confirm`).send(
-      reviewBody({ patientProfileId: w.A.patientProfileId, doctor_name: 'Dr. Spoof-B' }),
-    );
-    expect(confirmed.status).toBe(201);
-
-    const bTimeline = await request(w.app).get(`${API}/timeline`).set('Authorization', w.B.token);
-    expect(bTimeline.body.data.length).toBe(1);
-    const aTimeline = await request(w.app).get(`${API}/timeline`).set('Authorization', w.A.token);
-    expect(JSON.stringify(aTimeline.body)).not.toContain('Dr. Spoof-B');
-    expect(aTimeline.body.data.length).toBe(1); // only A's original event
+    const res = await asB('post', `${API}/records`).send({ documentIds: [doc.documentId] });
+    expect(res.status).toBe(201);
+    const id = res.body.data.id;
+    await (w.app.locals.readingService as { idle(): Promise<void> }).idle();
+    expect((await request(w.app).get(`${API}/records/${id}/reading`).set('Authorization', w.B.token)).status).toBe(200);
+    expect((await request(w.app).get(`${API}/records/${id}/reading`).set('Authorization', w.A.token)).status).toBe(404);
+    const aList = await request(w.app).get(`${API}/records`).set('Authorization', w.A.token);
+    expect(JSON.stringify(aList.body)).not.toContain(id);
   });
 
-  it('extract-job: naming User A in the body cannot reach User A document', async () => {
-    const res = await asB('post', `${API}/prescriptions/extract-job`).send({
-      documentId: a.documentId,
-      patientProfileId: w.A.patientProfileId,
-    });
+  it('records: User B cannot start a record from User A document', async () => {
+    const res = await asB('post', `${API}/records`).send({ documentIds: [a.documentId] });
     expect(res.status).toBe(404);
   });
 });

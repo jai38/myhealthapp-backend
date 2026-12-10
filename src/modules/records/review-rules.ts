@@ -1,0 +1,270 @@
+import {
+  DATE_FIELD_KEYS,
+  TYPE_DEFS,
+  groupDef,
+  kindDef,
+  validIsoDate,
+  type DocumentType,
+} from '../ai-extraction/document-types.js';
+
+/**
+ * Rules of the review (S-RX-03, D8, D10), as pure functions so they are easy to test and cannot touch the
+ * database. The server computes the verification status; the app never does (D3).
+ */
+
+export type ItemState =
+  | 'needs_check'
+  | 'confirmed'
+  | 'edited'
+  | 'unable_to_verify'
+  | 'removed'
+  | 'added_by_you'
+  | 'not_on_document';
+export type FieldSource = 'read' | 'edited' | 'unable' | 'not_on_document';
+export type VerificationStatus = 'unverified' | 'partially_verified' | 'verified';
+
+/** Checked by the person: they confirmed it, corrected it, typed it, or said it is not on the document. */
+const CHECKED: ReadonlySet<string> = new Set<ItemState>(['confirmed', 'edited', 'added_by_you', 'not_on_document']);
+export const isChecked = (state: string): boolean => CHECKED.has(state);
+
+export interface FieldLike {
+  key: string;
+  readValue: string | null;
+  userValue: string | null;
+  source: string;
+  unclear: boolean;
+  asWritten?: string | null;
+}
+
+export interface ItemLike {
+  group: string;
+  kind: string;
+  state: string;
+  fields: FieldLike[];
+}
+
+export interface SectionState {
+  found: 'found' | 'none' | 'unreadable';
+  decision: 'none' | 'unable' | null;
+}
+export type SectionsState = Record<string, SectionState>;
+
+/** The value in force: the person's when edited, Ayoreni's reading when read, else nothing. */
+export function effectiveValue(f: Pick<FieldLike, 'readValue' | 'userValue' | 'source'>): string | null {
+  if (f.source === 'edited') return f.userValue;
+  if (f.source === 'read') return f.readValue;
+  return null;
+}
+
+export interface Progress {
+  total: number;
+  checked: number;
+  needAttention: number;
+}
+
+/**
+ * S-RX-03 §12 (RX-VER-01). Units are the blocking items that are not removed, plus each required section
+ * that has no item. A unit is resolved when its item is checked, or its empty section was confirmed "none".
+ * No units, or none resolved: unverified. All resolved: verified. Otherwise partially verified.
+ */
+export function computeVerification(
+  type: DocumentType,
+  items: readonly ItemLike[],
+  sections: SectionsState,
+): { status: VerificationStatus; progress: Progress } {
+  let total = 0;
+  let checked = 0;
+  let needAttention = 0;
+  const def = TYPE_DEFS[type];
+
+  for (const item of items) {
+    if (item.state === 'removed') continue;
+    const kd = kindDef(type, item.group, item.kind);
+    if (!kd?.blocking) continue;
+    total += 1;
+    if (isChecked(item.state)) {
+      checked += 1;
+    } else if (item.state === 'unable_to_verify' || item.fields.some((f) => f.unclear || f.source === 'unable')) {
+      needAttention += 1;
+    }
+  }
+
+  for (const g of def.groups) {
+    if (!g.requiredSection) continue;
+    const hasItems = items.some((i) => i.group === g.group && i.state !== 'removed');
+    if (hasItems) continue;
+    total += 1;
+    const s = sections[g.group];
+    if (s?.decision === 'none') checked += 1;
+    else needAttention += 1;
+  }
+
+  const status: VerificationStatus = total === 0 || checked === 0 ? 'unverified' : checked === total ? 'verified' : 'partially_verified';
+  return { status, progress: { total, checked, needAttention } };
+}
+
+function detailsItem(items: readonly ItemLike[]): ItemLike | undefined {
+  return items.find((i) => i.group === 'details' && i.kind === 'details' && i.state !== 'removed');
+}
+
+function detailsValue(items: readonly ItemLike[], key: string, includeUnchecked: boolean): string | null {
+  const d = detailsItem(items);
+  if (!d) return null;
+  if (!includeUnchecked && !isChecked(d.state)) return null;
+  const f = d.fields.find((x) => x.key === key);
+  return f ? effectiveValue(f) : null;
+}
+
+/**
+ * The record's document date (B3): the first date key of the type that holds a real, full calendar date.
+ * With `confirmedOnly` the details card must be checked by the person. An unknown date stays null: it is
+ * never the upload date and never today.
+ */
+export function documentDateOf(type: DocumentType, items: readonly ItemLike[], confirmedOnly: boolean): string | null {
+  for (const key of TYPE_DEFS[type].dateKeys) {
+    const v = detailsValue(items, key, !confirmedOnly);
+    const iso = v ? validIsoDate(v, false) : null;
+    if (iso) return iso;
+  }
+  return null;
+}
+
+export function nameOnDocumentOf(items: readonly ItemLike[]): string | null {
+  const v = detailsValue(items, 'nameOnDocument', true);
+  return v && v.trim() ? v.trim() : null;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// D10: the name on the document against the profile name.
+
+const TITLES = new Set(['mr', 'mrs', 'ms', 'miss', 'dr', 'shri', 'smt', 'sri', 'kumari', 'master', 'baby', 'prof', 'late']);
+
+function nameTokens(name: string): string[] {
+  return name
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/[^a-z\s]/g, ' ')
+    .split(/\s+/)
+    .filter((t) => t && !TITLES.has(t));
+}
+
+/**
+ * Does the name on a document match the profile name? No fuzzy guessing beyond initials: tokens are compared
+ * after lower-casing and dropping titles and dots, in any order; a single letter matches the first letter of a
+ * name. Every token of the shorter name must be covered by a different token of the longer one, and at least
+ * one must match in full (so "R. M." alone matches nothing). Returns null when either name is missing.
+ */
+export function nameMatchesProfile(documentName: string | null, profileName: string | null | undefined): boolean | null {
+  if (!documentName || !profileName) return null;
+  const a = nameTokens(documentName);
+  const b = nameTokens(profileName);
+  if (a.length === 0 || b.length === 0) return null;
+  const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+  const used = new Set<number>();
+  let exact = 0;
+  for (const t of short) {
+    let hit = long.findIndex((u, i) => !used.has(i) && u === t);
+    if (hit >= 0) {
+      exact += 1;
+    } else if (t.length === 1) {
+      hit = long.findIndex((u, i) => !used.has(i) && u.startsWith(t));
+    } else {
+      // The other side may be the initial.
+      hit = long.findIndex((u, i) => !used.has(i) && u.length === 1 && t.startsWith(u));
+    }
+    if (hit < 0) return false;
+    used.add(hit);
+  }
+  // Only initials matched: nothing clearly differs, but nothing is established either.
+  return exact > 0 ? true : null;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// D8: look-alike check.
+
+const IDENTIFIER_KEYS = ['reportId', 'billNumber', 'admissionNumber', 'referenceId', 'referenceNumber'];
+
+function norm(value: string | null | undefined): string {
+  return (value ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\b(dr|mr|mrs|ms)\b/g, '').replace(/\s+/g, ' ').trim();
+}
+
+export interface LookAlikeFacts {
+  date: string | null;
+  providers: string[];
+  signatures: Set<string>;
+  identifiers: Set<string>;
+}
+
+/** What the look-alike check compares, from a record's current reading (read values count, checked or not). */
+export function lookAlikeFacts(type: DocumentType, items: readonly ItemLike[]): LookAlikeFacts {
+  const providers = TYPE_DEFS[type].providerKeys
+    .map((k) => norm(detailsValue(items, k, true)))
+    .filter(Boolean);
+  const identifiers = new Set<string>();
+  for (const k of IDENTIFIER_KEYS) {
+    const v = norm(detailsValue(items, k, true));
+    if (v) identifiers.add(`${k}|${v}`);
+  }
+  const signatures = new Set<string>();
+  for (const item of items) {
+    if (item.state === 'removed' || item.group === 'details') continue;
+    const kd = kindDef(type, item.group, item.kind);
+    const main = kd?.primary ? item.fields.find((f) => f.key === kd.primary) : undefined;
+    const value = norm(main ? (main.userValue ?? main.asWritten ?? main.readValue) : null);
+    if (value) signatures.add(`${item.group}|${item.kind}|${value}`);
+  }
+  return { date: documentDateOf(type, items, false), providers, signatures, identifiers };
+}
+
+/**
+ * Same document date and same doctor or provider, plus at least one item or identifier in common. A missing
+ * date never matches. A shared medicine alone, without the date and provider, never counts.
+ */
+export function lookAlikeMatch(a: LookAlikeFacts, b: LookAlikeFacts): Array<'date' | 'provider' | 'items'> | null {
+  if (!a.date || !b.date || a.date !== b.date) return null;
+  if (!a.providers.some((p) => b.providers.includes(p))) return null;
+  const sharedItem = [...a.signatures].some((s) => b.signatures.has(s));
+  const sharedId = [...a.identifiers].some((s) => b.identifiers.has(s));
+  if (!sharedItem && !sharedId) return null;
+  return ['date', 'provider', 'items'];
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Edits.
+
+export interface FieldEdit {
+  value?: string;
+  notOnDocument?: boolean;
+}
+
+export type EditProblem = { path: string; message: string };
+
+/** Checks an edit against the item's kind: known key, non-empty text, real date for a date field. */
+export function validateFieldEdits(
+  type: DocumentType,
+  group: string,
+  kind: string,
+  edits: Record<string, FieldEdit>,
+): EditProblem[] {
+  const kd = kindDef(type, group, kind);
+  const problems: EditProblem[] = [];
+  for (const [key, edit] of Object.entries(edits)) {
+    if (!kd || !kd.fields.includes(key)) {
+      problems.push({ path: `fields.${key}`, message: 'Unknown field for this item' });
+      continue;
+    }
+    if (edit.notOnDocument) continue;
+    const v = (edit.value ?? '').trim();
+    if (!v) {
+      problems.push({ path: `fields.${key}`, message: 'A value is required' });
+    } else if (DATE_FIELD_KEYS.has(key) && !validIsoDate(v)) {
+      problems.push({ path: `fields.${key}`, message: 'Use YYYY-MM-DD (or YYYY-MM or YYYY for a partial date)' });
+    }
+  }
+  return problems;
+}
+
+export function isRequiredSection(type: DocumentType, group: string): boolean {
+  return Boolean(groupDef(type, group)?.requiredSection);
+}

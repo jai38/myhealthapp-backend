@@ -1,0 +1,365 @@
+import crypto from 'node:crypto';
+import { Prisma, type PrismaClient } from '@prisma/client';
+import { runTransaction } from '../persistence/database.js';
+import { runAsPatient, runAsSystem } from '../persistence/patient-context.js';
+import type { StorageProvider } from '../storage/storage-provider.js';
+import type { ReadingProvider, ReadingInput } from '../ai-extraction/provider.js';
+import { runReading } from '../ai-extraction/pipeline.js';
+import { describeFailure } from '../ai-extraction/extraction-worker.js';
+import type { ReadingDispatcher, ReadingResultMessage, ReadingWorkMessage, FailureCode } from '../ai-extraction/messages.js';
+import { emptyDetailsItem, reparseReadingOutput, type ReadingOutput } from '../ai-extraction/reading-output.js';
+import { typeDef, isDocumentType, type DocumentType } from '../ai-extraction/document-types.js';
+import { recordAudit } from './audit.js';
+import { computeVerification, documentDateOf } from './review-rules.js';
+import { itemsAsLike, sectionsOf, typeOrNull, type ReadingRow } from './reading-view.js';
+
+/**
+ * Plan v2 Phase 5 T1: the life of a reading (D2).
+ *
+ *   queued -> reading -> read | failed
+ *
+ * `POST /records` queues one. Inline (dev) it runs as a background task of the API process; in queue mode
+ * (production) a message goes to the worker and the result comes back through the result consumer. Both paths
+ * end in `apply`, which re-checks everything the worker said before storing it. A reading that was replaced
+ * (type changed, Try Again) is out of date; a late result for it is dropped.
+ */
+
+export const MAX_ATTEMPTS = 3;
+const STALE_MS = 10 * 60_000;
+
+type Tx = Prisma.TransactionClient;
+
+export interface ReadingServiceOptions {
+  provider: ReadingProvider;
+  /** When set, reading runs in the worker; otherwise inline in this process. */
+  dispatcher?: ReadingDispatcher;
+  /** Tests that drive reading by hand turn the automatic start off. */
+  autoStart?: boolean;
+  log?: (line: string) => void;
+}
+
+export interface NewReading {
+  recordId: string;
+  patientProfileId: string;
+  userId: string;
+  /** The confirmed type, or null to classify first. */
+  requestedType: DocumentType | null;
+  /** A reading made for a confirmed type keeps the earlier suggestion for 3B. */
+  carry?: { suggestedType: string | null; typeUncertain: boolean };
+}
+
+export class ReadingService {
+  private readonly inflight = new Set<Promise<void>>();
+  private readonly autoStart: boolean;
+  private readonly log: (line: string) => void;
+
+  constructor(
+    private readonly prisma: PrismaClient,
+    private readonly storage: StorageProvider,
+    private readonly options: ReadingServiceOptions,
+  ) {
+    this.autoStart = options.autoStart ?? true;
+    this.log = options.log ?? (() => {});
+  }
+
+  get providerName(): string {
+    return this.options.provider.providerName;
+  }
+
+  get queueMode(): boolean {
+    return Boolean(this.options.dispatcher);
+  }
+
+  /** Resolves when every background reading has finished (tests, and a clean shutdown). */
+  async idle(): Promise<void> {
+    while (this.inflight.size > 0) await Promise.allSettled([...this.inflight]);
+  }
+
+  /**
+   * Creates the reading row inside the caller's transaction. A genetic type is read at once with nothing to
+   * read: an empty details card for the person to fill (CLR-08). Returns the id and whether a job must start.
+   */
+  async createReading(tx: Tx, input: NewReading): Promise<{ id: string; needsJob: boolean }> {
+    const id = crypto.randomUUID();
+    const genetic = input.requestedType !== null && !typeDef(input.requestedType).contentRead;
+    const now = new Date();
+    await tx.recordReading.create({
+      data: {
+        id,
+        recordId: input.recordId,
+        patientProfileId: input.patientProfileId,
+        requestedByUserId: input.userId,
+        status: genetic ? 'read' : 'queued',
+        requestedType: input.requestedType,
+        suggestedType: input.carry?.suggestedType ?? (genetic ? input.requestedType : null),
+        typeUncertain: input.carry?.typeUncertain ?? false,
+        extractedType: genetic ? input.requestedType : null,
+        contentRead: false,
+        providerName: this.providerName,
+        completedAt: genetic ? now : null,
+      },
+    });
+    if (genetic && input.requestedType) {
+      await this.writeItems(tx, { id, recordId: input.recordId, patientProfileId: input.patientProfileId }, [emptyDetailsItem(input.requestedType)]);
+      await tx.healthRecord.update({ where: { id: input.recordId }, data: { isRestricted: true } });
+    } else {
+      await recordAudit(tx, { userId: input.userId, kind: 'READING_QUEUED', resourceId: input.recordId });
+    }
+    return { id, needsJob: !genetic };
+  }
+
+  /** Starts a created reading after its transaction committed. Never throws. */
+  kick(readingId: string, patientProfileId: string): void {
+    if (!this.autoStart) return;
+    const task = this.runOne(readingId, patientProfileId)
+      .catch(() => this.log('reading start failed'))
+      .finally(() => this.inflight.delete(task));
+    this.inflight.add(task);
+  }
+
+  /** Runs (or dispatches) one queued reading. */
+  async runOne(readingId: string, patientProfileId: string): Promise<void> {
+    await runAsPatient(patientProfileId, async () => {
+      const claimed = await runTransaction(this.prisma, async (tx) => {
+        const reading = await tx.recordReading.findFirst({ where: { id: readingId, patientProfileId, supersededAt: null, status: 'queued' } });
+        if (!reading) return null;
+        const record = await tx.healthRecord.findFirst({
+          where: { id: reading.recordId, patientProfileId },
+          include: { pages: { orderBy: { position: 'asc' }, include: { document: true } } },
+        });
+        if (!record) return null;
+        await tx.recordReading.update({
+          where: { id: readingId },
+          data: { status: 'reading', startedAt: new Date(), attempts: { increment: 1 }, providerName: this.providerName },
+        });
+        return { reading, record };
+      });
+      if (!claimed) return;
+      const { reading, record } = claimed;
+
+      const first = record.pages[0]?.document;
+      const isPdf = first?.mimeType === 'application/pdf';
+      const page = record.pages[0];
+      const pageCount = isPdf ? (first?.pageCount ?? 1) : record.pages.length;
+      const pageRange = isPdf && page?.pdfPageFrom && page.pdfPageTo ? { from: page.pdfPageFrom, to: page.pdfPageTo } : undefined;
+      const requestedType = isDocumentType(reading.requestedType) ? reading.requestedType : null;
+
+      if (this.options.dispatcher) {
+        const message: ReadingWorkMessage = {
+          version: 2,
+          readingId,
+          patientProfileId,
+          requestedType,
+          pageCount,
+          ...(pageRange ? { pageRange } : {}),
+          pages: record.pages.map((p) => ({ storageKey: p.document.storageKey, mimeType: p.document.mimeType as 'image/jpeg' | 'image/png' | 'application/pdf' })),
+        };
+        try {
+          await this.options.dispatcher.dispatch(message);
+        } catch {
+          // Back to queued: the sweep sends it again.
+          await this.setStatus(readingId, 'queued');
+        }
+        return;
+      }
+
+      let result: ReadingResultMessage;
+      try {
+        const pages: ReadingInput['pages'] = [];
+        for (const p of record.pages) pages.push({ mimeType: p.document.mimeType, data: await this.storage.getObjectBuffer(p.document.storageKey, patientProfileId) });
+        const payload = await runReading(this.options.provider, { pages, pageCount, pageRange }, requestedType);
+        result = { version: 2, readingId, patientProfileId, outcome: 'SUCCEEDED', payload };
+      } catch (err) {
+        result = { version: 2, readingId, patientProfileId, outcome: 'FAILED', failureCode: describeFailure(err) };
+      }
+      await this.applyResult(result);
+    });
+  }
+
+  private async setStatus(readingId: string, status: 'queued' | 'reading'): Promise<void> {
+    await runTransaction(this.prisma, (tx) => tx.recordReading.updateMany({ where: { id: readingId, supersededAt: null }, data: { status } }));
+  }
+
+  /**
+   * Records a worker's (or the inline run's) outcome. Dropped when the reading is out of date or already
+   * finished. The payload is checked and cleaned again here: the worker is not trusted to have done it.
+   */
+  async applyResult(message: ReadingResultMessage): Promise<boolean> {
+    return runAsPatient(message.patientProfileId, async () => {
+      try {
+        return await runTransaction(this.prisma, async (tx) => {
+          const reading = await tx.recordReading.findFirst({
+            where: { id: message.readingId, patientProfileId: message.patientProfileId, supersededAt: null },
+          });
+          if (!reading || (reading.status !== 'reading' && reading.status !== 'queued')) return false;
+          const record = await tx.healthRecord.findFirst({
+            where: { id: reading.recordId, patientProfileId: message.patientProfileId },
+            include: { pages: { orderBy: { position: 'asc' }, include: { document: true } } },
+          });
+          if (!record) return false;
+          const first = record.pages[0]?.document;
+          const pageCount = first?.mimeType === 'application/pdf' ? (first.pageCount ?? 1) : record.pages.length;
+
+          let output: ReadingOutput | null = null;
+          let failure: FailureCode | null = null;
+          if (message.outcome === 'FAILED') {
+            failure = message.failureCode;
+          } else {
+            try {
+              output = reparseReadingOutput(message.payload, pageCount);
+              // A reading made for a confirmed type must be for that type.
+              if (reading.requestedType && output.extractedType !== reading.requestedType) failure = 'INVALID_OUTPUT';
+            } catch {
+              failure = 'INVALID_OUTPUT';
+            }
+          }
+
+          if (failure || !output) {
+            await tx.recordReading.update({ where: { id: reading.id }, data: { status: 'failed', failureCode: failure ?? 'INVALID_OUTPUT', completedAt: new Date() } });
+            await recordAudit(tx, { userId: reading.requestedByUserId, kind: 'READING_FAILED', resourceId: record.id });
+            return true;
+          }
+
+          const sections: Record<string, { found: string; decision: null }> = {};
+          for (const [g, found] of Object.entries(output.sections)) sections[g] = { found, decision: null };
+          const classified = reading.requestedType === null;
+          await tx.recordReading.update({
+            where: { id: reading.id },
+            data: {
+              status: 'read',
+              failureCode: null,
+              completedAt: new Date(),
+              ...(classified ? { suggestedType: output.suggestedType, typeUncertain: output.typeUncertain } : {}),
+              extractedType: output.extractedType,
+              contentRead: output.contentRead,
+              mixedSegments: output.segments ? (output.segments as unknown as Prisma.InputJsonValue) : Prisma.DbNull,
+              sections,
+            },
+          });
+          await this.writeItems(tx, { id: reading.id, recordId: record.id, patientProfileId: record.patientProfileId }, output.items);
+          // Genetic is private by default from the moment it is suggested (CLR-08).
+          if (output.suggestedType && !typeDef(output.suggestedType).contentRead && !record.isRestricted) {
+            await tx.healthRecord.update({ where: { id: record.id }, data: { isRestricted: true } });
+          }
+          await recordAudit(tx, { userId: reading.requestedByUserId, kind: 'READ', resourceId: record.id });
+          await syncRecord(tx, record.id);
+          return true;
+        });
+      } catch {
+        this.log('reading result could not be recorded');
+        return false;
+      }
+    });
+  }
+
+  /** Writes items and their fields for a reading. */
+  async writeItems(
+    tx: Tx,
+    reading: { id: string; recordId: string; patientProfileId: string },
+    items: ReadingOutput['items'],
+    startPosition = 0,
+  ): Promise<void> {
+    const positions = new Map<string, number>();
+    const itemRows: Prisma.RecordReadingItemCreateManyInput[] = [];
+    const fieldRows: Prisma.RecordReadingFieldCreateManyInput[] = [];
+    for (const item of items) {
+      const position = positions.get(item.group) ?? startPosition;
+      positions.set(item.group, position + 1);
+      const itemId = crypto.randomUUID();
+      itemRows.push({
+        id: itemId,
+        readingId: reading.id,
+        recordId: reading.recordId,
+        patientProfileId: reading.patientProfileId,
+        groupKey: item.group,
+        kind: item.kind,
+        position,
+        section: item.section,
+        sourcePage: item.sourcePage,
+        crop: item.crop ?? Prisma.DbNull,
+        asWritten: item.asWritten,
+        state: 'needs_check',
+        origin: 'read',
+      });
+      item.fields.forEach((f, i) => {
+        fieldRows.push({
+          id: crypto.randomUUID(),
+          itemId,
+          recordId: reading.recordId,
+          patientProfileId: reading.patientProfileId,
+          key: f.key,
+          position: i,
+          asWritten: f.asWritten,
+          readValue: f.readValue,
+          source: 'read',
+          unclear: f.unclear,
+          history: [],
+        });
+      });
+    }
+    if (itemRows.length) await tx.recordReadingItem.createMany({ data: itemRows });
+    if (fieldRows.length) await tx.recordReadingField.createMany({ data: fieldRows });
+  }
+
+  /**
+   * Readings that never got an answer (worker gone, message lost): sent again up to MAX_ATTEMPTS times, then
+   * failed. Runs as trusted system code across patients, never for a patient request.
+   */
+  async recoverStale(staleMs: number = STALE_MS): Promise<number> {
+    return runAsSystem(async () => {
+      const cutoff = new Date(Date.now() - staleMs);
+      const stale = await this.prisma.recordReading.findMany({
+        where: { supersededAt: null, status: { in: ['queued', 'reading'] }, updatedAt: { lt: cutoff } },
+        select: { id: true, patientProfileId: true, attempts: true, recordId: true, requestedByUserId: true },
+        take: 50,
+      });
+      let n = 0;
+      for (const r of stale) {
+        if (r.attempts >= MAX_ATTEMPTS) {
+          await runAsPatient(r.patientProfileId, () =>
+            runTransaction(this.prisma, async (tx) => {
+              const changed = await tx.recordReading.updateMany({
+                where: { id: r.id, supersededAt: null, status: { in: ['queued', 'reading'] } },
+                data: { status: 'failed', failureCode: 'TIMEOUT', completedAt: new Date() },
+              });
+              if (changed.count === 1) await recordAudit(tx, { userId: r.requestedByUserId, kind: 'READING_FAILED', resourceId: r.recordId });
+            }),
+          );
+        } else {
+          await runAsPatient(r.patientProfileId, async () => {
+            await runTransaction(this.prisma, (tx) => tx.recordReading.updateMany({ where: { id: r.id, status: 'reading', supersededAt: null }, data: { status: 'queued' } }));
+            await this.runOne(r.id, r.patientProfileId);
+          });
+        }
+        n += 1;
+      }
+      return n;
+    });
+  }
+}
+
+/**
+ * Recomputes what the record itself carries from its current reading: the verification status (RX-VER-01) and
+ * the document date, which comes only from a details card the person has checked (B3). Called after every
+ * change that can move either.
+ */
+export async function syncRecord(tx: Tx, recordId: string): Promise<{ status: string; documentDate: string | null }> {
+  const record = await tx.healthRecord.findUniqueOrThrow({ where: { id: recordId }, select: { documentType: true } });
+  const type = typeOrNull(record.documentType);
+  const reading = await tx.recordReading.findFirst({
+    where: { recordId, supersededAt: null },
+    include: { items: { include: { fields: true } } },
+  });
+  let status = 'unverified';
+  let documentDate: string | null = null;
+  if (type && reading && reading.extractedType === type) {
+    const like = itemsAsLike((reading as ReadingRow).items);
+    status = computeVerification(type, like, sectionsOf(reading)).status;
+    documentDate = documentDateOf(type, like, true);
+  }
+  await tx.healthRecord.update({
+    where: { id: recordId },
+    data: { verificationStatus: status, documentDate: documentDate ? new Date(`${documentDate}T00:00:00.000Z`) : null },
+  });
+  return { status, documentDate };
+}

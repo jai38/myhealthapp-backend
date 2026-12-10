@@ -16,16 +16,17 @@ const ADMIN_URL = process.env.TEST_RLS_DATABASE_URL;
 const ROLE = 'ayoreni_rls_test_app';
 const PASSWORD = crypto.randomBytes(12).toString('hex');
 const TABLES = [
-  'patient_profiles', 'documents', 'upload_intents', 'extraction_jobs', 'prescriptions', 'prescription_items',
+  'patient_profiles', 'documents', 'upload_intents', 'prescriptions', 'prescription_items',
   'timeline_events', 'medications', 'dose_logs', 'patient_access',
+  'health_records', 'health_record_pages', 'record_readings', 'record_reading_items', 'record_reading_fields',
 ];
 
 describe.skipIf(!ADMIN_URL)('row-level security on Postgres', () => {
   let admin: PrismaClient;
   let appBase: PrismaClient;
   let app: PrismaClient;
-  const A = { user: crypto.randomUUID(), patient: crypto.randomUUID(), med: crypto.randomUUID() };
-  const B = { user: crypto.randomUUID(), patient: crypto.randomUUID(), med: crypto.randomUUID() };
+  const A = { user: crypto.randomUUID(), patient: crypto.randomUUID(), med: crypto.randomUUID(), record: crypto.randomUUID(), reading: crypto.randomUUID(), item: crypto.randomUUID() };
+  const B = { user: crypto.randomUUID(), patient: crypto.randomUUID(), med: crypto.randomUUID(), record: crypto.randomUUID(), reading: crypto.randomUUID(), item: crypto.randomUUID() };
 
   beforeAll(async () => {
     admin = new PrismaClient({ datasourceUrl: ADMIN_URL });
@@ -41,6 +42,9 @@ describe.skipIf(!ADMIN_URL)('row-level security on Postgres', () => {
       await admin.patientProfile.create({ data: { id: p.patient, userId: p.user, fullName: 'Asha Test' } });
       await admin.patientAccess.create({ data: { userId: p.user, patientProfileId: p.patient } });
       await admin.medication.create({ data: { id: p.med, patientProfileId: p.patient, nameAsWritten: 'Testmed A 500 mg', dosageForm: 'TABLET' } });
+      await admin.healthRecord.create({ data: { id: p.record, patientProfileId: p.patient } });
+      await admin.recordReading.create({ data: { id: p.reading, recordId: p.record, patientProfileId: p.patient, requestedByUserId: p.user } });
+      await admin.recordReadingItem.create({ data: { id: p.item, readingId: p.reading, recordId: p.record, patientProfileId: p.patient, groupKey: 'details', kind: 'details', position: 0 } });
     }
 
     const url = new URL(ADMIN_URL!);
@@ -144,5 +148,37 @@ describe.skipIf(!ADMIN_URL)('row-level security on Postgres', () => {
   it('runAsSystem sees every patient, as sign-in and background jobs need', async () => {
     const meds = await runAsSystem(async () => await app.medication.findMany({ where: { id: { in: [A.med, B.med] } } }));
     expect(meds.map((m) => m.id).sort()).toEqual([A.med, B.med].sort());
+  });
+
+  // Phase 5: health records and their readings are patient rows too.
+  it("health records, readings and reading items: scoped to A, none of B's are visible", async () => {
+    const [records, readings, items] = await runAsPatient(A.patient, async () => [
+      (await app.healthRecord.findMany({ where: { id: { in: [A.record, B.record] } } })).map((r) => r.id),
+      (await app.recordReading.findMany({ where: { id: { in: [A.reading, B.reading] } } })).map((r) => r.id),
+      (await app.recordReadingItem.findMany({ where: { id: { in: [A.item, B.item] } } })).map((r) => r.id),
+    ]);
+    expect(records).toEqual([A.record]);
+    expect(readings).toEqual([A.reading]);
+    expect(items).toEqual([A.item]);
+  });
+
+  it("can't add a reading or item to another patient's record while scoped to A", async () => {
+    await expect(runAsPatient(A.patient, async () =>
+      await app.recordReading.create({ data: { recordId: B.record, patientProfileId: B.patient, requestedByUserId: A.user } }))).rejects.toThrow();
+    await expect(runAsPatient(A.patient, async () =>
+      await app.recordReadingItem.create({ data: { readingId: B.reading, recordId: B.record, patientProfileId: B.patient, groupKey: 'details', kind: 'details', position: 1 } }))).rejects.toThrow();
+  });
+
+  it("can't change or delete another patient's record or reading while scoped to A", async () => {
+    const updated = await runAsPatient(A.patient, async () => await app.healthRecord.updateMany({ where: { id: B.record }, data: { title: 'x' } }));
+    expect(updated.count).toBe(0);
+    const deleted = await runAsPatient(A.patient, async () => await app.recordReadingItem.deleteMany({ where: { id: B.item } }));
+    expect(deleted.count).toBe(0);
+    expect(await runAsPatient(A.patient, async () => await app.recordReading.findUnique({ where: { id: B.reading } }))).toBeNull();
+  });
+
+  it('fails closed for records: a connection that sets nothing sees no health records or readings', async () => {
+    expect(await appBase.$queryRawUnsafe(`SELECT id FROM health_records WHERE id IN ('${A.record}', '${B.record}')`)).toEqual([]);
+    expect(await appBase.$queryRawUnsafe(`SELECT id FROM record_readings WHERE id IN ('${A.reading}', '${B.reading}')`)).toEqual([]);
   });
 });
