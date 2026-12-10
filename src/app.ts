@@ -61,6 +61,8 @@ import { TimelineRepository, PrismaTimelineRepository } from './modules/timeline
 import { MedicationRepository, PrismaMedicationRepository } from './modules/medications/medication-repository.js';
 import { PatientProfileRepository, PrismaPatientProfileRepository } from './modules/auth/patient-profile-repository.js';
 import { createDocumentRouter } from './modules/documents/routes.js';
+import { RecordService } from './modules/records/records.js';
+import { createRecordRouter } from './modules/records/routes.js';
 import { createPrescriptionRouter } from './modules/prescriptions/routes.js';
 import { TimelineService } from './modules/timeline/timeline-service.js';
 import { createTimelineRouter } from './modules/timeline/routes.js';
@@ -317,6 +319,13 @@ export const createApp = (options?: AppOptions): Express => {
     `${env.API_PREFIX}/documents`,
     ...patientGuard,
     createDocumentRouter(documentService)
+  );
+
+  // Plan v2 Phase 4 T1: health records (one PDF or up to 20 photos as pages).
+  app.use(
+    `${env.API_PREFIX}/records`,
+    ...patientGuard,
+    createRecordRouter(new RecordService(getPrismaClient(), storageProvider))
   );
 
   app.use(

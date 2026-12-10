@@ -98,6 +98,14 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`GET ${API}/documents/:documentId/signed-url`]: { kind: 'owned', params: { documentId: 'documentId' } },
   [`GET ${API}/documents/`]: { kind: 'collection' },
 
+  // ---- records (Plan v2 Phase 4 T1) ----
+  [`POST ${API}/records/`]: { kind: 'collection', body: (r) => ({ documentIds: [r.documentId] }) },
+  [`GET ${API}/records/`]: { kind: 'collection' },
+  [`GET ${API}/records/:id`]: { kind: 'owned', params: { id: 'recordId' } },
+  [`PATCH ${API}/records/:id`]: { kind: 'owned', params: { id: 'recordId' }, body: () => ({ title: 'renamed by B' }) },
+  [`DELETE ${API}/records/:id`]: { kind: 'owned', params: { id: 'recordId' } },
+  [`GET ${API}/records/:id/pages/:pageId/signed-url`]: { kind: 'owned', params: { id: 'recordId', pageId: 'recordPageId' } },
+
   // ---- prescriptions and extraction jobs ----
   [`POST ${API}/prescriptions/extract-job`]: {
     kind: 'owned',
@@ -297,7 +305,7 @@ describe('Invariant: every registered route is isolated per patient', () => {
    * every patient-data route answers 404 to User A's valid token, so no route skips the guard.
    */
   it('every patient-data route goes through the access guard (revoked access is 404 everywhere)', async () => {
-    const DATA = /^\/api\/v1\/(documents|prescriptions|timeline|medications|patient)\b/;
+    const DATA = /^\/api\/v1\/(documents|records|prescriptions|timeline|medications|patient)\b/;
     const dataRoutes = entries().filter(([key]) => DATA.test(key.split(' ')[1]!));
     expect(dataRoutes.length).toBeGreaterThan(25);
     await w.revokeAccess(w.A);

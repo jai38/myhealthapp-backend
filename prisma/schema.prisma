@@ -215,19 +215,21 @@ model PatientProfile {
   createdAt             DateTime  @default(now()) @map("created_at")
   updatedAt             DateTime  @updatedAt @map("updated_at")
 
-  user             User              @relation(fields: [userId], references: [id], onDelete: Cascade)
-  access           PatientAccess[]
-  healthProfile    HealthProfile?
-  allergies        Allergy[]
-  implants         Implant[]
-  emergencyContact EmergencyContact?
-  documents        Document[]
-  uploadIntents    UploadIntent[]
-  extractionJobs   ExtractionJob[]
-  prescriptions    Prescription[]
-  timelineEvents   TimelineEvent[]
-  medications      Medication[]
-  doseLogs         DoseLog[]
+  user              User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  access            PatientAccess[]
+  healthProfile     HealthProfile?
+  allergies         Allergy[]
+  implants          Implant[]
+  emergencyContact  EmergencyContact?
+  documents         Document[]
+  healthRecords     HealthRecord[]
+  healthRecordPages HealthRecordPage[]
+  uploadIntents     UploadIntent[]
+  extractionJobs    ExtractionJob[]
+  prescriptions     Prescription[]
+  timelineEvents    TimelineEvent[]
+  medications       Medication[]
+  doseLogs          DoseLog[]
 
   @@map("patient_profiles")
 }
@@ -254,6 +256,7 @@ model Document {
   prescriptionItems PrescriptionItem[]
   timelineEvents    TimelineEvent[]
   medications       Medication[]
+  recordPage        HealthRecordPage?
 
   @@index([patientProfileId])
   @@map("documents")
@@ -701,4 +704,40 @@ model EmergencyContact {
   patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
 
   @@map("emergency_contacts")
+}
+
+/// A health record (Plan v2 Phase 4 T1): one PDF or 1 to 20 images, as ordered pages. A page points at a
+/// confirmed Document, so every stored file keeps the upload checks and the key documents/<patient>/<uuid>.
+/// title is null until the person renames it (the API shows "Health record · <date>"). deletedAt hides the
+/// record at once and keeps the files (D3: the retention rule is a legal gate). Nothing here is read by AI yet.
+model HealthRecord {
+  id               String    @id @default(uuid()) @db.Uuid
+  patientProfileId String    @map("patient_profile_id") @db.Uuid
+  title            String?
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+  deletedAt        DateTime? @map("deleted_at")
+
+  patientProfile PatientProfile     @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  pages          HealthRecordPage[]
+
+  @@index([patientProfileId, deletedAt, createdAt])
+  @@map("health_records")
+}
+
+/// One page of a record. documentId is unique: an upload belongs to at most one record.
+model HealthRecordPage {
+  id               String   @id @default(uuid()) @db.Uuid
+  recordId         String   @map("record_id") @db.Uuid
+  patientProfileId String   @map("patient_profile_id") @db.Uuid
+  documentId       String   @unique @map("document_id") @db.Uuid
+  position         Int
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  record         HealthRecord   @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  document       Document       @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@unique([recordId, position])
+  @@map("health_record_pages")
 }

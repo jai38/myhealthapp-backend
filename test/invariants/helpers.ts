@@ -133,6 +133,8 @@ export interface PatientAResources {
   doseId: string;
   allergyId: string;
   implantId: string;
+  recordId: string;
+  recordPageId: string;
 }
 
 /** Builds a full set of resources owned by Patient A. */
@@ -193,6 +195,13 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
     .send({ name: 'Asha Test contact', relationship: 'Sister', phone: '9876543210' });
   if (contact.status !== 200) throw new Error(`emergency contact failed: ${contact.status}`);
 
+  const recordDoc = await uploadDocument(w, w.A, 'record-page.pdf');
+  const record = await request(w.app)
+    .post(`${API}/records`)
+    .set('Authorization', w.A.token)
+    .send({ documentIds: [recordDoc.documentId] });
+  if (record.status !== 201) throw new Error(`record failed: ${record.status} ${JSON.stringify(record.body)}`);
+
   return {
     documentId,
     storageKey,
@@ -205,5 +214,7 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
     doseId: doses.body.data[0].id,
     allergyId: allergy.body.data.id,
     implantId: implant.body.data.id,
+    recordId: record.body.data.id,
+    recordPageId: record.body.data.pages[0].id,
   };
 }
