@@ -17,7 +17,7 @@ const ROLE = 'ayoreni_rls_test_app';
 const PASSWORD = crypto.randomBytes(12).toString('hex');
 const TABLES = [
   'patient_profiles', 'documents', 'upload_intents', 'prescriptions', 'prescription_items',
-  'timeline_events', 'medications', 'dose_logs', 'patient_access',
+  'timeline_events', 'courses', 'course_detail_history', 'schedule_versions', 'intake_entries', 'patient_access',
   'health_records', 'health_record_pages', 'record_readings', 'record_reading_items', 'record_reading_fields',
 ];
 
@@ -41,7 +41,7 @@ describe.skipIf(!ADMIN_URL)('row-level security on Postgres', () => {
       await admin.user.create({ data: { id: p.user, phoneE164: `+9198765${String(Math.floor(Math.random() * 1e5)).padStart(5, '0')}`, authProvider: 'PHONE', isVerified: true } });
       await admin.patientProfile.create({ data: { id: p.patient, userId: p.user, fullName: 'Asha Test' } });
       await admin.patientAccess.create({ data: { userId: p.user, patientProfileId: p.patient } });
-      await admin.medication.create({ data: { id: p.med, patientProfileId: p.patient, nameAsWritten: 'Testmed A 500 mg', dosageForm: 'TABLET' } });
+      await admin.course.create({ data: { id: p.med, patientProfileId: p.patient, kind: 'medicine', nameAsWritten: 'Testmed A 500 mg' } });
       await admin.healthRecord.create({ data: { id: p.record, patientProfileId: p.patient } });
       await admin.recordReading.create({ data: { id: p.reading, recordId: p.record, patientProfileId: p.patient, requestedByUserId: p.user } });
       await admin.recordReadingItem.create({ data: { id: p.item, readingId: p.reading, recordId: p.record, patientProfileId: p.patient, groupKey: 'details', kind: 'details', position: 0 } });
@@ -62,7 +62,7 @@ describe.skipIf(!ADMIN_URL)('row-level security on Postgres', () => {
   it('raw SQL as the owning app role, scoped to A, sees none of B', async () => {
     const rows = await appBase.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT set_config('app.patient_id', ${A.patient}, true), set_config('app.rls_bypass', 'off', true)`;
-      return tx.$queryRawUnsafe<Array<{ id: string }>>(`SELECT id FROM medications WHERE id IN ('${A.med}', '${B.med}')`);
+      return tx.$queryRawUnsafe<Array<{ id: string }>>(`SELECT id FROM courses WHERE id IN ('${A.med}', '${B.med}')`);
     });
     expect(rows.map((r) => r.id)).toEqual([A.med]);
 
@@ -77,13 +77,13 @@ describe.skipIf(!ADMIN_URL)('row-level security on Postgres', () => {
     await expect(
       appBase.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT set_config('app.patient_id', ${A.patient}, true), set_config('app.rls_bypass', 'off', true)`;
-        await tx.medication.create({ data: { patientProfileId: B.patient, nameAsWritten: 'Testmed B', dosageForm: 'TABLET' } });
+        await tx.course.create({ data: { patientProfileId: B.patient, kind: 'medicine', nameAsWritten: 'Testmed B' } });
       }),
     ).rejects.toThrow();
     await expect(
       appBase.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT set_config('app.patient_id', ${A.patient}, true), set_config('app.rls_bypass', 'off', true)`;
-        const n = await tx.$executeRawUnsafe(`UPDATE medications SET notes = 'x' WHERE id = '${B.med}'`);
+        const n = await tx.$executeRawUnsafe(`UPDATE courses SET notes = 'x' WHERE id = '${B.med}'`);
         if (n !== 0) throw new Error('updated another patient');
       }),
     ).resolves.toBeUndefined();
@@ -91,20 +91,20 @@ describe.skipIf(!ADMIN_URL)('row-level security on Postgres', () => {
 
   it("the API's scoped client, inside a patient request, returns only that patient's rows even with no filter", async () => {
     // Queries run when awaited, so they're awaited inside the scope, as route handlers do.
-    const meds = await runAsPatient(A.patient, async () => await app.medication.findMany({ where: { id: { in: [A.med, B.med] } } }));
+    const meds = await runAsPatient(A.patient, async () => await app.course.findMany({ where: { id: { in: [A.med, B.med] } } }));
     expect(meds.map((m) => m.id)).toEqual([A.med]);
-    expect(await runAsPatient(A.patient, async () => await app.medication.findUnique({ where: { id: B.med } }))).toBeNull();
+    expect(await runAsPatient(A.patient, async () => await app.course.findUnique({ where: { id: B.med } }))).toBeNull();
     expect(await runAsPatient(A.patient, async () => await app.patientProfile.findUnique({ where: { id: B.patient } }))).toBeNull();
-    const deleted = await runAsPatient(A.patient, async () => await app.medication.deleteMany({ where: { id: B.med } }));
+    const deleted = await runAsPatient(A.patient, async () => await app.course.deleteMany({ where: { id: B.med } }));
     expect(deleted.count).toBe(0);
   });
 
   it('a request handler awaiting a repository call stays scoped across awaits', async () => {
     const handler = async () => {
       await new Promise((r) => setTimeout(r, 5));
-      const first = await app.medication.findMany({ where: { id: { in: [A.med, B.med] } } });
+      const first = await app.course.findMany({ where: { id: { in: [A.med, B.med] } } });
       await new Promise((r) => setImmediate(r));
-      const second = await app.medication.count({ where: { id: { in: [A.med, B.med] } } });
+      const second = await app.course.count({ where: { id: { in: [A.med, B.med] } } });
       return { first: first.map((m) => m.id), second };
     };
     expect(await runAsPatient(A.patient, handler)).toEqual({ first: [A.med], second: 1 });
@@ -112,19 +112,19 @@ describe.skipIf(!ADMIN_URL)('row-level security on Postgres', () => {
 
   it('interactive transactions inside a patient request are scoped too', async () => {
     const ids = await runAsPatient(A.patient, async () =>
-      await runTransaction(app, async (tx) => (await tx.medication.findMany({ where: { id: { in: [A.med, B.med] } } })).map((m) => m.id)),
+      await runTransaction(app, async (tx) => (await tx.course.findMany({ where: { id: { in: [A.med, B.med] } } })).map((m) => m.id)),
     );
     expect(ids).toEqual([A.med]);
   });
 
   it('fails closed: a connection that sets nothing sees and writes no patient rows', async () => {
-    const seen = await appBase.$queryRawUnsafe<Array<{ id: string }>>(`SELECT id FROM medications WHERE id IN ('${A.med}', '${B.med}')`);
+    const seen = await appBase.$queryRawUnsafe<Array<{ id: string }>>(`SELECT id FROM courses WHERE id IN ('${A.med}', '${B.med}')`);
     expect(seen).toEqual([]);
     const profiles = await appBase.$queryRawUnsafe<Array<{ id: string }>>(`SELECT id FROM patient_profiles WHERE id IN ('${A.patient}', '${B.patient}')`);
     expect(profiles).toEqual([]);
     // The base client (no scoping wrapper) is refused too.
-    expect(await appBase.medication.findMany({ where: { id: { in: [A.med, B.med] } } })).toEqual([]);
-    await expect(appBase.medication.create({ data: { patientProfileId: A.patient, nameAsWritten: 'x', dosageForm: 'TABLET' } })).rejects.toThrow();
+    expect(await appBase.course.findMany({ where: { id: { in: [A.med, B.med] } } })).toEqual([]);
+    await expect(appBase.course.create({ data: { patientProfileId: A.patient, kind: 'medicine', nameAsWritten: 'x' } })).rejects.toThrow();
   });
 
   it('every patient table has row-level security on and forced', async () => {
@@ -140,13 +140,13 @@ describe.skipIf(!ADMIN_URL)('row-level security on Postgres', () => {
   });
 
   it('no context means no access: a query outside any scope reads nothing and writes nothing', async () => {
-    expect(await app.medication.findMany({ where: { id: { in: [A.med, B.med] } } })).toEqual([]);
+    expect(await app.course.findMany({ where: { id: { in: [A.med, B.med] } } })).toEqual([]);
     expect(await app.patientProfile.findMany({ where: { id: { in: [A.patient, B.patient] } } })).toEqual([]);
-    await expect(app.medication.create({ data: { patientProfileId: A.patient, nameAsWritten: 'x', dosageForm: 'TABLET' } })).rejects.toThrow();
+    await expect(app.course.create({ data: { patientProfileId: A.patient, kind: 'medicine', nameAsWritten: 'x' } })).rejects.toThrow();
   });
 
   it('runAsSystem sees every patient, as sign-in and background jobs need', async () => {
-    const meds = await runAsSystem(async () => await app.medication.findMany({ where: { id: { in: [A.med, B.med] } } }));
+    const meds = await runAsSystem(async () => await app.course.findMany({ where: { id: { in: [A.med, B.med] } } }));
     expect(meds.map((m) => m.id).sort()).toEqual([A.med, B.med].sort());
   });
 

@@ -31,7 +31,7 @@ describe('Error shapes', () => {
   describe('a malformed JSON body', () => {
     const cases: Array<[string, string, boolean]> = [
       ['POST', `${API}/auth/login`, false],
-      ['POST', `${API}/medications`, true],
+      ['POST', `${API}/courses`, true],
       ['POST', `${API}/documents/confirm-upload`, true],
     ];
 
@@ -46,7 +46,7 @@ describe('Error shapes', () => {
 
     it('a body over 1 MB answers 413 PAYLOAD_TOO_LARGE', async () => {
       const res = await request(app)
-        .post(`${API}/medications`)
+        .post(`${API}/courses`)
         .set('Authorization', TOKEN)
         .set('Content-Type', 'application/json')
         .send(JSON.stringify({ notes: 'x'.repeat(1024 * 1024 + 10) }));
@@ -77,11 +77,10 @@ describe('Error shapes', () => {
       expect(res.body.error.fields[0].path).toBe('segments');
     });
 
-    it('medications', async () => {
-      const res = await request(app).post(`${API}/medications`).set('Authorization', TOKEN).send({ nameAsWritten: '' });
+    it('courses', async () => {
+      const res = await request(app).post(`${API}/courses`).set('Authorization', TOKEN).send({ kind: 'medicine', nameAsWritten: '', schedule: { times: ['08:00'] } });
       expect(res.status).toBe(400);
       expect(res.body.error.code).toBe('VALIDATION_ERROR');
-      expect(res.body.error.details).toBeTypeOf('object');
       expectFields(res.body);
       expect(res.body.error.fields[0].path).toBe('nameAsWritten');
     });

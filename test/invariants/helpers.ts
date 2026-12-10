@@ -102,9 +102,9 @@ export interface PatientAResources {
   storageKey: string;
   prescriptionId: string;
   eventId: string;
-  medicationId: string;
-  manualMedicationId: string;
-  doseId: string;
+  /** An active course with two explicit times, and one intake entry (taken) recorded on it. */
+  courseId: string;
+  intakeId: string;
   allergyId: string;
   implantId: string;
   recordId: string;
@@ -152,16 +152,16 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
   void second;
 
   const timeline = await request(w.app).get(`${API}/timeline`).set('Authorization', w.A.token);
-  const meds = await request(w.app).get(`${API}/medications`).set('Authorization', w.A.token);
-
-  const manual = await request(w.app)
-    .post(`${API}/medications`)
+  const course = await request(w.app)
+    .post(`${API}/courses`)
     .set('Authorization', w.A.token)
-    .send({ nameAsWritten: 'Manual-A-Med', reminderTimes: ['08:00', '20:00'] });
-  if (manual.status !== 201) throw new Error(`manual med failed: ${manual.status} ${JSON.stringify(manual.body)}`);
-
-  const doses = await request(w.app).get(`${API}/medications/doses`).set('Authorization', w.A.token);
-  if (!doses.body.data?.length) throw new Error('no doses were generated for Patient A');
+    .send({ kind: 'medicine', nameAsWritten: 'Manual-A-Med', schedule: { times: ['08:00', '20:00'] } });
+  if (course.status !== 201) throw new Error(`course failed: ${course.status} ${JSON.stringify(course.body)}`);
+  const intake = await request(w.app)
+    .post(`${API}/courses/${course.body.data.id}/intakes`)
+    .set('Authorization', w.A.token)
+    .send({ status: 'taken' });
+  if (intake.status !== 201) throw new Error(`intake failed: ${intake.status} ${JSON.stringify(intake.body)}`);
 
   const allergy = await request(w.app)
     .post(`${API}/patient/allergies`)
@@ -210,9 +210,8 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
     storageKey,
     prescriptionId: rx.prescription.id,
     eventId: timeline.body.data[0].id,
-    medicationId: meds.body.data[0].id,
-    manualMedicationId: manual.body.data.id,
-    doseId: doses.body.data[0].id,
+    courseId: course.body.data.id,
+    intakeId: intake.body.data.entry.id,
     allergyId: allergy.body.data.id,
     implantId: implant.body.data.id,
     recordId: record.body.data.id,

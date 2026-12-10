@@ -434,7 +434,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       const me = await request(w.app).get(`${API}/auth/me`).set('Authorization', `Bearer ${s.accessToken}`);
       expect(me.body.data).toEqual({ userId: user.id, patientProfileId: user.patientProfileId, phone: E164, profileComplete: false });
 
-      const meds = await request(w.app).get(`${API}/medications`).set('Authorization', `Bearer ${s.accessToken}`);
+      const meds = await request(w.app).get(`${API}/courses`).set('Authorization', `Bearer ${s.accessToken}`);
       expect(meds.status).toBe(403);
       expect(meds.body.error.code).toBe('ACCOUNT_INCOMPLETE');
 
@@ -444,7 +444,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       const after = await request(w.app).get(`${API}/auth/me`).set('Authorization', `Bearer ${s.accessToken}`);
       expect(after.body.data).toMatchObject({ fullName: 'Asha Test', profileComplete: true, phone: E164 });
       expect(after.body.data).not.toHaveProperty('email');
-      expect((await request(w.app).get(`${API}/medications`).set('Authorization', `Bearer ${s.accessToken}`)).status).toBe(200);
+      expect((await request(w.app).get(`${API}/courses`).set('Authorization', `Bearer ${s.accessToken}`)).status).toBe(200);
     });
 
     it('a second sign-in on the same device is not a new user and needs no second factor', async () => {
@@ -531,13 +531,16 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       await completeAccount(w, a.accessToken);
       await completeAccount(w, b.accessToken, { fullName: 'Ravi Test' });
       const created = await request(w.app)
-        .post(`${API}/medications`)
+        .post(`${API}/courses`)
         .set('Authorization', `Bearer ${a.accessToken}`)
-        .send({ nameAsWritten: 'Testmed A 500 mg', patientProfileId: 'ignored' });
+        .send({ kind: 'medicine', nameAsWritten: 'Testmed A 500 mg', schedule: { times: ['08:00'] } });
       expect(created.status).toBe(201);
-      const userA = (await db.users()).find((u) => u.phoneE164 === E164)!;
-      expect(created.body.data.patientProfileId).toBe(userA.patientProfileId);
-      const cross = await request(w.app).get(`${API}/medications/${created.body.data.id}`).set('Authorization', `Bearer ${b.accessToken}`);
+      const spoofed = await request(w.app)
+        .post(`${API}/courses`)
+        .set('Authorization', `Bearer ${a.accessToken}`)
+        .send({ kind: 'medicine', nameAsWritten: 'Testmed A 500 mg', patientProfileId: 'ignored', schedule: { times: ['08:00'] } });
+      expect(spoofed.status).toBe(400);
+      const cross = await request(w.app).get(`${API}/courses/${created.body.data.id}`).set('Authorization', `Bearer ${b.accessToken}`);
       expect(cross.status).toBe(404);
     });
 

@@ -18,16 +18,20 @@ const ROUTES_WITH_PARAMS = [
   'GET /api/v1/prescriptions/:prescriptionId',
   'GET /api/v1/timeline/:id',
   'GET /api/v1/timeline/:id/document-url',
-  'POST /api/v1/medications/doses/:doseId/action',
-  'PATCH /api/v1/medications/doses/:doseId/action',
-  'GET /api/v1/medications/:id',
-  'GET /api/v1/medications/:id/document-url',
-  'POST /api/v1/medications/:id/activate',
-  'PATCH /api/v1/medications/:id/schedule',
-  'POST /api/v1/medications/:id/pause',
-  'POST /api/v1/medications/:id/resume',
-  'POST /api/v1/medications/:id/complete',
-  'POST /api/v1/medications/:id/discontinue',
+  'GET /api/v1/courses/:id',
+  'PATCH /api/v1/courses/:id',
+  'DELETE /api/v1/courses/:id',
+  'PUT /api/v1/courses/:id/schedule',
+  'POST /api/v1/courses/:id/pause',
+  'POST /api/v1/courses/:id/resume',
+  'POST /api/v1/courses/:id/stop',
+  'POST /api/v1/courses/:id/complete',
+  'POST /api/v1/courses/:id/extend',
+  'POST /api/v1/courses/:id/new-course',
+  'GET /api/v1/courses/:id/intakes',
+  'POST /api/v1/courses/:id/intakes',
+  'PATCH /api/v1/intakes/:id',
+  'DELETE /api/v1/intakes/:id',
   'PATCH /api/v1/patient/allergies/:id',
   'DELETE /api/v1/patient/allergies/:id',
   'PATCH /api/v1/patient/implants/:id',
@@ -185,7 +189,7 @@ describe('Error bodies never leak internals (T10)', () => {
   });
 
   it('every response carries an X-Request-Id', async () => {
-    const res = await request(app).get('/api/v1/medications/not-a-uuid').set('Authorization', token);
+    const res = await request(app).get('/api/v1/courses/not-a-uuid').set('Authorization', token);
     expect(res.headers['x-request-id']).toMatch(/^[0-9a-f-]{36}$/);
   });
 });

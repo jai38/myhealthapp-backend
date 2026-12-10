@@ -62,13 +62,13 @@ describe('dev seed world', () => {
   it('is deterministic for a seed', () => {
     const again = generateWorld({ seed: 7, bulkUsers: 15, maxRxPerUser: 25, now, doseHistoryDays: 60 });
     expect(again.users.map((u) => u.id)).toEqual(world.users.map((u) => u.id));
-    expect(again.doses.length).toBe(world.doses.length);
+    expect(again.intakes.length).toBe(world.intakes.length);
   });
 
   it('uses only reserved .test emails, unique ids and unique emails', () => {
     expect(world.users.every((u) => u.email.endsWith(`@${SEED_EMAIL_DOMAIN}`))).toBe(true);
     expect(new Set(world.users.map((u) => u.email)).size).toBe(world.users.length);
-    const all = [...world.users, ...world.profiles, ...world.documents, ...world.prescriptions, ...world.items, ...world.medications, ...world.doses, ...world.timeline].map((r) => r.id);
+    const all = [...world.users, ...world.profiles, ...world.documents, ...world.prescriptions, ...world.items, ...world.courses, ...world.schedules, ...world.intakes, ...world.timeline].map((r) => r.id);
     expect(new Set(all).size).toBe(all.length);
   });
 
@@ -77,41 +77,40 @@ describe('dev seed world', () => {
     for (const i of world.uploadIntents) expect(() => validateStorageKey(i.storageKey, i.patientProfileId)).not.toThrow();
   });
 
-  it('never creates reminders or doses for medicines that were not marked active (Rule 11)', () => {
-    const items = new Map(world.items.map((i) => [i.id, i]));
-    const dosed = new Set(world.doses.map((d) => d.medicationId));
-    for (const m of world.medications) {
-      const item = m.prescriptionItemId ? items.get(m.prescriptionItemId) : undefined;
-      if (item && !item.isActiveMedication) {
-        expect(m.reminderTimes).toBeUndefined();
-        expect(dosed.has(m.id as string)).toBe(false);
-      }
-    }
+  it('never makes a course, schedule or dose for a prescription line that was not marked active (Rule 11, B1)', () => {
+    // Courses carry no link to a prescription at all, and no course has a schedule the person did not give.
+    const withTimes = new Set(world.schedules.map((v) => v.courseId));
+    for (const c of world.courses) expect(withTimes.has(c.id as string)).toBe(true);
+    for (const v of world.schedules) expect((v.timesOfDay as string[]).length).toBeGreaterThan(0);
+    // Historical items stay as they are: not active, so nothing above is derived from them.
+    expect(world.items.some((i) => !i.isActiveMedication)).toBe(true);
   });
 
-  it('records an action time for every acted-on dose and none for pending ones (Rules 14, 15)', () => {
-    for (const d of world.doses) {
-      if (d.status === 'PENDING') expect(d.actionTime ?? null).toBeNull();
-      else expect(d.actionTime).toBeInstanceOf(Date);
+  it('writes an entry only for a dose the person acted on, and none for the rest (Rules 14, 15)', () => {
+    for (const e of world.intakes) {
+      if (e.status === 'taken') expect(e.actualAt).toBeInstanceOf(Date);
+      else expect(e.actualAt ?? null).toBeNull();
+      expect(['taken', 'skipped', 'missed']).toContain(e.status);
     }
+    // A patient who never records anything has courses and no entries at all: Not confirmed, never presumed.
     const never = world.users.find((u) => u.email.startsWith('adherence-never-records@'));
     const profile = world.profiles.find((p) => p.userId === never?.id);
-    const theirs = world.doses.filter((d) => d.patientProfileId === profile?.id);
-    expect(theirs.length).toBeGreaterThan(0);
-    expect(theirs.every((d) => d.status === 'PENDING')).toBe(true);
+    expect(world.courses.some((c) => c.patientProfileId === profile?.id)).toBe(true);
+    expect(world.intakes.filter((e) => e.patientProfileId === profile?.id)).toEqual([]);
   });
 
-  it('has no duplicate dose for the same medicine and time', () => {
-    const keys = world.doses.map((d) => `${d.medicationId}|${(d.scheduledTime as Date).toISOString()}`);
+  it('has no duplicate entry for the same medicine and dose', () => {
+    const keys = world.intakes.map((e) => `${e.courseId}|${(e.scheduledDate as Date).toISOString()}|${e.scheduledTime}`);
     expect(new Set(keys).size).toBe(keys.length);
   });
 
   it('keeps every record inside its own patient', () => {
     const docOwner = new Map(world.documents.map((d) => [d.id, d.patientProfileId]));
-    const rxOwner = new Map(world.prescriptions.map((p) => [p.id, p.patientProfileId]));
     for (const p of world.prescriptions) expect(docOwner.get(p.documentId)).toBe(p.patientProfileId);
     for (const t of world.timeline) expect(docOwner.get(t.sourceDocumentId)).toBe(t.patientProfileId);
-    for (const m of world.medications) if (m.prescriptionId) expect(rxOwner.get(m.prescriptionId)).toBe(m.patientProfileId);
+    const courseOwner = new Map(world.courses.map((c) => [c.id, c.patientProfileId]));
+    for (const e of world.intakes) expect(courseOwner.get(e.courseId)).toBe(e.patientProfileId);
+    for (const v of world.schedules) expect(courseOwner.get(v.courseId)).toBe(v.patientProfileId);
   });
 
   it('keeps name as written separate from the normalised name, and leaves uncertain names empty (Rules 12, 13)', () => {
@@ -119,10 +118,10 @@ describe('dev seed world', () => {
     expect(world.items.some((i) => i.normalizedMedicineName && i.normalizedMedicineName !== i.nameAsWritten)).toBe(true);
   });
 
-  it('covers every document, medicine and dose status', () => {
+  it('covers every document, course and entry status', () => {
     expect(new Set(world.documents.map((d) => d.status))).toEqual(new Set(['UPLOADED', 'EXTRACTING', 'READY_FOR_REVIEW', 'CONFIRMED', 'FAILED']));
-    expect(new Set(world.medications.map((m) => m.status))).toEqual(new Set(['INACTIVE', 'ACTIVE', 'PAUSED', 'COMPLETED', 'DISCONTINUED']));
-    expect(new Set(world.doses.map((d) => d.status))).toEqual(new Set(['PENDING', 'TAKEN', 'SKIPPED', 'SNOOZED', 'MISSED']));
+    expect(new Set(world.courses.map((c) => c.status))).toEqual(new Set(['ACTIVE', 'PAUSED', 'COMPLETED', 'DISCONTINUED']));
+    expect(new Set(world.intakes.map((e) => e.status))).toEqual(new Set(['taken', 'skipped', 'missed']));
   });
 });
 

@@ -341,14 +341,14 @@ describe('Plan v2 Phase 5 T1: reading', () => {
       expect((await post(a, `/records/${id}/save`, { nameDecision: 'mine' })).body.data.saved).toBe(true);
       const prisma = getPrismaClient();
       const counts = await sys(async () => ({
-        meds: await prisma.medication.count(),
+        meds: await prisma.course.count(),
         rx: await prisma.prescription.count(),
         items: await prisma.prescriptionItem.count(),
-        doses: await prisma.doseLog.count(),
+        doses: await prisma.intakeEntry.count(),
         events: await prisma.timelineEvent.count(),
       }));
       expect(counts).toEqual({ meds: 0, rx: 0, items: 0, doses: 0, events: 0 });
-      expect((await get(a, '/medications')).body.data).toEqual([]);
+      expect((await get(a, '/courses')).body.data.counts).toEqual({ scheduled: 0, paused: 0, history: 0 });
       expect((await get(a, '/timeline')).body.data).toEqual([]);
     });
 
