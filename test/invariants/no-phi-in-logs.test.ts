@@ -15,7 +15,7 @@ import { DatabaseAuthProviderAdapter } from '../../src/modules/auth/auth-adapter
 import { getPrismaClient } from '../../src/modules/persistence/database.js';
 import { asSystem } from '../../src/modules/persistence/patient-context.js';
 import { sys, useDb } from '../support/db.js';
-import { API, PLANTED, buildWorld, seedPatientA, reviewBody, uploadDocument } from './helpers.js';
+import { API, PLANTED, buildWorld, seedPatientA, uploadDocument } from './helpers.js';
 
 const PLANTED_NAME = 'Plantedperson Wobblesworth';
 const PLANTED_EMAIL = 'planted.person.wobblesworth@example.com';
@@ -70,10 +70,14 @@ describe('Invariant: no health data in logs', () => {
         .send({ reason: PLANTED.note });
 
       // Failure paths with planted text in the payload
-      await request(w.app).post(`${API}/prescriptions/${a.jobId}/confirm`).set('Authorization', w.A.token).send(reviewBody());
-      await request(w.app).post(`${API}/prescriptions/${a.jobId}/confirm`).set('Authorization', w.B.token).send(reviewBody());
-      await request(w.app).post(`${API}/prescriptions/${a.queuedJobId}/confirm`).set('Authorization', w.A.token)
-        .send({ medicines: [{ name_as_written: PLANTED.drug, dosage_form: 'NOT_A_FORM' }] });
+      await request(w.app).patch(`${API}/records/${a.readRecordId}/reading/items/${a.readItemId}`).set('Authorization', w.A.token)
+        .send({ fields: { doctorName: PLANTED.doctor, notAField: PLANTED.drug } });
+      await request(w.app).patch(`${API}/records/${a.readRecordId}/reading/items/${a.readItemId}`).set('Authorization', w.B.token)
+        .send({ fields: { doctorName: PLANTED.doctor } });
+      await request(w.app).post(`${API}/records/${a.readRecordId}/reading/items`).set('Authorization', w.A.token)
+        .send({ group: 'medicines', kind: 'medicine', fields: { medicineName: PLANTED.drug, strength: PLANTED.note } });
+      await request(w.app).post(`${API}/records/${a.readRecordId}/save`).set('Authorization', w.A.token).send({});
+      await request(w.app).post(`${API}/records/${a.readRecordId}/type`).set('Authorization', w.A.token).send({ type: PLANTED.drug });
       await request(w.app).post(`${API}/medications/doses/${a.doseId}/action`).set('Authorization', w.A.token)
         .send({ action: 'BOGUS', notes: PLANTED.note });
       await request(w.app).post(`${API}/documents/confirm-upload`).set('Authorization', w.B.token)

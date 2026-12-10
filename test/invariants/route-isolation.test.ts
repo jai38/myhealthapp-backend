@@ -106,22 +106,30 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`DELETE ${API}/records/:id`]: { kind: 'owned', params: { id: 'recordId' } },
   [`GET ${API}/records/:id/pages/:pageId/signed-url`]: { kind: 'owned', params: { id: 'recordId', pageId: 'recordPageId' } },
 
-  // ---- prescriptions and extraction jobs ----
-  [`POST ${API}/prescriptions/extract-job`]: {
+  // ---- reading on records (Plan v2 Phase 5 T1) ----
+  [`GET ${API}/records/:id/reading`]: { kind: 'owned', params: { id: 'readRecordId' } },
+  [`POST ${API}/records/:id/read`]: { kind: 'owned', params: { id: 'readRecordId' } },
+  [`POST ${API}/records/:id/type`]: { kind: 'owned', params: { id: 'readRecordId' }, body: () => ({ type: 'laboratory_report' }) },
+  [`POST ${API}/records/:id/split`]: {
     kind: 'owned',
-    body: (r) => ({ documentId: r.documentId }),
+    params: { id: 'readRecordId' },
+    body: () => ({ segments: [{ fromPage: 1, toPage: 1, type: 'prescription' }, { fromPage: 2, toPage: 2, type: 'laboratory_report' }] }),
   },
-  [`GET ${API}/prescriptions/extract-job/:jobId`]: { kind: 'owned', params: { jobId: 'jobId' } },
-  [`POST ${API}/prescriptions/extract-job/:jobId/process`]: { kind: 'owned', params: { jobId: 'queuedJobId' } },
-  [`POST ${API}/prescriptions/extract-job/:jobId/cancel`]: { kind: 'owned', params: { jobId: 'queuedJobId' } },
-  [`POST ${API}/prescriptions/:jobId/confirm`]: {
-    kind: 'owned',
-    params: { jobId: 'jobId' },
-    body: () => ({
-      prescription_date: '2026-10-12',
-      medicines: [{ name_as_written: 'B-attempt', dosage_form: 'TABLET', route: 'ORAL', is_active_medication: false }],
-    }),
+  [`PATCH ${API}/records/:id/reading/items/:itemId`]: {
+    kind: 'owned', params: { id: 'readRecordId', itemId: 'readItemId' }, body: () => ({ fields: { doctorName: 'B attempt' } }),
   },
+  [`POST ${API}/records/:id/reading/items/:itemId/confirm`]: { kind: 'owned', params: { id: 'readRecordId', itemId: 'readItemId' } },
+  [`POST ${API}/records/:id/reading/items/:itemId/unable`]: { kind: 'owned', params: { id: 'readRecordId', itemId: 'readItemId' }, body: () => ({}) },
+  [`POST ${API}/records/:id/reading/items/:itemId/remove`]: { kind: 'owned', params: { id: 'readRecordId', itemId: 'readItemId' } },
+  [`POST ${API}/records/:id/reading/items/:itemId/restore`]: { kind: 'owned', params: { id: 'readRecordId', itemId: 'readItemId' } },
+  [`POST ${API}/records/:id/reading/items`]: {
+    kind: 'owned', params: { id: 'readRecordId' }, body: () => ({ group: 'medicines', kind: 'medicine', fields: { medicineName: 'B attempt' } }),
+  },
+  [`POST ${API}/records/:id/reading/groups/:group/confirm`]: { kind: 'owned', params: { id: 'readRecordId', group: 'readGroup' } },
+  [`POST ${API}/records/:id/save`]: { kind: 'owned', params: { id: 'readRecordId' }, body: () => ({}) },
+  [`POST ${API}/records/:id/not-mine`]: { kind: 'owned', params: { id: 'readRecordId' } },
+
+  // ---- prescriptions (read-only since Phase 5) ----
   [`GET ${API}/prescriptions/timeline`]: { kind: 'collection' },
   [`GET ${API}/prescriptions/:prescriptionId`]: { kind: 'owned', params: { prescriptionId: 'prescriptionId' } },
 
@@ -264,16 +272,6 @@ describe('Invariant: every registered route is isolated per patient', () => {
     expect(failures).toEqual([]);
   });
 
-  it('returns 404 to User B for an unconfirmed (still-succeeded) job of User A', async () => {
-    const fresh = await uploadDocument(w, w.A, 'fresh.pdf');
-    const job = await request(w.app).post(`${API}/prescriptions/extract-job`).set('Authorization', w.A.token).send({ documentId: fresh.documentId });
-    const key = `POST ${API}/prescriptions/:jobId/confirm`;
-    const res = await send(
-      w.app, 'POST', `${API}/prescriptions/${job.body.data.id}/confirm`, w.B.token, ROUTE_POLICY[key].body?.(a),
-    );
-    expect(res.status).toBe(404);
-  });
-
   it('never shows User A data in any collection reply to User B', async () => {
     const aValues = [
       ...Object.values(a),
@@ -329,9 +327,9 @@ describe('Invariant: every registered route is isolated per patient', () => {
     const med = await request(w.app).get(`${API}/medications/${a.manualMedicationId}`).set('Authorization', w.A.token);
     expect(med.status).toBe(200);
     expect(med.body.data.status).toBe('ACTIVE');
-    const job = await request(w.app).get(`${API}/prescriptions/extract-job/${a.queuedJobId}`).set('Authorization', w.A.token);
-    expect(job.status).toBe(200);
-    expect(job.body.data.status).toBe('QUEUED');
+    const reading = await request(w.app).get(`${API}/records/${a.readRecordId}/reading`).set('Authorization', w.A.token);
+    expect(reading.status).toBe(200);
+    expect(reading.body.data.items.find((i: any) => i.id === a.readItemId).state).toBe('needs_check');
     const dose = await request(w.app).get(`${API}/medications/doses`).set('Authorization', w.A.token);
     expect(dose.body.data.find((d: any) => d.id === a.doseId).status).not.toBe('TAKEN');
   });

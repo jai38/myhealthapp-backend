@@ -6,7 +6,6 @@ import { renderPlaceholderPng, renderPdf, inspectImage, sha256 } from '../src/sc
 import { promptsMarkdown } from '../src/scripts/seed-dev/prompts.js';
 import { HANDWRITTEN_TEMPLATES } from '../src/scripts/seed-dev/handwritten-templates.js';
 import { validateStorageKey } from '../src/modules/storage/storage-keys.js';
-import { ExtractedPrescriptionPayloadSchema } from '../src/modules/prescriptions/schemas.js';
 
 const AWS_DEV_URL = 'postgresql://u:p@myhealth-v1.abc.ap-south-1.rds.amazonaws.com:5432/myhealthapp?schema=dev&sslmode=require';
 const AWS_PROD_URL = 'postgresql://u:p@myhealth-v1.abc.ap-south-1.rds.amazonaws.com:5432/myhealthapp?schema=public&sslmode=require';
@@ -69,19 +68,13 @@ describe('dev seed world', () => {
   it('uses only reserved .test emails, unique ids and unique emails', () => {
     expect(world.users.every((u) => u.email.endsWith(`@${SEED_EMAIL_DOMAIN}`))).toBe(true);
     expect(new Set(world.users.map((u) => u.email)).size).toBe(world.users.length);
-    const all = [...world.users, ...world.profiles, ...world.documents, ...world.jobs, ...world.prescriptions, ...world.items, ...world.medications, ...world.doses, ...world.timeline].map((r) => r.id);
+    const all = [...world.users, ...world.profiles, ...world.documents, ...world.prescriptions, ...world.items, ...world.medications, ...world.doses, ...world.timeline].map((r) => r.id);
     expect(new Set(all).size).toBe(all.length);
   });
 
   it('keeps storage keys in the documents/<patientProfileId>/<uuid> form (Rule 5)', () => {
     for (const d of world.documents) expect(() => validateStorageKey(d.storageKey, d.patientProfileId)).not.toThrow();
     for (const i of world.uploadIntents) expect(() => validateStorageKey(i.storageKey, i.patientProfileId)).not.toThrow();
-  });
-
-  it('stores extraction drafts that pass the real payload schema', () => {
-    for (const j of world.jobs.filter((x) => x.extractedPayload)) {
-      expect(ExtractedPrescriptionPayloadSchema.safeParse(j.extractedPayload).success).toBe(true);
-    }
   });
 
   it('never creates reminders or doses for medicines that were not marked active (Rule 11)', () => {
@@ -126,9 +119,8 @@ describe('dev seed world', () => {
     expect(world.items.some((i) => i.normalizedMedicineName && i.normalizedMedicineName !== i.nameAsWritten)).toBe(true);
   });
 
-  it('covers every document, job, medicine and dose status', () => {
+  it('covers every document, medicine and dose status', () => {
     expect(new Set(world.documents.map((d) => d.status))).toEqual(new Set(['UPLOADED', 'EXTRACTING', 'READY_FOR_REVIEW', 'CONFIRMED', 'FAILED']));
-    expect(new Set(world.jobs.map((j) => j.status))).toEqual(new Set(['QUEUED', 'PROCESSING', 'SUCCEEDED', 'FAILED', 'CANCELLED']));
     expect(new Set(world.medications.map((m) => m.status))).toEqual(new Set(['INACTIVE', 'ACTIVE', 'PAUSED', 'COMPLETED', 'DISCONTINUED']));
     expect(new Set(world.doses.map((d) => d.status))).toEqual(new Set(['PENDING', 'TAKEN', 'SKIPPED', 'SNOOZED', 'MISSED']));
   });

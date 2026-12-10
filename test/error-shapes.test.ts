@@ -66,16 +66,15 @@ describe('Error shapes', () => {
       expect(res.body.error.fields.map((f: any) => f.path)).toEqual(expect.arrayContaining(['email', 'password']));
     });
 
-    it('prescription confirm (details kept as zod format output)', async () => {
+    it('record split', async () => {
       const res = await request(app)
-        .post(`${API}/prescriptions/${crypto.randomUUID()}/confirm`)
+        .post(`${API}/records/${crypto.randomUUID()}/split`)
         .set('Authorization', TOKEN)
-        .send({ medicines: [] });
+        .send({ segments: [] });
       expect(res.status).toBe(400);
       expect(res.body.error.code).toBe('VALIDATION_ERROR');
-      expect(res.body.error.details).toBeTypeOf('object');
       expectFields(res.body);
-      expect(res.body.error.fields[0].path).toBe('medicines');
+      expect(res.body.error.fields[0].path).toBe('segments');
     });
 
     it('medications', async () => {

@@ -4,7 +4,7 @@ import crypto from 'crypto';
 import { PDFDocument } from 'pdf-lib';
 import { createApp } from '../src/app.js';
 import { MemoryStorageProvider } from '../src/modules/storage/storage-provider.js';
-import { MockPrescriptionExtractionProvider } from '../src/modules/ai-extraction/provider.js';
+import { MockReadingProvider } from '../src/modules/ai-extraction/mock-provider.js';
 import { createPatient, useDb, type TestPatient } from './support/db.js';
 
 describe('Phase 6 End-to-End Validation: Complete Patient Workflow & Release Readiness', () => {
@@ -34,10 +34,10 @@ describe('Phase 6 End-to-End Validation: Complete Patient Workflow & Release Rea
     tokenA = A.token;
     tokenB = B.token;
     storageProvider = new MemoryStorageProvider();
-    app = createApp({ storageProvider, extractionProvider: new MockPrescriptionExtractionProvider({ mode: 'CLEAN' }) });
+    app = createApp({ storageProvider, readingProvider: new MockReadingProvider() });
   });
 
-  it('executes full sequential patient journey: Upload -> AI Draft -> Confirmation -> Timeline -> Medications -> Report Export', async () => {
+  it('executes full sequential patient journey: Upload -> Reading draft -> Check -> Save -> Medications', async () => {
     // -------------------------------------------------------------
     // WORKFLOW A: Prescription Upload & Confirmation
     // -------------------------------------------------------------
@@ -73,99 +73,61 @@ describe('Phase 6 End-to-End Validation: Complete Patient Workflow & Release Rea
     const documentId = confirmRes.body.data.id;
     expect(confirmRes.body.data.status).toBe('UPLOADED');
 
-    // 5. Start AI extraction job
-    const extractRes = await request(app)
-      .post('/api/v1/prescriptions/extract-job')
+    // 5. Make a record; the reading starts on its own and stays a draft
+    const recordRes = await request(app)
+      .post('/api/v1/records')
       .set('Authorization', tokenA)
-      .send({
-        documentId,
-      });
-    expect(extractRes.status).toBe(202);
-    const jobId = extractRes.body.data.id;
-    expect(extractRes.body.data.status).toBe('SUCCEEDED');
+      .send({ documentIds: [documentId] });
+    expect(recordRes.status).toBe(201);
+    const recordId = recordRes.body.data.id;
+    await app.locals.readingService.idle();
 
-    // CRITICAL SAFETY CHECK: Verify unreviewed AI draft does NOT appear in timeline
-    const preConfirmTimeline = await request(app)
-      .get('/api/v1/timeline')
-      .set('Authorization', tokenA);
+    // CRITICAL SAFETY CHECK: the unreviewed reading does NOT appear in the timeline or medicines
+    const preConfirmTimeline = await request(app).get('/api/v1/timeline').set('Authorization', tokenA);
     expect(preConfirmTimeline.status).toBe(200);
     expect(preConfirmTimeline.body.data.length).toBe(0);
+    const draft = await request(app).get(`/api/v1/records/${recordId}/reading`).set('Authorization', tokenA);
+    expect(draft.status).toBe(200);
+    expect(draft.body.data.readingStatus).toBe('read');
+    expect(draft.body.data.verificationStatus).toBe('unverified');
 
-    // 6. Explicit Patient Confirmation with clinical review
-    const confirmRxRes = await request(app)
-      .post(`/api/v1/prescriptions/${jobId}/confirm`)
+    // 6. Explicit patient review: confirm the type, then each item (an unclear value is marked unable to verify)
+    const typeRes = await request(app).post(`/api/v1/records/${recordId}/type`).set('Authorization', tokenA).send({ type: 'prescription' });
+    expect(typeRes.status).toBe(200);
+    for (const item of draft.body.data.items) {
+      const c = await request(app).post(`/api/v1/records/${recordId}/reading/items/${item.id}/confirm`).set('Authorization', tokenA).send({});
+      if (c.status === 400) {
+        const u = await request(app).post(`/api/v1/records/${recordId}/reading/items/${item.id}/unable`).set('Authorization', tokenA).send({});
+        expect(u.status).toBe(200);
+      } else expect(c.status).toBe(200);
+    }
+    const saveRes = await request(app).post(`/api/v1/records/${recordId}/save`).set('Authorization', tokenA).send({ nameDecision: 'mine' });
+    expect(saveRes.status).toBe(200);
+    expect(saveRes.body.data.saved).toBe(true);
+    const detail = await request(app).get(`/api/v1/records/${recordId}`).set('Authorization', tokenA);
+    // One unclear value was marked unable to verify, so the record is only partly verified.
+    expect(detail.body.data.verificationStatus).toBe('partially_verified');
+
+    // -------------------------------------------------------------
+    // WORKFLOW B: saving a record never creates timeline events or medicines by itself
+    // -------------------------------------------------------------
+    const timelineRes = await request(app).get('/api/v1/timeline').set('Authorization', tokenA);
+    expect(timelineRes.body.data.length).toBe(0);
+    expect((await request(app).get('/api/v1/medications').set('Authorization', tokenA)).body.data.length).toBe(0);
+
+    // -------------------------------------------------------------
+    // WORKFLOW C: Medication Lifecycle & Dose Tracking (the patient adds the medicine)
+    // -------------------------------------------------------------
+    const created = await request(app)
+      .post('/api/v1/medications')
       .set('Authorization', tokenA)
-      .send({
-        prescription_date: '2026-10-12',
-        date_is_uncertain: false,
-        doctor_name: 'Dr. Sharma',
-        clinic_hospital_name: 'City Heart Clinic',
-        documented_diagnosis: 'Hypertension',
-        medicines: [
-          {
-            name_as_written: 'Tab Metformin 500mg',
-            normalized_medicine_name: 'Metformin',
-            strength: '500mg',
-            dosage_form: 'TABLET',
-            frequency_text: 'Once daily',
-            duration_text: '30 days',
-            route: 'ORAL',
-            instructions: 'Take after meals',
-            is_active_medication: false, // Does not activate without explicit patient action
-          },
-        ],
-      });
-    expect(confirmRxRes.status).toBe(201);
-    expect(confirmRxRes.body.data.prescription).toBeDefined();
-    const prescriptionId = confirmRxRes.body.data.prescription.id;
-
-    // -------------------------------------------------------------
-    // WORKFLOW B: Medical Timeline Validation
-    // -------------------------------------------------------------
-    // 7. Query confirmed timeline events
-    const timelineRes = await request(app)
-      .get('/api/v1/timeline')
-      .set('Authorization', tokenA);
-    expect(timelineRes.status).toBe(200);
-    expect(timelineRes.body.data.length).toBe(1);
-    const timelineEvent = timelineRes.body.data[0];
-    expect(timelineEvent.eventType).toBe('PRESCRIPTION_RECORDED');
-    expect(timelineEvent.title).toContain('Dr. Sharma');
-    expect(timelineEvent.sourcePrescriptionId).toBe(prescriptionId);
-    expect(timelineEvent.sourceDocumentId).toBe(documentId);
-
-    // Verify detail retrieval and document signed URL
-    const eventDetail = await request(app)
-      .get(`/api/v1/timeline/${timelineEvent.id}`)
-      .set('Authorization', tokenA);
-    expect(eventDetail.status).toBe(200);
-    expect(eventDetail.body.data.sourceDocument.originalFilename).toBe('dr_sharma_rx.pdf');
-
-    // -------------------------------------------------------------
-    // WORKFLOW C: Medication Lifecycle & Dose Tracking
-    // -------------------------------------------------------------
-    // 8. Query medications - newly confirmed medications start INACTIVE
-    const medsRes = await request(app)
-      .get('/api/v1/medications')
-      .set('Authorization', tokenA);
-    expect(medsRes.status).toBe(200);
-    expect(medsRes.body.data.length).toBe(1);
-    const med = medsRes.body.data[0];
-    expect(med.nameAsWritten).toContain('Metformin');
-    expect(med.status).toBe('INACTIVE'); // Requires explicit patient activation
-
-    // 9. Explicit Patient Activation with reminder preferences
-    const activateRes = await request(app)
-      .post(`/api/v1/medications/${med.id}/activate`)
-      .set('Authorization', tokenA)
-      .send({
-        reminderTimes: ['08:00', '20:00'],
-        patientScheduleNotes: 'Take morning dose with toast',
-      });
-    expect(activateRes.status).toBe(200);
-    expect(activateRes.body.data.status).toBe('ACTIVE');
-    expect(activateRes.body.data.reminderTimes).toEqual(['08:00', '20:00']);
-    expect(activateRes.body.data.prescribedInstructions).toBe('Take after meals'); // Prescribed text preserved
+      .send({ nameAsWritten: 'Tab Testmed A 500 mg', prescribedInstructions: 'Take after meals', reminderTimes: ['08:00', '20:00'] });
+    expect(created.status).toBe(201);
+    const med = created.body.data;
+    expect(med.status).toBe('ACTIVE');
+    expect(med.prescribedInstructions).toBe('Take after meals');
+    {
+    }
 
     // 10. Record dose taken
     const dosesSchedule = await request(app)
@@ -226,37 +188,14 @@ describe('Phase 6 End-to-End Validation: Complete Patient Workflow & Release Rea
       .set('Authorization', tokenB);
     expect(idorDoc.status).toBe(404);
 
-    // Start extraction job
-    const jobRes = await request(app)
-      .post('/api/v1/prescriptions/extract-job')
-      .set('Authorization', tokenA)
-      .send({ documentId: docAId });
-    expect(jobRes.status).toBe(202);
-    const jobAId = jobRes.body.data.id;
-
-    // 2. Patient B attempts to view Patient A extraction job -> 404
-    const idorJob = await request(app)
-      .get(`/api/v1/prescriptions/extract-job/${jobAId}`)
-      .set('Authorization', tokenB);
-    expect(idorJob.status).toBe(404);
-
-    // Confirm prescription for Patient A
-    const rxRes = await request(app)
-      .post(`/api/v1/prescriptions/${jobAId}/confirm`)
-      .set('Authorization', tokenA)
-      .send({
-        prescription_date: '2026-10-12',
-        doctor_name: 'Dr. Private',
-        medicines: [
-          {
-            name_as_written: 'Medicine A',
-            dosage_form: 'TABLET',
-            route: 'ORAL',
-            is_active_medication: false,
-          },
-        ],
-      });
-    expect(rxRes.status).toBe(201);
+    // Patient A makes a record and its reading; Patient B cannot see or touch either
+    const recRes = await request(app).post('/api/v1/records').set('Authorization', tokenA).send({ documentIds: [docAId] });
+    expect(recRes.status).toBe(201);
+    await app.locals.readingService.idle();
+    const idorReading = await request(app).get(`/api/v1/records/${recRes.body.data.id}/reading`).set('Authorization', tokenB);
+    expect(idorReading.status).toBe(404);
+    const idorSave = await request(app).post(`/api/v1/records/${recRes.body.data.id}/save`).set('Authorization', tokenB).send({});
+    expect(idorSave.status).toBe(404);
 
     // 3. Patient B views timeline -> empty (isolated)
     const idorTimeline = await request(app)

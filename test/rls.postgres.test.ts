@@ -16,7 +16,7 @@ const ADMIN_URL = process.env.TEST_RLS_DATABASE_URL;
 const ROLE = 'ayoreni_rls_test_app';
 const PASSWORD = crypto.randomBytes(12).toString('hex');
 const TABLES = [
-  'patient_profiles', 'documents', 'upload_intents', 'extraction_jobs', 'prescriptions', 'prescription_items',
+  'patient_profiles', 'documents', 'upload_intents', 'prescriptions', 'prescription_items',
   'timeline_events', 'medications', 'dose_logs', 'patient_access',
 ];
 

@@ -2,8 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import request from 'supertest';
 import { createApp } from '../src/app.js';
 import { PrismaDocumentRepository } from '../src/modules/documents/document-repository.js';
-import { PrismaExtractionJobRepository } from '../src/modules/ai-extraction/extraction-job-repository.js';
-import { PrismaPrescriptionRepository } from '../src/modules/prescriptions/prescription-repository.js';
+import { createConfirmedPrescription } from './support/legacy-prescription.js';
 import { PrismaMedicationRepository } from '../src/modules/medications/medication-repository.js';
 import { MemoryStorageProvider } from '../src/modules/storage/storage-provider.js';
 import { asPatient, createPatient, useDb, type TestPatient } from './support/db.js';
@@ -12,8 +11,6 @@ describe('Phase 4: Medication Management & Reminders API & Clinical Integrity', 
   useDb();
   let app: any;
   const docRepo = new PrismaDocumentRepository();
-  const jobRepo = new PrismaExtractionJobRepository();
-  const prescriptionRepo = new PrismaPrescriptionRepository();
   const medicationRepo = new PrismaMedicationRepository();
   let storageProvider: MemoryStorageProvider;
 
@@ -53,20 +50,10 @@ describe('Phase 4: Medication Management & Reminders API & Clinical Integrity', 
       status: 'UPLOADED',
     });
 
-    // 2. Create extraction job with SUCCEEDED status
-    const job = await jobRepo.create({
-      patientProfileId: patientId,
-      documentId: doc.id,
-      idempotencyKey: `idem-${Date.now()}-${Math.random()}`,
-      status: 'SUCCEEDED',
-      providerName: 'mock',
-    });
-
     // 3. Confirm prescription
-    const confirmResult = await prescriptionRepo.confirmPrescriptionTransaction({
+    const confirmResult = await createConfirmedPrescription({
       patientProfileId: patientId,
       documentId: doc.id,
-      jobId: job.id,
       prescription: {
         prescriptionDate: '2026-03-15',
         dateIsUncertain: false,
@@ -102,7 +89,7 @@ describe('Phase 4: Medication Management & Reminders API & Clinical Integrity', 
       },
     });
 
-    return { doc, job, confirmResult };
+    return { doc, confirmResult };
     });
 
   describe('Clinical Safety Rules & Activation Eligibility', () => {

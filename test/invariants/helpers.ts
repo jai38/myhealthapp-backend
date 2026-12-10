@@ -1,6 +1,6 @@
 /**
  * Shared fixture for the invariant kit. The real app on Postgres (memory storage only), two patients,
- * and a complete set of resources owned by Patient A (document, job, prescription, timeline event,
+ * and a complete set of resources owned by Patient A (document, prescription, timeline event,
  * medications, dose, report) so every invariant test can aim Patient B at real identifiers.
  *
  * Tokens use the mock auth adapter format (`mock-access-jwt-<userId>`); the sign-in middleware then
@@ -12,8 +12,9 @@ import { PDFDocument } from 'pdf-lib';
 import type { Express } from 'express';
 import { createApp } from '../../src/app.js';
 import { MemoryStorageProvider } from '../../src/modules/storage/storage-provider.js';
-import { MockPrescriptionExtractionProvider } from '../../src/modules/ai-extraction/provider.js';
-import { createPatient, setAccessRevoked, type TestPatient } from '../support/db.js';
+import { MockReadingProvider } from '../../src/modules/ai-extraction/mock-provider.js';
+import { asPatient, createPatient, setAccessRevoked, type TestPatient } from '../support/db.js';
+import { createConfirmedPrescription } from '../support/legacy-prescription.js';
 
 export const API = '/api/v1';
 
@@ -49,7 +50,7 @@ export interface World {
 
 /** Needs useDb() in the calling file. The app is the real one, on Postgres; only storage is in memory. */
 export async function buildWorld(
-  extractionProvider?: MockPrescriptionExtractionProvider,
+  readingProvider?: MockReadingProvider,
   /** Fixed patient ids, for suites that build key shapes at collection time. */
   ids: { A?: string; B?: string } = {},
 ): Promise<World> {
@@ -58,7 +59,7 @@ export async function buildWorld(
   const storage = new MemoryStorageProvider();
   const app = createApp({
     storageProvider: storage,
-    extractionProvider: extractionProvider ?? new MockPrescriptionExtractionProvider({ mode: 'CLEAN' }),
+    readingProvider: readingProvider ?? new MockReadingProvider(),
   });
   return {
     app,
@@ -96,36 +97,9 @@ export async function uploadDocument(
   return { documentId: confirm.body.data.id, storageKey };
 }
 
-export function reviewBody(overrides: Record<string, unknown> = {}, medOverrides: Record<string, unknown> = {}) {
-  return {
-    prescription_date: '2026-10-12',
-    date_is_uncertain: false,
-    doctor_name: PLANTED.doctor,
-    clinic_hospital_name: PLANTED.clinic,
-    documented_diagnosis: PLANTED.diagnosis,
-    medicines: [
-      {
-        name_as_written: PLANTED.drug,
-        normalized_medicine_name: 'Metformin',
-        strength: '500mg',
-        dosage_form: 'TABLET',
-        frequency_text: 'Once daily',
-        duration_text: '30 days',
-        route: 'ORAL',
-        instructions: PLANTED.instructions,
-        is_active_medication: false,
-        ...medOverrides,
-      },
-    ],
-    ...overrides,
-  };
-}
-
 export interface PatientAResources {
   documentId: string;
   storageKey: string;
-  queuedJobId: string;
-  jobId: string;
   prescriptionId: string;
   eventId: string;
   medicationId: string;
@@ -135,6 +109,11 @@ export interface PatientAResources {
   implantId: string;
   recordId: string;
   recordPageId: string;
+  /** A record whose reading finished (prescription), with one of its items. */
+  readRecordId: string;
+  readItemId: string;
+  /** A group key that exists on the prescription reading. */
+  readGroup: string;
 }
 
 /** Builds a full set of resources owned by Patient A. */
@@ -142,24 +121,35 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
   const { documentId, storageKey } = await uploadDocument(w, w.A, PLANTED.filename);
   const second = await uploadDocument(w, w.A, 'second.pdf');
 
-  const queued = await request(w.app)
-    .post(`${API}/prescriptions/extract-job`)
-    .set('Authorization', w.A.token)
-    .send({ documentId: second.documentId, autoProcess: false });
-  if (queued.status !== 202) throw new Error(`queued job failed: ${queued.status}`);
-
-  const job = await request(w.app)
-    .post(`${API}/prescriptions/extract-job`)
-    .set('Authorization', w.A.token)
-    .send({ documentId });
-  if (job.status !== 202) throw new Error(`job failed: ${job.status}`);
-  const jobId: string = job.body.data.id;
-
-  const rx = await request(w.app)
-    .post(`${API}/prescriptions/${jobId}/confirm`)
-    .set('Authorization', w.A.token)
-    .send(reviewBody());
-  if (rx.status !== 201) throw new Error(`confirm failed: ${rx.status} ${JSON.stringify(rx.body)}`);
+  const rx = await asPatient(w.A, () =>
+    createConfirmedPrescription({
+      patientProfileId: w.A.patientProfileId,
+      documentId,
+      prescription: {
+        prescriptionDate: '2026-10-12',
+        dateIsUncertain: false,
+        doctorName: PLANTED.doctor,
+        clinicHospitalName: PLANTED.clinic,
+        diagnosis: PLANTED.diagnosis,
+        confirmedByUserId: w.A.userId,
+      },
+      items: [
+        {
+          nameAsWritten: PLANTED.drug,
+          normalizedMedicineName: 'Metformin',
+          strength: '500mg',
+          dosageForm: 'TABLET',
+          frequencyText: 'Once daily',
+          durationText: '30 days',
+          route: 'ORAL',
+          instructions: PLANTED.instructions,
+          isActiveMedication: false,
+        },
+      ],
+      timelineEvent: { eventDate: '2026-10-12', title: 'Prescription recorded', summary: 'Testmed A 500 mg' },
+    }),
+  );
+  void second;
 
   const timeline = await request(w.app).get(`${API}/timeline`).set('Authorization', w.A.token);
   const meds = await request(w.app).get(`${API}/medications`).set('Authorization', w.A.token);
@@ -202,12 +192,23 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
     .send({ documentIds: [recordDoc.documentId] });
   if (record.status !== 201) throw new Error(`record failed: ${record.status} ${JSON.stringify(record.body)}`);
 
+  const readDoc = await uploadDocument(w, w.A, 'read-record.pdf');
+  const readRecord = await request(w.app)
+    .post(`${API}/records`)
+    .set('Authorization', w.A.token)
+    .send({ documentIds: [readDoc.documentId] });
+  if (readRecord.status !== 201) throw new Error(`read record failed: ${readRecord.status}`);
+  await (w.app.locals.readingService as { idle(): Promise<void> }).idle();
+  const reading = await request(w.app)
+    .get(`${API}/records/${readRecord.body.data.id}/reading`)
+    .set('Authorization', w.A.token);
+  const firstItem = reading.body.data?.items?.[0];
+  if (reading.status !== 200 || !firstItem) throw new Error(`reading not ready: ${reading.status}`);
+
   return {
     documentId,
     storageKey,
-    queuedJobId: queued.body.data.id,
-    jobId,
-    prescriptionId: rx.body.data.prescription.id,
+    prescriptionId: rx.prescription.id,
     eventId: timeline.body.data[0].id,
     medicationId: meds.body.data[0].id,
     manualMedicationId: manual.body.data.id,
@@ -216,5 +217,8 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
     implantId: implant.body.data.id,
     recordId: record.body.data.id,
     recordPageId: record.body.data.pages[0].id,
+    readRecordId: readRecord.body.data.id,
+    readItemId: firstItem.id,
+    readGroup: 'details',
   };
 }
