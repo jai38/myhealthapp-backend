@@ -1,21 +1,21 @@
 import { validateWorkerConfig } from './config/worker-env.js';
 import { SqsMessageQueue } from './modules/ai-extraction/message-queue.js';
 import { ExtractionWorker } from './modules/ai-extraction/extraction-worker.js';
-import { GeminiPrescriptionExtractionProvider } from './modules/ai-extraction/gemini-provider.js';
-import { MockPrescriptionExtractionProvider } from './modules/ai-extraction/provider.js';
+import { GeminiReadingProvider } from './modules/ai-extraction/gemini-provider.js';
+import { MockReadingProvider } from './modules/ai-extraction/mock-provider.js';
 import { S3DocumentReader } from './modules/storage/object-reader.js';
 
 /**
  * Extraction worker entry point. Run as: node dist/worker.js
  *
  * It imports no database code and reads no database settings. It takes jobs from one queue, reads the
- * document from S3, calls the provider, and returns the result on a second queue.
+ * pages from S3, calls the provider, and returns the result on a second queue.
  */
 const config = validateWorkerConfig();
 
 const provider = config.geminiApiKey
-  ? new GeminiPrescriptionExtractionProvider(config.geminiApiKey, config.geminiModel)
-  : new MockPrescriptionExtractionProvider();
+  ? new GeminiReadingProvider(config.geminiApiKey, config.geminiModel)
+  : new MockReadingProvider();
 
 const worker = new ExtractionWorker({
   jobs: new SqsMessageQueue(config.jobsQueueUrl),

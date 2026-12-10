@@ -81,7 +81,7 @@ export function validateWorkerConfig(processEnv: EnvLike = process.env): WorkerC
     }
   }
 
-  const timeout = parseInt(processEnv.WORKER_PROCESSING_TIMEOUT_MS ?? '60000', 10);
+  const timeout = parseInt(processEnv.WORKER_PROCESSING_TIMEOUT_MS ?? '120000', 10);
   if (!Number.isInteger(timeout) || timeout < 1_000 || timeout > 300_000) {
     violations.push('WORKER_PROCESSING_TIMEOUT_MS must be between 1000 and 300000.');
   }

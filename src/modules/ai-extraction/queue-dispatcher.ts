@@ -1,11 +1,11 @@
-import { ExtractionDispatcher, ExtractionWorkMessage } from './messages.js';
+import { ReadingDispatcher, ReadingWorkMessage } from './messages.js';
 import { MessageQueue } from './message-queue.js';
 
-/** Sends extraction work to the worker's queue. */
-export class QueueExtractionDispatcher implements ExtractionDispatcher {
+/** Sends reading work to the worker's queue. */
+export class QueueReadingDispatcher implements ReadingDispatcher {
   constructor(private readonly queue: MessageQueue) {}
 
-  async dispatch(message: ExtractionWorkMessage): Promise<void> {
+  async dispatch(message: ReadingWorkMessage): Promise<void> {
     await this.queue.send(JSON.stringify(message));
   }
 }

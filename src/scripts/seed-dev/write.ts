@@ -161,7 +161,6 @@ export async function writeWorld(prisma: PrismaClient, world: World, opts: Write
     ['patient access', () => inChunks(world.profiles.map((p) => ({ userId: p.userId, patientProfileId: p.id!, role: 'OWNER' as const })), (data) => prisma.patientAccess.createMany({ data }))],
     ['documents', () => inChunks(world.documents, (data) => prisma.document.createMany({ data }))],
     ['upload intents', () => inChunks(world.uploadIntents, (data) => prisma.uploadIntent.createMany({ data }))],
-    ['extraction jobs', () => inChunks(world.jobs, (data) => prisma.extractionJob.createMany({ data }))],
     ['prescriptions', () => inChunks(world.prescriptions, (data) => prisma.prescription.createMany({ data }))],
     ['prescription items', () => inChunks(world.items, (data) => prisma.prescriptionItem.createMany({ data }))],
     ['medications', () => inChunks(world.medications, (data) => prisma.medication.createMany({ data }))],

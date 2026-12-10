@@ -224,8 +224,10 @@ model PatientProfile {
   documents         Document[]
   healthRecords     HealthRecord[]
   healthRecordPages HealthRecordPage[]
+  recordReadings    RecordReading[]
+  recordReadingItems RecordReadingItem[]
+  recordReadingFields RecordReadingField[]
   uploadIntents     UploadIntent[]
-  extractionJobs    ExtractionJob[]
   prescriptions     Prescription[]
   timelineEvents    TimelineEvent[]
   medications       Medication[]
@@ -251,12 +253,11 @@ model Document {
   updatedAt        DateTime         @updatedAt @map("updated_at")
 
   patientProfile    PatientProfile     @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
-  extractionJobs    ExtractionJob[]
   prescriptions     Prescription[]
   prescriptionItems PrescriptionItem[]
   timelineEvents    TimelineEvent[]
   medications       Medication[]
-  recordPage        HealthRecordPage?
+  recordPages       HealthRecordPage[]
 
   @@index([patientProfileId])
   @@map("documents")
@@ -283,39 +284,10 @@ model UploadIntent {
   @@map("upload_intents")
 }
 
-model ExtractionJob {
-  id               String    @id @default(uuid()) @db.Uuid
-  patientProfileId String    @map("patient_profile_id") @db.Uuid
-  documentId       String    @map("document_id") @db.Uuid
-  idempotencyKey   String    @map("idempotency_key")
-  status           JobStatus @default(QUEUED)
-  retryCount       Int       @default(0) @map("retry_count")
-  maxRetries       Int       @default(3) @map("max_retries")
-  providerName     String    @map("provider_name")
-  extractedPayload Json?     @map("extracted_payload")
-  errorMessage     String?   @map("error_message")
-  startedAt        DateTime? @map("started_at")
-  completedAt      DateTime? @map("completed_at")
-  confirmedAt      DateTime? @map("confirmed_at")
-  createdAt        DateTime  @default(now()) @map("created_at")
-  updatedAt        DateTime  @updatedAt @map("updated_at")
-
-  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
-  document       Document       @relation(fields: [documentId], references: [id], onDelete: Cascade)
-  prescription   Prescription?
-
-  @@unique([patientProfileId, idempotencyKey])
-  @@index([patientProfileId])
-  @@index([documentId])
-  @@index([status])
-  @@map("extraction_jobs")
-}
-
 model Prescription {
   id                 String       @id @default(uuid()) @db.Uuid
   patientProfileId   String       @map("patient_profile_id") @db.Uuid
   documentId         String       @map("document_id") @db.Uuid
-  jobId              String       @unique @map("job_id") @db.Uuid
   prescriptionDate   DateTime?    @map("prescription_date") @db.Date
   dateIsUncertain    Boolean      @default(false) @map("date_is_uncertain")
   doctorName         String?      @map("doctor_name")
@@ -329,7 +301,6 @@ model Prescription {
 
   patientProfile  PatientProfile     @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
   document        Document           @relation(fields: [documentId], references: [id], onDelete: Cascade)
-  job             ExtractionJob      @relation(fields: [jobId], references: [id], onDelete: Cascade)
   confirmedByUser User               @relation("ConfirmedPrescriptions", fields: [confirmedByUserId], references: [id])
   items           PrescriptionItem[]
   timelineEvents  TimelineEvent[]
@@ -709,29 +680,54 @@ model EmergencyContact {
 /// A health record (Plan v2 Phase 4 T1): one PDF or 1 to 20 images, as ordered pages. A page points at a
 /// confirmed Document, so every stored file keeps the upload checks and the key documents/<patient>/<uuid>.
 /// title is null until the person renames it (the API shows "Health record · <date>"). deletedAt hides the
-/// record at once and keeps the files (D3: the retention rule is a legal gate). Nothing here is read by AI yet.
+/// record at once and keeps the files (D3: the retention rule is a legal gate).
+/// Phase 5: documentType is the type the person confirmed (null until then); savedAt is the record commit
+/// (S-RX-03 save, D1); verificationStatus is computed on the server (RX-VER-01) and is never set by a client;
+/// documentDate only ever comes from a value the person confirmed (never the upload date); isRestricted is
+/// set for genetic reports (CLR-08); previousVersionId links an "updated copy" (D8).
 model HealthRecord {
-  id               String    @id @default(uuid()) @db.Uuid
-  patientProfileId String    @map("patient_profile_id") @db.Uuid
-  title            String?
-  createdAt        DateTime  @default(now()) @map("created_at")
-  updatedAt        DateTime  @updatedAt @map("updated_at")
-  deletedAt        DateTime? @map("deleted_at")
+  id                  String    @id @default(uuid()) @db.Uuid
+  patientProfileId    String    @map("patient_profile_id") @db.Uuid
+  title               String?
+  documentType        String?   @map("document_type")
+  typeConfirmedAt     DateTime? @map("type_confirmed_at")
+  savedAt             DateTime? @map("saved_at")
+  verificationStatus  String    @default("unverified") @map("verification_status")
+  documentDate        DateTime? @map("document_date") @db.Date
+  isRestricted        Boolean   @default(false) @map("is_restricted")
+  previousVersionId   String?   @map("previous_version_id") @db.Uuid
+  splitFromRecordId   String?   @map("split_from_record_id") @db.Uuid
+  nameAcceptedAt      DateTime? @map("name_accepted_at")
+  createdAt           DateTime  @default(now()) @map("created_at")
+  updatedAt           DateTime  @updatedAt @map("updated_at")
+  deletedAt           DateTime? @map("deleted_at")
 
-  patientProfile PatientProfile     @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
-  pages          HealthRecordPage[]
+  patientProfile  PatientProfile      @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  previousVersion HealthRecord?       @relation("RecordVersions", fields: [previousVersionId], references: [id], onDelete: SetNull)
+  nextVersions    HealthRecord[]      @relation("RecordVersions")
+  splitFrom       HealthRecord?       @relation("RecordSplits", fields: [splitFromRecordId], references: [id], onDelete: SetNull)
+  splitInto       HealthRecord[]      @relation("RecordSplits")
+  pages           HealthRecordPage[]
+  readings        RecordReading[]
+  readingItems    RecordReadingItem[]
+  readingFields   RecordReadingField[]
 
   @@index([patientProfileId, deletedAt, createdAt])
   @@map("health_records")
 }
 
-/// One page of a record. documentId is unique: an upload belongs to at most one record.
+/// One page of a record. A document belongs to at most one *original* record (the partial unique index
+/// health_record_pages_document_id_key, where is_split_copy is false); a split (CLR-05) adds copy rows over the
+/// same uploads, for the new records. pdfPageFrom/pdfPageTo narrow a PDF to a split's pages.
 model HealthRecordPage {
   id               String   @id @default(uuid()) @db.Uuid
   recordId         String   @map("record_id") @db.Uuid
   patientProfileId String   @map("patient_profile_id") @db.Uuid
-  documentId       String   @unique @map("document_id") @db.Uuid
+  documentId       String   @map("document_id") @db.Uuid
   position         Int
+  isSplitCopy      Boolean  @default(false) @map("is_split_copy")
+  pdfPageFrom      Int?     @map("pdf_page_from")
+  pdfPageTo        Int?     @map("pdf_page_to")
   createdAt        DateTime @default(now()) @map("created_at")
 
   record         HealthRecord   @relation(fields: [recordId], references: [id], onDelete: Cascade)
@@ -739,5 +735,97 @@ model HealthRecordPage {
   document       Document       @relation(fields: [documentId], references: [id], onDelete: Cascade)
 
   @@unique([recordId, position])
+  @@index([documentId])
   @@map("health_record_pages")
+}
+
+/// Phase 5: one reading of a record (D4). status: queued | reading | read | failed. supersededAt marks a
+/// reading made out of date by a type change (CLR-06); at most one reading per record is current.
+/// requestedType null = classify first, then read the suggested type. sections holds, per group, what the
+/// reading saw (found | none | unreadable) and the person's decision for an empty section.
+model RecordReading {
+  id                String    @id @default(uuid()) @db.Uuid
+  recordId          String    @map("record_id") @db.Uuid
+  patientProfileId  String    @map("patient_profile_id") @db.Uuid
+  requestedByUserId String    @map("requested_by_user_id") @db.Uuid
+  status            String    @default("queued")
+  requestedType     String?   @map("requested_type")
+  suggestedType     String?   @map("suggested_type")
+  typeUncertain     Boolean   @default(false) @map("type_uncertain")
+  extractedType     String?   @map("extracted_type")
+  contentRead       Boolean   @default(false) @map("content_read")
+  mixedSegments     Json?     @map("mixed_segments")
+  sections          Json      @default("{}")
+  providerName      String?   @map("provider_name")
+  failureCode       String?   @map("failure_code")
+  attempts          Int       @default(0)
+  startedAt         DateTime? @map("started_at")
+  completedAt       DateTime? @map("completed_at")
+  supersededAt      DateTime? @map("superseded_at")
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+
+  record         HealthRecord        @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  patientProfile PatientProfile      @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  items          RecordReadingItem[]
+
+  @@index([recordId])
+  @@index([status, updatedAt])
+  @@map("record_readings")
+}
+
+/// One item of a reading (a medicine, a result, a detail card...). state: needs_check | confirmed | edited |
+/// unable_to_verify | removed | added_by_you | not_on_document. crop is a normalised [ymin, xmin, ymax, xmax] on
+/// 0-1000 or null (D11); it is never logged.
+model RecordReadingItem {
+  id               String   @id @default(uuid()) @db.Uuid
+  readingId        String   @map("reading_id") @db.Uuid
+  recordId         String   @map("record_id") @db.Uuid
+  patientProfileId String   @map("patient_profile_id") @db.Uuid
+  groupKey         String   @map("group_key")
+  kind             String
+  position         Int
+  section          String?
+  sourcePage       Int?     @map("source_page")
+  crop             Json?
+  asWritten        String?  @map("as_written")
+  state            String   @default("needs_check")
+  origin           String   @default("read")
+  checkedAt        DateTime? @map("checked_at")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  reading        RecordReading        @relation(fields: [readingId], references: [id], onDelete: Cascade)
+  record         HealthRecord         @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  patientProfile PatientProfile       @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  fields         RecordReadingField[]
+
+  @@index([readingId, groupKey, position])
+  @@index([recordId])
+  @@map("record_reading_items")
+}
+
+/// One field of an item. source: read | edited | unable | not_on_document. history keeps the earlier values
+/// (RX-VER-06) as [{ value, source, changedAt }]. There is no confidence column: no percentages anywhere.
+model RecordReadingField {
+  id               String   @id @default(uuid()) @db.Uuid
+  itemId           String   @map("item_id") @db.Uuid
+  recordId         String   @map("record_id") @db.Uuid
+  patientProfileId String   @map("patient_profile_id") @db.Uuid
+  key              String
+  position         Int      @default(0)
+  asWritten        String?  @map("as_written")
+  readValue        String?  @map("read_value")
+  userValue        String?  @map("user_value")
+  source           String   @default("read")
+  unclear          Boolean  @default(false)
+  history          Json     @default("[]")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  item           RecordReadingItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  record         HealthRecord      @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  patientProfile PatientProfile    @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+
+  @@unique([itemId, key])
+  @@map("record_reading_fields")
 }

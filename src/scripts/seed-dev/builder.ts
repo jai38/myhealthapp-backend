@@ -36,7 +36,6 @@ export interface World {
   profiles: Prisma.PatientProfileCreateManyInput[];
   documents: Prisma.DocumentCreateManyInput[];
   uploadIntents: Prisma.UploadIntentCreateManyInput[];
-  jobs: Prisma.ExtractionJobCreateManyInput[];
   prescriptions: Prisma.PrescriptionCreateManyInput[];
   items: Prisma.PrescriptionItemCreateManyInput[];
   timeline: Prisma.TimelineEventCreateManyInput[];
@@ -116,7 +115,6 @@ export interface RxSpec {
 
 export interface RxResult {
   documentId: string;
-  jobId: string;
   prescriptionId?: string;
   medicationIds: string[];
 }
@@ -164,7 +162,7 @@ const DOSE_MIX: Record<Adherence, ReadonlyArray<readonly [DoseStatus | 'TAKEN_LA
 
 export class WorldBuilder {
   readonly world: World = {
-    users: [], profiles: [], documents: [], uploadIntents: [], jobs: [], prescriptions: [],
+    users: [], profiles: [], documents: [], uploadIntents: [], prescriptions: [],
     items: [], timeline: [], medications: [], doses: [], audits: [], files: new Map(), personas: [], future: {},
   };
 
@@ -248,7 +246,6 @@ export class Patient {
     const pipeline: Pipeline = spec.pipeline ?? 'CONFIRMED';
     const uploadedAt = spec.uploadedAt ?? this.uploadTimeFor(spec.date);
     const documentId = rng.uuid();
-    const jobId = rng.uuid();
     const kind = spec.docKind ?? rng.weighted<'photo' | 'pdf'>([['photo', 6], ['pdf', 4]]);
     const isPdf = kind === 'pdf';
     const pages = isPdf ? spec.pages ?? 1 : 1;
@@ -295,77 +292,20 @@ export class Patient {
       sameBytesAs: spec.sameBytesAs,
     });
 
-    const payload = {
-      prescription_date: spec.date && !(spec.dateUncertain && rng.bool(0.3)) ? isoDay(spec.date) : undefined,
-      date_is_uncertain: spec.dateUncertain ?? spec.date === null,
-      doctor_name: spec.doctor ?? undefined,
-      clinic_hospital_name: spec.clinic ?? undefined,
-      documented_diagnosis: spec.diagnosis ?? undefined,
-      medicines: spec.lines.map((l) => ({
-        name_as_written: l.written ?? l.med.written,
-        normalized_medicine_name: l.uncertain ? undefined : l.med.generic ?? undefined,
-        strength: l.uncertain ? undefined : l.med.strength ?? undefined,
-        dosage_form: l.med.form,
-        frequency_text: l.frequency,
-        duration_text: l.duration,
-        route: l.med.route,
-        instructions: l.instructions,
-        confidence: l.uncertain ? 'UNCERTAIN' : 'HIGH',
-        source_page: Math.min(pages, 1 + Math.floor(rng.next() * pages)),
-      })),
-      unparsed_notes: spec.notes,
-      validation_warnings: spec.warnings ?? [
-        ...(spec.date === null ? ['Prescription date not found on the document.'] : []),
-        ...spec.lines.filter((l) => l.uncertain).map((l) => `Unclear handwriting for "${l.written ?? l.med.written}". Please check.`),
-      ],
-    };
-    const strip = (o: unknown): Prisma.InputJsonValue => JSON.parse(JSON.stringify(o)) as Prisma.InputJsonValue;
-
-    const job: Prisma.ExtractionJobCreateManyInput = {
-      id: jobId,
-      patientProfileId: pid,
-      documentId,
-      idempotencyKey: `seed-${documentId}`,
-      providerName: SEED_PROVIDER_NAME,
-      status: 'QUEUED',
-      createdAt: uploadedAt,
-      updatedAt: uploadedAt,
-    };
     const started = new Date(uploadedAt.getTime() + rng.int(2, 180) * 1000);
     const finished = new Date(started.getTime() + rng.int(4, 60) * 1000);
-    switch (pipeline) {
-      case 'UPLOADED':
-        break;
-      case 'EXTRACTING':
-        Object.assign(job, { status: 'PROCESSING', startedAt: started });
-        break;
-      case 'EXTRACTING_STUCK':
-        Object.assign(job, { status: 'PROCESSING', startedAt: started, retryCount: 1 });
-        break;
-      case 'FAILED':
-        Object.assign(job, { status: 'FAILED', startedAt: started, completedAt: finished, retryCount: 3, errorMessage: spec.failure ?? 'PROVIDER_TIMEOUT' });
-        break;
-      case 'CANCELLED':
-        Object.assign(job, { status: 'CANCELLED', startedAt: started, completedAt: finished, errorMessage: spec.failure ?? 'CANCELLED_BY_USER' });
-        break;
-      default:
-        Object.assign(job, { status: 'SUCCEEDED', startedAt: started, completedAt: finished, extractedPayload: strip(payload) });
-    }
-    this.w.jobs.push(job);
 
-    const result: RxResult = { documentId, jobId, medicationIds: [] };
+    const result: RxResult = { documentId, medicationIds: [] };
     if (pipeline !== 'CONFIRMED') return result;
 
     const reviewStatus = spec.reviewStatus ?? 'CONFIRMED';
     const confirmedAt = new Date(finished.getTime() + rng.int(1, 600) * MINUTE / 10);
-    job.confirmedAt = reviewStatus === 'CONFIRMED' ? confirmedAt : null;
     const prescriptionId = rng.uuid();
     result.prescriptionId = prescriptionId;
     this.w.prescriptions.push({
       id: prescriptionId,
       patientProfileId: pid,
       documentId,
-      jobId,
       prescriptionDate: spec.date ? startOfUtcDay(spec.date) : null,
       dateIsUncertain: spec.dateUncertain ?? spec.date === null,
       doctorName: spec.doctor ?? null,

@@ -1,0 +1,189 @@
+import type { Prisma } from '@prisma/client';
+import { groupOrder, isDocumentType, type DocumentType } from '../ai-extraction/document-types.js';
+import {
+  computeVerification,
+  effectiveValue,
+  nameMatchesProfile,
+  nameOnDocumentOf,
+  type ItemLike,
+  type Progress,
+  type SectionsState,
+  type VerificationStatus,
+} from './review-rules.js';
+
+export type ReadingRow = Prisma.RecordReadingGetPayload<{ include: { items: { include: { fields: true } } } }>;
+export type ItemRow = ReadingRow['items'][number];
+export type FieldRow = ItemRow['fields'][number];
+
+export type ReadingStatusApi = 'not_read' | 'reading' | 'read' | 'failed';
+
+export function readingStatusOf(status: string | null | undefined): ReadingStatusApi {
+  if (!status) return 'not_read';
+  if (status === 'read' || status === 'failed') return status;
+  return 'reading';
+}
+
+export interface FieldDto {
+  key: string;
+  asWritten: string | null;
+  readValue: string | null;
+  userValue: string | null;
+  value: string | null;
+  source: string;
+  unclear: boolean;
+  history: Array<{ value: string | null; source: string; changedAt: string }>;
+}
+
+export interface ItemDto {
+  id: string;
+  group: string;
+  kind: string;
+  position: number;
+  section?: string;
+  sourcePage: number | null;
+  crop: [number, number, number, number] | null;
+  asWritten: string | null;
+  state: string;
+  origin: 'read' | 'you';
+  fields: FieldDto[];
+}
+
+function history(value: Prisma.JsonValue): FieldDto['history'] {
+  return Array.isArray(value) ? (value as FieldDto['history']) : [];
+}
+
+export function toFieldDto(f: FieldRow): FieldDto {
+  return {
+    key: f.key,
+    asWritten: f.asWritten,
+    readValue: f.readValue,
+    userValue: f.userValue,
+    value: effectiveValue(f),
+    source: f.source,
+    unclear: f.unclear,
+    history: history(f.history),
+  };
+}
+
+export function toItemDto(i: ItemRow): ItemDto {
+  const crop = Array.isArray(i.crop) && i.crop.length === 4 ? (i.crop as [number, number, number, number]) : null;
+  return {
+    id: i.id,
+    group: i.groupKey,
+    kind: i.kind,
+    position: i.position,
+    ...(i.section ? { section: i.section } : {}),
+    sourcePage: i.sourcePage,
+    crop,
+    asWritten: i.asWritten,
+    state: i.state,
+    origin: i.origin === 'you' ? 'you' : 'read',
+    fields: [...i.fields].sort((a, b) => a.position - b.position).map(toFieldDto),
+  };
+}
+
+export function itemsAsLike(items: readonly ItemRow[]): ItemLike[] {
+  return items.map((i) => ({ group: i.groupKey, kind: i.kind, state: i.state, fields: i.fields }));
+}
+
+export function sectionsOf(row: Pick<ReadingRow, 'sections'>): SectionsState {
+  const raw = row.sections && typeof row.sections === 'object' && !Array.isArray(row.sections) ? (row.sections as Record<string, unknown>) : {};
+  const out: SectionsState = {};
+  for (const [g, v] of Object.entries(raw)) {
+    const o = v as { found?: string; decision?: string | null };
+    out[g] = {
+      found: o.found === 'found' || o.found === 'none' || o.found === 'unreadable' ? o.found : 'unreadable',
+      decision: o.decision === 'none' || o.decision === 'unable' ? o.decision : null,
+    };
+  }
+  return out;
+}
+
+export function typeOrNull(value: string | null): DocumentType | null {
+  return value && isDocumentType(value) ? value : null;
+}
+
+export function sortedItems(type: DocumentType | null, items: readonly ItemRow[]): ItemRow[] {
+  return [...items].sort((a, b) => {
+    const g = (type ? groupOrder(type, a.groupKey) - groupOrder(type, b.groupKey) : 0) || a.groupKey.localeCompare(b.groupKey);
+    return g || a.position - b.position;
+  });
+}
+
+export interface ReadingDto {
+  id: string;
+  recordId: string;
+  readingStatus: 'reading' | 'read' | 'failed';
+  failureCode?: string;
+  suggestedType: DocumentType | null;
+  typeUncertain: boolean;
+  documentType: DocumentType | null;
+  typeConfirmed: boolean;
+  extractedType: DocumentType | null;
+  contentRead: boolean;
+  mixedFile: { segments: Array<{ fromPage: number; toPage: number; type: DocumentType }> } | null;
+  counts: Record<string, number>;
+  sections: SectionsState;
+  nameOnDocument: string | null;
+  nameMatchesProfile: boolean | null;
+  progress: Progress;
+  verificationStatus: VerificationStatus;
+  items: ItemDto[];
+  outOfDate: Array<{ id: string; extractedType: DocumentType | null; supersededAt: string }>;
+  startedAt?: string;
+  completedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RecordFacts {
+  id: string;
+  documentType: string | null;
+}
+
+export function toReadingDto(
+  record: RecordFacts,
+  reading: ReadingRow,
+  outOfDate: Array<{ id: string; extractedType: string | null; supersededAt: Date | null }>,
+  profileName: string | null,
+): ReadingDto {
+  const confirmed = typeOrNull(record.documentType);
+  const extracted = typeOrNull(reading.extractedType);
+  const items = sortedItems(extracted, reading.items);
+  const sections = sectionsOf(reading);
+  const verifyType = confirmed ?? extracted;
+  const verification = verifyType && extracted === verifyType
+    ? computeVerification(verifyType, itemsAsLike(items), sections)
+    : { status: 'unverified' as const, progress: { total: 0, checked: 0, needAttention: 0 } };
+
+  const counts: Record<string, number> = {};
+  for (const i of items) if (i.state !== 'removed' && i.groupKey !== 'details') counts[i.groupKey] = (counts[i.groupKey] ?? 0) + 1;
+
+  const nameOnDoc = extracted ? nameOnDocumentOf(itemsAsLike(items)) : null;
+  const segs = reading.mixedSegments;
+  return {
+    id: reading.id,
+    recordId: reading.recordId,
+    readingStatus: reading.status === 'read' ? 'read' : reading.status === 'failed' ? 'failed' : 'reading',
+    ...(reading.failureCode ? { failureCode: reading.failureCode } : {}),
+    suggestedType: typeOrNull(reading.suggestedType),
+    typeUncertain: reading.typeUncertain,
+    documentType: confirmed,
+    typeConfirmed: confirmed !== null,
+    extractedType: extracted,
+    contentRead: reading.contentRead,
+    mixedFile: Array.isArray(segs) ? { segments: segs as Array<{ fromPage: number; toPage: number; type: DocumentType }> } : null,
+    counts,
+    sections,
+    nameOnDocument: nameOnDoc,
+    nameMatchesProfile: nameMatchesProfile(nameOnDoc, profileName),
+    progress: verification.progress,
+    verificationStatus: verification.status,
+    items: items.map(toItemDto),
+    outOfDate: outOfDate.map((o) => ({ id: o.id, extractedType: typeOrNull(o.extractedType), supersededAt: (o.supersededAt ?? new Date()).toISOString() })),
+    ...(reading.startedAt ? { startedAt: reading.startedAt.toISOString() } : {}),
+    ...(reading.completedAt ? { completedAt: reading.completedAt.toISOString() } : {}),
+    createdAt: reading.createdAt.toISOString(),
+    updatedAt: reading.updatedAt.toISOString(),
+  };
+}

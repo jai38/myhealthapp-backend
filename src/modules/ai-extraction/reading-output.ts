@@ -1,0 +1,340 @@
+import { z } from 'zod';
+import {
+  DATE_FIELD_KEYS,
+  DOCUMENT_TYPES,
+  TYPE_DEFS,
+  groupOrder,
+  isDocumentType,
+  kindDef,
+  typeDef,
+  validIsoDate,
+  type DocumentType,
+} from './document-types.js';
+
+/**
+ * What a reading produces (D4), and the one place that turns a model's raw JSON into it.
+ *
+ * Everything the model says passes through `normalizeExtraction` / `normalizeClassification` before it is
+ * used or stored, in the worker and again in the API. The rules (D5) live here:
+ *   - only groups, kinds and fields from the type's definition survive; anything else is dropped
+ *   - the literal wording is kept as written; nothing is expanded, converted, rounded or normalised
+ *   - a date is kept only when it is a real calendar date; otherwise it is left empty and flagged unclear
+ *   - a missing value stays missing, an item with no main value is dropped, a placeholder is never invented
+ *   - a section the model did not clearly call "none" is "unreadable", never "none" (RX-MAT-17)
+ *   - there is no confidence value anywhere
+ */
+
+export type SectionFound = 'found' | 'none' | 'unreadable';
+
+export interface Segment {
+  fromPage: number;
+  toPage: number;
+  type: DocumentType;
+}
+
+export type Crop = [number, number, number, number];
+
+export interface ExtractedField {
+  key: string;
+  /** The literal wording on the document. */
+  asWritten: string | null;
+  /** Ayoreni's reading. Equal to asWritten, except for a date, which is the ISO form. */
+  readValue: string | null;
+  unclear: boolean;
+}
+
+export interface ExtractedItem {
+  group: string;
+  kind: string;
+  section: string | null;
+  sourcePage: number | null;
+  crop: Crop | null;
+  asWritten: string | null;
+  fields: ExtractedField[];
+}
+
+export interface ReadingOutput {
+  suggestedType: DocumentType | null;
+  /** "Can't tell" (CLR-09). */
+  typeUncertain: boolean;
+  /** Two or more segments = a mixed file (CLR-05). */
+  segments: Segment[] | null;
+  /** The type the items were read for; null when nothing was read. */
+  extractedType: DocumentType | null;
+  contentRead: boolean;
+  sections: Record<string, SectionFound>;
+  items: ExtractedItem[];
+}
+
+const MAX_TEXT = 2000;
+const MAX_ITEMS = 400;
+
+const FieldSchema = z.object({
+  key: z.string().min(1).max(60),
+  asWritten: z.string().max(MAX_TEXT).nullable(),
+  readValue: z.string().max(MAX_TEXT).nullable(),
+  unclear: z.boolean(),
+});
+
+const ItemSchema = z.object({
+  group: z.string().min(1).max(60),
+  kind: z.string().min(1).max(60),
+  section: z.string().max(200).nullable(),
+  sourcePage: z.number().int().min(1).max(1000).nullable(),
+  crop: z.tuple([z.number().int().min(0).max(1000), z.number().int().min(0).max(1000), z.number().int().min(0).max(1000), z.number().int().min(0).max(1000)]).nullable(),
+  asWritten: z.string().max(MAX_TEXT).nullable(),
+  fields: z.array(FieldSchema).max(40),
+});
+
+export const ReadingOutputSchema = z.object({
+  suggestedType: z.enum(DOCUMENT_TYPES).nullable(),
+  typeUncertain: z.boolean(),
+  segments: z.array(z.object({ fromPage: z.number().int().min(1), toPage: z.number().int().min(1), type: z.enum(DOCUMENT_TYPES) })).max(10).nullable(),
+  extractedType: z.enum(DOCUMENT_TYPES).nullable(),
+  contentRead: z.boolean(),
+  sections: z.record(z.enum(['found', 'none', 'unreadable'])),
+  items: z.array(ItemSchema).max(MAX_ITEMS),
+});
+
+/** Placeholder names a model may emit when it cannot read a medicine. Never kept as a row (B4). */
+const PLACEHOLDER = /(unidentified|unknown|unreadable|illegible|unclear)\b.*\b(medicine|drug|name|item)|please specify|\bn\/a\b|^[-–—?\s.]*$/i;
+/** A government id number (12 digits, as Aadhaar prints) or the word for one: never extracted (DOC-06 VAC-D05). */
+const GOVT_ID = /\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b|aadh?aa?r|passport\s*(no|number)?/i;
+/** A card number or a UPI id: never extracted from a bill (DOC-07 BIL-A04). */
+const PAYMENT_ID = /\b(?:\d[ -]?){13,19}\b|[a-z0-9._-]{2,}@[a-z]{2,}/i;
+
+function clean(value: unknown): string | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  if (typeof value !== 'string') return null;
+  const t = value.replace(/\s+/g, ' ').trim();
+  if (!t) return null;
+  return t.slice(0, MAX_TEXT);
+}
+
+function asObject(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+function normalizeCrop(value: unknown): Crop | null {
+  if (!Array.isArray(value) || value.length !== 4) return null;
+  const nums = value.map((n) => (typeof n === 'number' && Number.isFinite(n) ? Math.round(n) : NaN));
+  if (nums.some((n) => Number.isNaN(n) || n < 0 || n > 1000)) return null;
+  const [ymin, xmin, ymax, xmax] = nums as Crop;
+  if (ymin >= ymax || xmin >= xmax) return null;
+  return [ymin, xmin, ymax, xmax];
+}
+
+function normalizePage(value: unknown, pageCount: number): number | null {
+  if (typeof value !== 'number' || !Number.isInteger(value)) return null;
+  return value >= 1 && value <= pageCount ? value : null;
+}
+
+/** An empty details card: what a type with no content reading (genetic), or a read with no details, starts from. */
+export function emptyDetailsItem(type: DocumentType): ExtractedItem {
+  const def = kindDef(type, 'details', 'details')!;
+  return {
+    group: 'details',
+    kind: 'details',
+    section: null,
+    sourcePage: null,
+    crop: null,
+    asWritten: null,
+    fields: def.fields.map((key) => ({ key, asWritten: null, readValue: null, unclear: false })),
+  };
+}
+
+function normalizeFields(type: DocumentType, group: string, kind: string, raw: unknown): ExtractedField[] {
+  const def = kindDef(type, group, kind);
+  if (!def) return [];
+  const rawFields = asObject(raw) ?? {};
+  const out: ExtractedField[] = [];
+  for (const key of def.fields) {
+    const entry = rawFields[key];
+    const obj = asObject(entry);
+    // A field may be sent as a bare string or as { text, value, unclear }.
+    const text = clean(obj ? (obj.text ?? obj.value) : entry);
+    const rawValue = obj ? clean(obj.value) : null;
+    const flaggedUnclear = obj ? obj.unclear === true : false;
+    if (text === null && rawValue === null) {
+      out.push({ key, asWritten: null, readValue: null, unclear: false });
+      continue;
+    }
+    const literal = text ?? rawValue;
+    if (DATE_FIELD_KEYS.has(key)) {
+      // The printed wording stays; the reading is an ISO date only when it really is one. Never guessed, never today.
+      const iso = validIsoDate(rawValue ?? literal ?? '');
+      out.push({ key, asWritten: literal, readValue: iso, unclear: iso === null || flaggedUnclear });
+    } else {
+      out.push({ key, asWritten: literal, readValue: literal, unclear: flaggedUnclear });
+    }
+  }
+  return out;
+}
+
+function guardFields(type: DocumentType, kind: string, fields: ExtractedField[]): ExtractedField[] {
+  return fields.map((f) => {
+    const value = f.asWritten ?? '';
+    const isGovtIdType = type === 'vaccination' || type === 'other_document';
+    if (isGovtIdType && value && GOVT_ID.test(value) && !(f.key === 'referenceId' || f.key === 'referenceNumber') ) {
+      return { key: f.key, asWritten: null, readValue: null, unclear: false };
+    }
+    if (isGovtIdType && value && /aadh?aa?r|passport/i.test(value)) {
+      return { key: f.key, asWritten: null, readValue: null, unclear: false };
+    }
+    if (type === 'medical_bill' && kind === 'payment_mode' && value && PAYMENT_ID.test(value)) {
+      return { key: f.key, asWritten: null, readValue: null, unclear: false };
+    }
+    return f;
+  });
+}
+
+/**
+ * The model's extraction JSON for `type` becomes a ReadingOutput. `pageCount` bounds page numbers.
+ * Idempotent: running it over its own output changes nothing, so the API can re-check a worker's result.
+ */
+export function normalizeExtraction(type: DocumentType, raw: unknown, pageCount: number): Pick<ReadingOutput, 'sections' | 'items'> {
+  const def = typeDef(type);
+  const root = asObject(raw) ?? {};
+  const rawItems = Array.isArray(root.items) ? root.items : [];
+  const rawSections = asObject(root.sections) ?? {};
+
+  const items: ExtractedItem[] = [];
+  let details: ExtractedItem | null = null;
+
+  for (const entry of rawItems.slice(0, MAX_ITEMS)) {
+    const obj = asObject(entry);
+    if (!obj) continue;
+    const group = clean(obj.group);
+    const kind = clean(obj.kind);
+    if (!group || !kind) continue;
+    const kd = kindDef(type, group, kind);
+    if (!kd) continue; // not a group or kind of this type
+
+    const rawFields = obj.fields;
+    const fields = guardFields(type, kind, normalizeFields(type, group, kind, Array.isArray(rawFields) ? fieldsFromList(rawFields) : rawFields));
+    const primary = kd.primary ? fields.find((f) => f.key === kd.primary) : undefined;
+    if (kd.primary) {
+      // No main value, or a placeholder in its place: no row (B4). The section then reads as unreadable, not as "none".
+      if (!primary || primary.readValue === null && primary.asWritten === null) continue;
+      if (PLACEHOLDER.test(primary.asWritten ?? '')) continue;
+    } else if (fields.every((f) => f.asWritten === null)) {
+      // A details card with nothing in it is made below; do not keep an empty duplicate.
+      if (group !== 'details') continue;
+    }
+
+    const item: ExtractedItem = {
+      group,
+      kind,
+      section: clean(obj.section)?.slice(0, 200) ?? null,
+      sourcePage: normalizePage(obj.page ?? obj.sourcePage, pageCount),
+      crop: normalizeCrop(obj.box ?? obj.crop),
+      asWritten: clean(obj.line ?? obj.asWritten),
+      fields,
+    };
+    if (group === 'details') {
+      details ??= item;
+      continue;
+    }
+    items.push(item);
+  }
+
+  const withDetails: ExtractedItem[] = [details ?? emptyDetailsItem(type), ...items];
+  withDetails.sort((a, b) => groupOrder(type, a.group) - groupOrder(type, b.group));
+
+  const sections: Record<string, SectionFound> = {};
+  for (const g of def.groups) {
+    if (g.single) continue;
+    const hasItems = withDetails.some((i) => i.group === g.group);
+    if (hasItems) {
+      sections[g.group] = 'found';
+      continue;
+    }
+    const said = clean(rawSections[g.group])?.toLowerCase();
+    // Only an explicit "none" is none. A required section the model did not call none is unreadable (RX-MAT-17).
+    sections[g.group] = said === 'none' ? 'none' : g.requiredSection ? 'unreadable' : said === 'unreadable' ? 'unreadable' : 'none';
+  }
+  return { sections, items: withDetails };
+}
+
+/** The model may list fields as [{ key, text, unclear }] instead of an object. */
+function fieldsFromList(list: unknown[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const e of list) {
+    const o = asObject(e);
+    const key = o ? clean(o.key) : null;
+    if (key && o) out[key] = o;
+  }
+  return out;
+}
+
+export interface Classification {
+  suggestedType: DocumentType | null;
+  typeUncertain: boolean;
+  segments: Segment[] | null;
+}
+
+/**
+ * Classification JSON: { type, segments? }. An unknown or missing type is "can't tell" (no guess). Segments
+ * count only when there are two or more of them, they stay in range and in order, and cover the pages.
+ */
+export function normalizeClassification(raw: unknown, pageCount: number): Classification {
+  const root = asObject(raw) ?? {};
+  const type = clean(root.type)?.toLowerCase();
+  const segments = normalizeSegments(root.segments, pageCount);
+  if (segments && segments.length >= 2) {
+    return { suggestedType: null, typeUncertain: false, segments };
+  }
+  if (type && isDocumentType(type)) return { suggestedType: type, typeUncertain: false, segments: null };
+  return { suggestedType: null, typeUncertain: true, segments: null };
+}
+
+export function normalizeSegments(raw: unknown, pageCount: number): Segment[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: Segment[] = [];
+  for (const e of raw.slice(0, 10)) {
+    const o = asObject(e);
+    if (!o) return null;
+    const type = clean(o.type)?.toLowerCase();
+    const from = o.fromPage;
+    const to = o.toPage;
+    if (!type || !isDocumentType(type) || typeof from !== 'number' || typeof to !== 'number') return null;
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from || to > pageCount) return null;
+    out.push({ fromPage: from, toPage: to, type });
+  }
+  if (out.length === 0) return null;
+  // Contiguous and covering 1..pageCount, or it is not a split we can offer.
+  let next = 1;
+  for (const s of out) {
+    if (s.fromPage !== next) return null;
+    next = s.toPage + 1;
+  }
+  if (next !== pageCount + 1) return null;
+  return out;
+}
+
+/** Cheap structural re-check of a worker's payload before it is stored (defence in depth). */
+export function reparseReadingOutput(payload: unknown, pageCount: number): ReadingOutput {
+  const parsed = ReadingOutputSchema.parse(payload);
+  const out: ReadingOutput = { ...parsed, segments: parsed.segments };
+  if (parsed.extractedType) {
+    const again = normalizeExtraction(parsed.extractedType, { items: parsed.items.map(toRawItem), sections: parsed.sections }, pageCount);
+    out.items = parsed.contentRead ? again.items : [emptyDetailsItem(parsed.extractedType)];
+    out.sections = parsed.contentRead ? again.sections : {};
+  } else {
+    out.items = [];
+    out.sections = {};
+  }
+  if (parsed.extractedType === 'genetic_report') out.contentRead = false;
+  return out;
+}
+
+function toRawItem(item: ExtractedItem): Record<string, unknown> {
+  const fields: Record<string, unknown> = {};
+  for (const f of item.fields) {
+    // Re-feed the stored reading: dates by their ISO value, the rest by their literal text.
+    fields[f.key] = { text: f.asWritten, value: DATE_FIELD_KEYS.has(f.key) ? f.readValue : undefined, unclear: f.unclear };
+  }
+  return { group: item.group, kind: item.kind, section: item.section, page: item.sourcePage, box: item.crop, line: item.asWritten, fields };
+}
+
+export { TYPE_DEFS };

@@ -41,27 +41,24 @@ import {
   S3StorageProvider,
   MemoryStorageProvider,
 } from './modules/storage/storage-provider.js';
-import {
-  PrescriptionExtractionProvider,
-  MockPrescriptionExtractionProvider,
-  QueuedExtractionProvider,
-} from './modules/ai-extraction/provider.js';
-import { ExtractionDispatcher } from './modules/ai-extraction/messages.js';
+import { ReadingProvider, QueuedReadingProvider } from './modules/ai-extraction/provider.js';
+import { MockReadingProvider } from './modules/ai-extraction/mock-provider.js';
+import { ReadingDispatcher } from './modules/ai-extraction/messages.js';
 import { SqsMessageQueue } from './modules/ai-extraction/message-queue.js';
-import { QueueExtractionDispatcher } from './modules/ai-extraction/queue-dispatcher.js';
-import { GeminiPrescriptionExtractionProvider, DEFAULT_GEMINI_MODEL } from './modules/ai-extraction/gemini-provider.js';
+import { QueueReadingDispatcher } from './modules/ai-extraction/queue-dispatcher.js';
+import { GeminiReadingProvider, DEFAULT_GEMINI_MODEL } from './modules/ai-extraction/gemini-provider.js';
 import { DocumentService } from './modules/documents/document-service.js';
-import { ExtractionJobQueue } from './modules/ai-extraction/job-queue.js';
 import { PrescriptionService } from './modules/prescriptions/prescription-service.js';
 import { DocumentRepository, PrismaDocumentRepository } from './modules/documents/document-repository.js';
 import { UploadIntentRepository, PrismaUploadIntentRepository } from './modules/documents/upload-intent-repository.js';
-import { ExtractionJobRepository, PrismaExtractionJobRepository } from './modules/ai-extraction/extraction-job-repository.js';
 import { PrescriptionRepository, PrismaPrescriptionRepository } from './modules/prescriptions/prescription-repository.js';
 import { TimelineRepository, PrismaTimelineRepository } from './modules/timeline/timeline-repository.js';
 import { MedicationRepository, PrismaMedicationRepository } from './modules/medications/medication-repository.js';
 import { PatientProfileRepository, PrismaPatientProfileRepository } from './modules/auth/patient-profile-repository.js';
 import { createDocumentRouter } from './modules/documents/routes.js';
 import { RecordService } from './modules/records/records.js';
+import { ReadingService } from './modules/records/reading-service.js';
+import { ReviewService } from './modules/records/review-service.js';
 import { createRecordRouter } from './modules/records/routes.js';
 import { createPrescriptionRouter } from './modules/prescriptions/routes.js';
 import { TimelineService } from './modules/timeline/timeline-service.js';
@@ -82,16 +79,17 @@ export interface AppOptions {
   appStatus?: AppStatusConfig;
   authAdapter?: AuthProviderAdapter;
   storageProvider?: StorageProvider;
-  extractionProvider?: PrescriptionExtractionProvider;
-  /** When set (or EXTRACTION_MODE=sqs), extraction runs in the worker instead of inside a request. */
-  extractionDispatcher?: ExtractionDispatcher;
+  /** The model behind reading (Plan v2 Phase 5). Tests pass a fake; nothing in tests calls a model. */
+  readingProvider?: ReadingProvider;
+  /** When set (or EXTRACTION_MODE=sqs), reading runs in the worker instead of inside the API process. */
+  readingDispatcher?: ReadingDispatcher;
+  /** Tests that drive reading by hand turn the automatic start off. */
+  readingAutoStart?: boolean;
   documentService?: DocumentService;
-  jobQueue?: ExtractionJobQueue;
   prescriptionService?: PrescriptionService;
   timelineService?: TimelineService;
   medicationService?: MedicationService;
   docRepo?: DocumentRepository;
-  jobRepo?: ExtractionJobRepository;
   prescriptionRepo?: PrescriptionRepository;
   uploadIntentRepo?: UploadIntentRepository;
   timelineRepo?: TimelineRepository;
@@ -232,10 +230,6 @@ export const createApp = (options?: AppOptions): Express => {
     options?.docRepo ??
     new PrismaDocumentRepository();
 
-  const jobRepo =
-    options?.jobRepo ??
-    new PrismaExtractionJobRepository();
-
   const prescriptionRepo =
     options?.prescriptionRepo ??
     new PrismaPrescriptionRepository();
@@ -258,32 +252,31 @@ export const createApp = (options?: AppOptions): Express => {
   const isTest = process.env.NODE_ENV === 'test';
 
   // Queue mode: the worker calls the provider, so the API holds no provider key and no model client.
-  const extractionDispatcher =
-    options?.extractionDispatcher ??
+  const readingDispatcher =
+    options?.readingDispatcher ??
     (env.EXTRACTION_MODE === 'sqs' && env.EXTRACTION_JOBS_QUEUE_URL
-      ? new QueueExtractionDispatcher(new SqsMessageQueue(env.EXTRACTION_JOBS_QUEUE_URL))
+      ? new QueueReadingDispatcher(new SqsMessageQueue(env.EXTRACTION_JOBS_QUEUE_URL))
       : undefined);
 
-  const geminiApiKey = process.env.GEMINI_API_KEY || (env as any).GEMINI_API_KEY;
-  const extractionProvider =
-    options?.extractionProvider ??
-    (extractionDispatcher
-      ? new QueuedExtractionProvider(`gemini-${process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL}`)
+  const geminiApiKey = process.env.GEMINI_API_KEY || env.GEMINI_API_KEY;
+  const readingProvider =
+    options?.readingProvider ??
+    (readingDispatcher
+      ? new QueuedReadingProvider(`gemini-${process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL}`)
       : geminiApiKey && (!isTest || process.env.AI_EXTRACTION_PROVIDER === 'gemini') && (process.env.AI_EXTRACTION_PROVIDER === 'gemini' || process.env.AI_EXTRACTION_PROVIDER === 'auto' || !process.env.AI_EXTRACTION_PROVIDER)
-        ? new GeminiPrescriptionExtractionProvider(geminiApiKey)
-        : new MockPrescriptionExtractionProvider());
+        ? new GeminiReadingProvider(geminiApiKey)
+        : new MockReadingProvider());
 
   const documentService =
     options?.documentService ?? new DocumentService(storageProvider, docRepo);
 
-  const jobQueue =
-    options?.jobQueue ??
-    new ExtractionJobQueue(extractionProvider, documentService, jobRepo, {
-      dispatcher: extractionDispatcher,
-    });
-
-  // Exposed so index.ts can attach the worker-result consumer without a second wiring path.
-  app.locals.extractionJobQueue = jobQueue;
+  const readingService = new ReadingService(getPrismaClient(), storageProvider, {
+    provider: readingProvider,
+    dispatcher: readingDispatcher,
+    autoStart: options?.readingAutoStart,
+  });
+  // Exposed so index.ts can attach the worker-result consumer, and tests can wait for background reading.
+  app.locals.readingService = readingService;
 
   const prescriptionService =
     options?.prescriptionService ?? new PrescriptionService(prescriptionRepo);
@@ -325,13 +318,13 @@ export const createApp = (options?: AppOptions): Express => {
   app.use(
     `${env.API_PREFIX}/records`,
     ...patientGuard,
-    createRecordRouter(new RecordService(getPrismaClient(), storageProvider))
+    createRecordRouter(new RecordService(getPrismaClient(), storageProvider, readingService), new ReviewService(getPrismaClient(), readingService))
   );
 
   app.use(
     `${env.API_PREFIX}/prescriptions`,
     ...patientGuard,
-    createPrescriptionRouter(jobQueue, prescriptionService)
+    createPrescriptionRouter(prescriptionService)
   );
 
   app.use(
