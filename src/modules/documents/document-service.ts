@@ -120,6 +120,10 @@ export class DocumentService {
     if (!doc || doc.patientProfileId !== patientProfileId) {
       throw new Error('Document not found');
     }
+    // A page of a deleted health record is hidden everywhere, though its file is kept (Phase 4 D3).
+    if (await this.docRepository.isPageOfDeletedRecord(documentId)) {
+      throw new Error('Document not found');
+    }
     return doc;
   }
 

@@ -37,6 +37,8 @@ export interface DocumentRepository {
   updateStatus(id: string, status: DocumentStatus): Promise<DocumentRecord>;
   listByPatient(patientProfileId: string): Promise<DocumentRecord[]>;
   delete(id: string): Promise<void>;
+  /** True when the document is a page of a soft-deleted health record: its bytes are no longer served. */
+  isPageOfDeletedRecord(id: string): Promise<boolean>;
 }
 
 export class PrismaDocumentRepository implements DocumentRepository {
@@ -118,5 +120,13 @@ export class PrismaDocumentRepository implements DocumentRepository {
 
   async delete(id: string): Promise<void> {
     await this.prisma.document.delete({ where: { id } });
+  }
+
+  async isPageOfDeletedRecord(id: string): Promise<boolean> {
+    const page = await this.prisma.healthRecordPage.findFirst({
+      where: { documentId: id, record: { deletedAt: { not: null } } },
+      select: { id: true },
+    });
+    return page !== null;
   }
 }

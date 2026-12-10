@@ -114,13 +114,15 @@ describe('Plan v2 Phase 4 T1: health records', () => {
       expect(res.body.data.pages[0]).toMatchObject({ mimeType: 'application/pdf', pdfPageCount: 10 });
     });
 
-    it('accepts 20 image pages and refuses 21', async () => {
-      const ids = await uploadImages(a, 21);
-      expect((await as(a).post('/records', { documentIds: ids })).status).toBe(400);
+    it('accepts 10 image pages and refuses 11 with TOO_MANY_PAGES', async () => {
+      const ids = await uploadImages(a, 11);
+      const tooMany = await as(a).post('/records', { documentIds: ids });
+      expect(tooMany.status).toBe(400);
+      expect(tooMany.body.error.code).toBe('TOO_MANY_PAGES');
       expect((await as(a).get('/records')).body.data).toEqual([]);
-      const ok = await as(a).post('/records', { documentIds: ids.slice(0, 20) });
+      const ok = await as(a).post('/records', { documentIds: ids.slice(0, 10) });
       expect(ok.status).toBe(201);
-      expect(ok.body.data.pageCount).toBe(20);
+      expect(ok.body.data.pageCount).toBe(10);
     });
 
     it('refuses a PDF mixed with images, two PDFs, an empty list, repeats and unknown fields', async () => {
@@ -249,6 +251,20 @@ describe('Plan v2 Phase 4 T1: health records', () => {
       const row = await sys(() => getPrismaClient().healthRecord.findUnique({ where: { id: rec.id } }));
       expect(row?.deletedAt).toBeInstanceOf(Date);
       for (const k of keys) expect((await storage.checkObjectExists(k, a.patientProfileId)).exists).toBe(true);
+    });
+
+    it('the old document routes stop serving a page of a deleted record', async () => {
+      const ids = await uploadImages(a, 2);
+      const rec = (await as(a).post('/records', { documentIds: ids })).body.data;
+      expect((await as(a).get(`/documents/${ids[0]}/signed-url`)).status).toBe(200);
+      await as(a).del(`/records/${rec.id}`);
+      for (const id of ids) {
+        const res = await as(a).get(`/documents/${id}/signed-url`);
+        expect(res.status).toBe(404);
+        expect(res.body.error.code).toBe('NOT_FOUND');
+        // Extraction reads bytes through the same service, so it is refused too.
+        expect((await as(a).post('/prescriptions/extract-job', { documentId: id })).status).toBe(404);
+      }
     });
   });
 

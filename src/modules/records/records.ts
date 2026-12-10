@@ -5,7 +5,7 @@ import { recordAudit } from './audit.js';
 import type { StorageProvider } from '../storage/storage-provider.js';
 
 /**
- * Plan v2 Phase 4 T1: health records. A record is one PDF (up to 10 pages) or 1 to 20 images, as ordered
+ * Plan v2 Phase 4 T1: health records. A record is one PDF (up to 10 pages) or 1 to 10 images, as ordered
  * pages. Every page is a Document that already went through upload-intent, PUT and confirm-upload, so the
  * magic-byte, size, page, dimension and SHA-256 checks and the key documents/<patient>/<uuid> are unchanged.
  * Nothing is read by AI yet: the status is always NOT_READ and the document date is unknown (D2).
@@ -13,7 +13,7 @@ import type { StorageProvider } from '../storage/storage-provider.js';
  * no title or file name is ever logged.
  */
 
-export const MAX_IMAGE_PAGES = 20;
+export const MAX_IMAGE_PAGES = 10;
 export const MAX_PDF_PAGES = 10;
 export const MAX_TITLE_LENGTH = 100;
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png']);

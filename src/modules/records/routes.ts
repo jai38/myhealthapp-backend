@@ -2,10 +2,10 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { fieldErrors } from '../../middleware/validation.js';
 import { requireUuidParams } from '../../middleware/ids.js';
-import { MAX_IMAGE_PAGES, MAX_TITLE_LENGTH, type RecordService } from './records.js';
+import { MAX_TITLE_LENGTH, type RecordService } from './records.js';
 
 const CreateRecordSchema = z
-  .object({ documentIds: z.array(z.string().uuid()).min(1).max(MAX_IMAGE_PAGES) })
+  .object({ documentIds: z.array(z.string().uuid()).min(1) })
   .strict();
 const RenameRecordSchema = z.object({ title: z.string().trim().min(1).max(MAX_TITLE_LENGTH) }).strict();
 
