@@ -1,0 +1,203 @@
+import type { Prisma, PrismaClient } from '@prisma/client';
+import { runTransaction } from '../persistence/database.js';
+import { recordAudit } from './audit.js';
+
+/**
+ * PR-03 v1.2 "Implants and devices". Stored and shown only: nothing warns, blocks or reminds from them.
+ * A date is a month and year, each empty when "Not sure" and never guessed (hard rule 13). Removing
+ * keeps the row with its reason, and Restore brings it back. The serial number is returned in full to
+ * its owner; the app masks it in lists. Nothing here is logged, and the audit rows hold ids only.
+ */
+
+export type ImplantKind = 'PACEMAKER' | 'STENT' | 'JOINT_REPLACEMENT' | 'EYE_LENS' | 'OTHER';
+export type ImplantRemovalReason = 'ADDED_BY_MISTAKE' | 'TAKEN_OUT' | 'OTHER';
+
+export interface ImplantRow {
+  id: string;
+  patientProfileId: string;
+  name: string;
+  kind: ImplantKind | null;
+  bodyLocation: string | null;
+  placedYear: number | null;
+  placedMonth: number | null;
+  hospital: string | null;
+  brandModel: string | null;
+  serialNumber: string | null;
+  notes: string | null;
+  removalReason: ImplantRemovalReason | null;
+  createdAt: Date;
+  updatedAt: Date;
+  deletedAt: Date | null;
+}
+
+export type ImplantInput = Pick<ImplantRow, 'name' | 'kind' | 'bodyLocation' | 'placedYear' | 'placedMonth' | 'hospital' | 'brandModel' | 'serialNumber' | 'notes'>;
+
+export interface ImplantStore {
+  listActive(patientProfileId: string): Promise<ImplantRow[]>;
+  listRemoved(patientProfileId: string): Promise<ImplantRow[]>;
+  /** Null when it isn't this patient's or is removed. */
+  getActive(patientProfileId: string, id: string): Promise<ImplantRow | null>;
+  create(patientProfileId: string, input: ImplantInput, userId: string): Promise<ImplantRow>;
+  update(patientProfileId: string, id: string, patch: Partial<ImplantInput>, userId: string): Promise<ImplantRow | null>;
+  /** Null when it isn't this patient's or is already removed. */
+  remove(patientProfileId: string, id: string, reason: ImplantRemovalReason | null, now: Date, userId: string): Promise<boolean>;
+  /** Null when it isn't this patient's or isn't removed. */
+  restore(patientProfileId: string, id: string, userId: string): Promise<ImplantRow | null>;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export class PrismaImplantStore implements ImplantStore {
+  constructor(private readonly prisma: PrismaClient) {}
+
+  async listActive(patientProfileId: string): Promise<ImplantRow[]> {
+    return (await this.prisma.implant.findMany({ where: { patientProfileId, deletedAt: null }, orderBy: { createdAt: 'asc' } })) as ImplantRow[];
+  }
+
+  async listRemoved(patientProfileId: string): Promise<ImplantRow[]> {
+    return (await this.prisma.implant.findMany({ where: { patientProfileId, deletedAt: { not: null } }, orderBy: { deletedAt: 'desc' } })) as ImplantRow[];
+  }
+
+  async getActive(patientProfileId: string, id: string): Promise<ImplantRow | null> {
+    if (!UUID.test(id)) return null;
+    return (await this.prisma.implant.findFirst({ where: { id, patientProfileId, deletedAt: null } })) as ImplantRow | null;
+  }
+
+  async create(patientProfileId: string, input: ImplantInput, userId: string): Promise<ImplantRow> {
+    return runTransaction(this.prisma, async (tx) => {
+      const row = await tx.implant.create({ data: { patientProfileId, ...input } });
+      await recordAudit(tx, { userId, kind: 'IMPLANT_CREATED', resourceId: row.id });
+      return row as ImplantRow;
+    });
+  }
+
+  async update(patientProfileId: string, id: string, patch: Partial<ImplantInput>, userId: string): Promise<ImplantRow | null> {
+    if (!UUID.test(id)) return null;
+    return runTransaction(this.prisma, async (tx) => {
+      const updated = await tx.implant.updateMany({ where: { id, patientProfileId, deletedAt: null }, data: patch as Prisma.ImplantUncheckedUpdateManyInput });
+      if (updated.count !== 1) return null;
+      await recordAudit(tx, { userId, kind: 'IMPLANT_UPDATED', resourceId: id });
+      return (await tx.implant.findFirst({ where: { id, patientProfileId } })) as ImplantRow | null;
+    });
+  }
+
+  async remove(patientProfileId: string, id: string, reason: ImplantRemovalReason | null, now: Date, userId: string): Promise<boolean> {
+    if (!UUID.test(id)) return false;
+    return runTransaction(this.prisma, async (tx) => {
+      const updated = await tx.implant.updateMany({ where: { id, patientProfileId, deletedAt: null }, data: { deletedAt: now, removalReason: reason } });
+      if (updated.count !== 1) return false;
+      await recordAudit(tx, { userId, kind: 'IMPLANT_DELETED', resourceId: id });
+      return true;
+    });
+  }
+
+  async restore(patientProfileId: string, id: string, userId: string): Promise<ImplantRow | null> {
+    if (!UUID.test(id)) return null;
+    return runTransaction(this.prisma, async (tx) => {
+      const updated = await tx.implant.updateMany({ where: { id, patientProfileId, deletedAt: { not: null } }, data: { deletedAt: null, removalReason: null } });
+      if (updated.count !== 1) return null;
+      await recordAudit(tx, { userId, kind: 'IMPLANT_RESTORED', resourceId: id });
+      return (await tx.implant.findFirst({ where: { id, patientProfileId } })) as ImplantRow | null;
+    });
+  }
+}
+
+export type FieldError = { path: string; message: string };
+export type ImplantResult<T> = { ok: true; value: T } | { ok: false; status: 400 | 404; code: string; message: string; fields?: FieldError[] };
+
+export interface ImplantBody {
+  name?: string;
+  kind?: ImplantKind | null;
+  bodyLocation?: string | null;
+  placedYear?: number | null;
+  placedMonth?: number | null;
+  hospital?: string | null;
+  brandModel?: string | null;
+  serialNumber?: string | null;
+  notes?: string | null;
+}
+
+const NOT_FOUND = { ok: false, status: 404, code: 'NOT_FOUND', message: 'Implant not found' } as const;
+
+export class ImplantService {
+  constructor(private readonly store: ImplantStore, private readonly clock: () => Date = () => new Date()) {}
+
+  async list(patientProfileId: string) {
+    const [active, removed] = await Promise.all([this.store.listActive(patientProfileId), this.store.listRemoved(patientProfileId)]);
+    return { implants: active.map(implantView), removed: removed.map(implantView) };
+  }
+
+  async add(userId: string, patientProfileId: string, body: ImplantBody): Promise<ImplantResult<ReturnType<typeof implantView>>> {
+    if (body.name === undefined) return { ok: false, status: 400, code: 'VALIDATION_ERROR', message: 'Invalid implant', fields: [{ path: 'name', message: 'Required' }] };
+    const input: ImplantInput = {
+      name: body.name,
+      kind: body.kind ?? null,
+      bodyLocation: body.bodyLocation ?? null,
+      placedYear: body.placedYear ?? null,
+      placedMonth: body.placedMonth ?? null,
+      hospital: body.hospital ?? null,
+      brandModel: body.brandModel ?? null,
+      serialNumber: body.serialNumber ?? null,
+      notes: body.notes ?? null,
+    };
+    const fields = this.checkDate(input.placedYear, input.placedMonth);
+    if (fields.length > 0) return { ok: false, status: 400, code: 'VALIDATION_ERROR', message: 'Invalid implant', fields };
+    return { ok: true, value: implantView(await this.store.create(patientProfileId, input, userId)) };
+  }
+
+  async edit(userId: string, patientProfileId: string, id: string, body: ImplantBody): Promise<ImplantResult<ReturnType<typeof implantView>>> {
+    const current = await this.store.getActive(patientProfileId, id);
+    if (!current) return NOT_FOUND;
+    const patch: Partial<ImplantInput> = { ...body };
+    // A month only makes sense with a year, so the check runs on the values as they will be stored.
+    const year = body.placedYear !== undefined ? body.placedYear : current.placedYear;
+    const month = body.placedMonth !== undefined ? body.placedMonth : current.placedMonth;
+    // Clearing the year clears the month with it; never leave a month alone.
+    if (body.placedYear === null && body.placedMonth === undefined) patch.placedMonth = null;
+    const fields = this.checkDate(year, patch.placedMonth !== undefined ? patch.placedMonth : month);
+    if (fields.length > 0) return { ok: false, status: 400, code: 'VALIDATION_ERROR', message: 'Invalid implant', fields };
+    const row = await this.store.update(patientProfileId, id, patch, userId);
+    return row ? { ok: true, value: implantView(row) } : NOT_FOUND;
+  }
+
+  async remove(userId: string, patientProfileId: string, id: string, reason: ImplantRemovalReason | null): Promise<boolean> {
+    return this.store.remove(patientProfileId, id, reason, this.clock(), userId);
+  }
+
+  async restore(userId: string, patientProfileId: string, id: string): Promise<ImplantResult<ReturnType<typeof implantView>>> {
+    const row = await this.store.restore(patientProfileId, id, userId);
+    return row ? { ok: true, value: implantView(row) } : NOT_FOUND;
+  }
+
+  /** Month and year are as told or empty (rule 13); a month alone, or a date in the future, is refused. */
+  private checkDate(year: number | null, month: number | null): FieldError[] {
+    if (month !== null && year === null) return [{ path: 'placedMonth', message: 'Add the year too, or leave the month empty' }];
+    if (year === null) return [];
+    const now = this.clock();
+    const thisYear = now.getUTCFullYear();
+    if (year > thisYear || (year === thisYear && month !== null && month > now.getUTCMonth() + 1)) {
+      return [{ path: month !== null && year === thisYear ? 'placedMonth' : 'placedYear', message: 'The date can’t be in the future' }];
+    }
+    return [];
+  }
+}
+
+export function implantView(i: ImplantRow) {
+  return {
+    id: i.id,
+    name: i.name,
+    kind: i.kind,
+    bodyLocation: i.bodyLocation,
+    placedYear: i.placedYear,
+    placedMonth: i.placedMonth,
+    hospital: i.hospital,
+    brandModel: i.brandModel,
+    serialNumber: i.serialNumber,
+    notes: i.notes,
+    removalReason: i.removalReason,
+    removedAt: i.deletedAt ? i.deletedAt.toISOString() : null,
+    source: 'USER' as const,
+    createdAt: i.createdAt.toISOString(),
+    updatedAt: i.updatedAt.toISOString(),
+  };
+}

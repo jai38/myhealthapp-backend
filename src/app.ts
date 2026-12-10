@@ -15,6 +15,9 @@ import {
   type HealthProfileStore,
 } from './modules/health-profile/store.js';
 import { createHealthProfileRouter } from './modules/health-profile/routes.js';
+import { createImplantRouter, createEmergencyContactRouter } from './modules/health-profile/extra-routes.js';
+import { ImplantService, PrismaImplantStore } from './modules/health-profile/implants.js';
+import { EmergencyContactService, PrismaEmergencyContactStore } from './modules/health-profile/emergency-contact.js';
 import type { PhoneAuthStore } from './modules/phone-auth/phone-auth-store.js';
 import { PrismaPhoneAuthStore } from './modules/phone-auth/prisma-store.js';
 import {
@@ -347,7 +350,15 @@ export const createApp = (options?: AppOptions): Express => {
       return { fullName: (await patientProfileRepo.findFullName(patientProfileId)) ?? null, dateOfBirth: null, gender: null, phone: null };
     },
   );
-  app.use(`${env.API_PREFIX}/patient`, ...patientGuard, createHealthProfileRouter(healthProfileService));
+  // One mount, so the access guard runs once per request. PR-03 implants and the emergency contact
+  // (Plan v2 Phase 3 T1) sit beside the profile and allergies.
+  const patientRouter = express.Router();
+  patientRouter.use(
+    createHealthProfileRouter(healthProfileService),
+    createImplantRouter(new ImplantService(new PrismaImplantStore(getPrismaClient()))),
+    createEmergencyContactRouter(new EmergencyContactService(new PrismaEmergencyContactStore(getPrismaClient()))),
+  );
+  app.use(`${env.API_PREFIX}/patient`, ...patientGuard, patientRouter);
 
   app.use(errorHandler);
 

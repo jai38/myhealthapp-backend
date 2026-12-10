@@ -74,7 +74,7 @@ export function createHealthProfileRouter(service: HealthProfileService): Router
     try {
       const parsed = NewAllergySchema.safeParse(req.body);
       if (!parsed.success) return invalid(res, parsed.error);
-      const result = await service.addAllergy(ids(req).pid, parsed.data);
+      const result = await service.addAllergy(ids(req).userId, ids(req).pid, parsed.data);
       if (!result.ok) return send(res, result);
       res.status(201).json({ data: result.value });
     } catch (err) {
@@ -87,7 +87,7 @@ export function createHealthProfileRouter(service: HealthProfileService): Router
       const id = String(req.params.id ?? '');
       const parsed = EditAllergySchema.safeParse(req.body);
       if (!parsed.success) return invalid(res, parsed.error);
-      const result = await service.editAllergy(ids(req).pid, id, parsed.data);
+      const result = await service.editAllergy(ids(req).userId, ids(req).pid, id, parsed.data);
       if (!result.ok) return send(res, result);
       res.status(200).json({ data: result.value });
     } catch (err) {
@@ -99,7 +99,7 @@ export function createHealthProfileRouter(service: HealthProfileService): Router
     try {
       const id = String(req.params.id ?? '');
       // Another patient's allergy, or one already removed, is "not found" (rule 4).
-      if (!(await service.removeAllergy(ids(req).pid, id))) {
+      if (!(await service.removeAllergy(ids(req).userId, ids(req).pid, id))) {
         res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Allergy not found' } });
         return;
       }

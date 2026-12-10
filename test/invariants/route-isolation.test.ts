@@ -69,6 +69,15 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`POST ${API}/patient/allergies`]: { kind: 'collection', body: () => ({ allergenAsTyped: 'Testallergen B' }) },
   [`PATCH ${API}/patient/allergies/:id`]: { kind: 'owned', params: { id: 'allergyId' }, body: () => ({ reaction: 'changed by B' }) },
   [`DELETE ${API}/patient/allergies/:id`]: { kind: 'owned', params: { id: 'allergyId' } },
+  // Plan v2 Phase 3 T1: implants and the emergency contact.
+  [`GET ${API}/patient/implants`]: { kind: 'collection' },
+  [`POST ${API}/patient/implants`]: { kind: 'collection', body: () => ({ name: 'Testmed stent B' }) },
+  [`PATCH ${API}/patient/implants/:id`]: { kind: 'owned', params: { id: 'implantId' }, body: () => ({ notes: 'changed by B' }) },
+  [`DELETE ${API}/patient/implants/:id`]: { kind: 'owned', params: { id: 'implantId' } },
+  [`POST ${API}/patient/implants/:id/restore`]: { kind: 'owned', params: { id: 'implantId' } },
+  [`GET ${API}/patient/emergency-contact`]: { kind: 'collection' },
+  [`PUT ${API}/patient/emergency-contact`]: { kind: 'collection', body: () => ({ name: 'Ravi Test contact' }) },
+  [`DELETE ${API}/patient/emergency-contact`]: { kind: 'collection' },
   // Phone sessions only; any other token gets 404. Cross-user cases are in test/phone-auth.test.ts.
   [`GET ${API}/auth/devices`]: { kind: 'self' },
   [`DELETE ${API}/auth/devices/:deviceId`]: { kind: 'self', params: { deviceId: 'patientProfileId' } },

@@ -1,4 +1,6 @@
 import { Prisma, type PrismaClient } from '@prisma/client';
+import { runTransaction } from '../persistence/database.js';
+import { recordAudit, type AuditTarget } from './audit.js';
 import type { AllergyCategory } from './allergens.js';
 import type { HeightUnit, WeightUnit } from './units.js';
 
@@ -36,14 +38,15 @@ export type AllergyInput = Pick<AllergyRow, 'allergenAsTyped' | 'matchedName' | 
  */
 export interface HealthProfileStore {
   getProfile(patientProfileId: string): Promise<HealthProfileRow | null>;
-  /** Fields left out stay as they are; null clears. */
-  upsertProfile(patientProfileId: string, patch: Partial<HealthProfileRow>): Promise<HealthProfileRow>;
+  /** Fields left out stay as they are; null clears. With `audit`, the audit row is written in the same transaction. */
+  upsertProfile(patientProfileId: string, patch: Partial<HealthProfileRow>, audit?: Omit<AuditTarget, 'resourceId'>): Promise<HealthProfileRow>;
   listActiveAllergies(patientProfileId: string): Promise<AllergyRow[]>;
-  createAllergy(patientProfileId: string, input: AllergyInput): Promise<AllergyRow>;
+  /** Saving an allergy also answers the question: the status becomes HAS_ALLERGIES, in the same transaction as the audit row. */
+  createAllergy(patientProfileId: string, input: AllergyInput, userId: string): Promise<AllergyRow>;
   /** Null when the allergy isn't this patient's or is deleted. */
-  updateAllergy(patientProfileId: string, id: string, patch: Partial<AllergyInput>): Promise<AllergyRow | null>;
+  updateAllergy(patientProfileId: string, id: string, patch: Partial<AllergyInput>, userId: string): Promise<AllergyRow | null>;
   /** Sets deletedAt; the row and its values stay as history. False when not this patient's or already deleted. */
-  softDeleteAllergy(patientProfileId: string, id: string, now: Date): Promise<boolean>;
+  softDeleteAllergy(patientProfileId: string, id: string, now: Date, userId: string): Promise<boolean>;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -56,11 +59,15 @@ export class PrismaHealthProfileStore implements HealthProfileStore {
     return p ? (toProfile(p) as HealthProfileRow) : null;
   }
 
-  async upsertProfile(patientProfileId: string, patch: Partial<HealthProfileRow>): Promise<HealthProfileRow> {
-    const p = await this.prisma.healthProfile.upsert({
-      where: { patientProfileId },
-      create: { patientProfileId, ...patch },
-      update: patch,
+  async upsertProfile(patientProfileId: string, patch: Partial<HealthProfileRow>, audit?: Omit<AuditTarget, 'resourceId'>): Promise<HealthProfileRow> {
+    const p = await runTransaction(this.prisma, async (tx) => {
+      const row = await tx.healthProfile.upsert({
+        where: { patientProfileId },
+        create: { patientProfileId, ...patch },
+        update: patch,
+      });
+      if (audit) await recordAudit(tx, { ...audit, resourceId: patientProfileId });
+      return row;
     });
     return toProfile(p) as HealthProfileRow;
   }
@@ -72,21 +79,37 @@ export class PrismaHealthProfileStore implements HealthProfileStore {
     })) as AllergyRow[];
   }
 
-  async createAllergy(patientProfileId: string, input: AllergyInput): Promise<AllergyRow> {
-    return (await this.prisma.allergy.create({ data: { patientProfileId, ...input } })) as AllergyRow;
+  async createAllergy(patientProfileId: string, input: AllergyInput, userId: string): Promise<AllergyRow> {
+    return runTransaction(this.prisma, async (tx) => {
+      const row = await tx.allergy.create({ data: { patientProfileId, ...input } });
+      await tx.healthProfile.upsert({
+        where: { patientProfileId },
+        create: { patientProfileId, allergyStatus: 'HAS_ALLERGIES' },
+        update: { allergyStatus: 'HAS_ALLERGIES' },
+      });
+      await recordAudit(tx, { userId, kind: 'ALLERGY_CREATED', resourceId: row.id });
+      return row as AllergyRow;
+    });
   }
 
-  async updateAllergy(patientProfileId: string, id: string, patch: Partial<AllergyInput>): Promise<AllergyRow | null> {
+  async updateAllergy(patientProfileId: string, id: string, patch: Partial<AllergyInput>, userId: string): Promise<AllergyRow | null> {
     if (!UUID.test(id)) return null;
-    const updated = await this.prisma.allergy.updateMany({ where: { id, patientProfileId, deletedAt: null }, data: patch });
-    if (updated.count !== 1) return null;
-    return (await this.prisma.allergy.findFirst({ where: { id, patientProfileId } })) as AllergyRow | null;
+    return runTransaction(this.prisma, async (tx) => {
+      const updated = await tx.allergy.updateMany({ where: { id, patientProfileId, deletedAt: null }, data: patch });
+      if (updated.count !== 1) return null;
+      await recordAudit(tx, { userId, kind: 'ALLERGY_UPDATED', resourceId: id });
+      return (await tx.allergy.findFirst({ where: { id, patientProfileId } })) as AllergyRow | null;
+    });
   }
 
-  async softDeleteAllergy(patientProfileId: string, id: string, now: Date): Promise<boolean> {
+  async softDeleteAllergy(patientProfileId: string, id: string, now: Date, userId: string): Promise<boolean> {
     if (!UUID.test(id)) return false;
-    const updated = await this.prisma.allergy.updateMany({ where: { id, patientProfileId, deletedAt: null }, data: { deletedAt: now } });
-    return updated.count === 1;
+    return runTransaction(this.prisma, async (tx) => {
+      const updated = await tx.allergy.updateMany({ where: { id, patientProfileId, deletedAt: null }, data: { deletedAt: now } });
+      if (updated.count !== 1) return false;
+      await recordAudit(tx, { userId, kind: 'ALLERGY_DELETED', resourceId: id });
+      return true;
+    });
   }
 }
 

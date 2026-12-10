@@ -34,6 +34,9 @@ const ROUTES_WITH_PARAMS = [
   'POST /api/v1/medications/:id/discontinue',
   'PATCH /api/v1/patient/allergies/:id',
   'DELETE /api/v1/patient/allergies/:id',
+  'PATCH /api/v1/patient/implants/:id',
+  'DELETE /api/v1/patient/implants/:id',
+  'POST /api/v1/patient/implants/:id/restore',
 ].sort();
 
 /** Walks the Express 4 router tree and returns every `METHOD /full/path` that has a `:param`. */
