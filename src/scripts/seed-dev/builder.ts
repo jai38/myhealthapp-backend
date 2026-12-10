@@ -1,15 +1,20 @@
-import type { Prisma, MedicationStatus, DoseStatus } from '@prisma/client';
+import type { Prisma } from '@prisma/client';
 import { Rng } from './rng.js';
 import { CatalogMedicine, med as catalogMed } from './catalog.js';
 import { HandwrittenTemplate } from './handwritten-templates.js';
 import { DAY, HOUR, MINUTE, addDays, isoDay, localDay, startOfUtcDay, zonedToUtc } from './time.js';
 import type { FutureData } from './future.js';
+import { isoToDate, localDate } from '../../modules/medicines/time.js';
 
 /** Every seeded account uses this domain. `.test` is reserved (RFC 2606): it can never be a real inbox. */
 export const SEED_EMAIL_DOMAIN = 'seed.ayoreni.test';
 /** Replaced by one real bcrypt hash at write time, so the generator stays fast and pure. */
 export const PASSWORD_HASH_PLACEHOLDER = '__SEED_PASSWORD_HASH__';
 export const SEED_PROVIDER_NAME = 'seed-synthetic';
+
+/** What a seeded medicine is doing. INACTIVE (never started) makes no course: it stays on its prescription. */
+export type MedicationStatus = 'INACTIVE' | 'ACTIVE' | 'PAUSED' | 'COMPLETED' | 'DISCONTINUED';
+type SeedDose = 'TAKEN' | 'TAKEN_LATE' | 'SKIPPED' | 'MISSED' | 'PENDING';
 
 export type Adherence = 'perfect' | 'good' | 'patchy' | 'poor' | 'never-records';
 export type Pipeline = 'CONFIRMED' | 'READY_FOR_REVIEW' | 'EXTRACTING' | 'EXTRACTING_STUCK' | 'UPLOADED' | 'FAILED' | 'CANCELLED';
@@ -39,8 +44,9 @@ export interface World {
   prescriptions: Prisma.PrescriptionCreateManyInput[];
   items: Prisma.PrescriptionItemCreateManyInput[];
   timeline: Prisma.TimelineEventCreateManyInput[];
-  medications: Prisma.MedicationCreateManyInput[];
-  doses: Prisma.DoseLogCreateManyInput[];
+  courses: Prisma.CourseCreateManyInput[];
+  schedules: Prisma.ScheduleVersionCreateManyInput[];
+  intakes: Prisma.IntakeEntryCreateManyInput[];
   audits: Prisma.AuditEventCreateManyInput[];
   files: Map<string, DocFile>;
   personas: PersonaSummary[];
@@ -151,19 +157,19 @@ export function durationDays(text: string | undefined): number | null {
   return null;
 }
 
-const DOSE_MIX: Record<Adherence, ReadonlyArray<readonly [DoseStatus | 'TAKEN_LATE', number]>> = {
+const DOSE_MIX: Record<Adherence, ReadonlyArray<readonly [SeedDose, number]>> = {
   perfect: [['TAKEN', 100]],
   good: [['TAKEN', 86], ['TAKEN_LATE', 5], ['SKIPPED', 3], ['MISSED', 2], ['PENDING', 4]],
   patchy: [['TAKEN', 55], ['TAKEN_LATE', 10], ['SKIPPED', 8], ['MISSED', 7], ['PENDING', 20]],
   poor: [['TAKEN', 20], ['TAKEN_LATE', 5], ['SKIPPED', 10], ['MISSED', 15], ['PENDING', 50]],
-  // Rule 15: an unrecorded past dose stays PENDING. It is never presumed Taken or Missed.
+  // Rule 15: an unrecorded past dose has no entry (it shows as Not confirmed). It is never presumed Taken or Missed.
   'never-records': [['PENDING', 100]],
 };
 
 export class WorldBuilder {
   readonly world: World = {
     users: [], profiles: [], documents: [], uploadIntents: [], prescriptions: [],
-    items: [], timeline: [], medications: [], doses: [], audits: [], files: new Map(), personas: [], future: {},
+    items: [], timeline: [], courses: [], schedules: [], intakes: [], audits: [], files: new Map(), personas: [], future: {},
   };
 
   constructor(readonly rng: Rng, readonly opts: SeedOptions) {}
@@ -352,7 +358,7 @@ export class Patient {
         createdAt: confirmedAt,
         status: line.status ?? (isActive ? 'ACTIVE' : this.historicalStatus(line, start)),
       });
-      result.medicationIds.push(medId);
+      if (medId) result.medicationIds.push(medId);
     }
 
     if (reviewStatus === 'CONFIRMED') {
@@ -418,11 +424,13 @@ export class Patient {
     const { line, status } = a;
     const rng = this.rng;
     const now = this.b.now;
-    const id = rng.uuid();
     const days = durationDays(line.duration);
     const end = a.end !== undefined ? a.end : a.start && days ? addDays(a.start, days - 1) : null;
     const hasSchedule = status === 'ACTIVE' || status === 'PAUSED' || ((status === 'COMPLETED' || status === 'DISCONTINUED') && line.reminderTimes !== undefined);
     const times = line.reminderTimes !== undefined ? line.reminderTimes : hasSchedule ? reminderTimesFor(line.frequency) : null;
+    // Plan v2 Phase 6: a course exists only for a medicine the patient started, with explicit times. Never-started
+    // and historical medicines stay on their prescription (rule 11); no times are ever invented for them (B1).
+    if (status === 'INACTIVE' || !times || times.length === 0 || !a.start) return '';
 
     let endedAt: Date | null = line.endedAt ?? null;
     if (!endedAt && (status === 'COMPLETED' || status === 'DISCONTINUED')) {
@@ -430,38 +438,56 @@ export class Patient {
     }
     if (!endedAt && status === 'PAUSED') endedAt = new Date(now.getTime() - rng.int(1, 12) * DAY);
 
-    this.w.medications.push({
+    const id = rng.uuid();
+    const tz = this.info.tz;
+    const startDay = localDate(a.start, tz);
+    const closedAt = status === 'ACTIVE' ? null : endedAt;
+    const noteText = line.notes ?? null;
+    this.w.courses.push({
       id,
       patientProfileId: this.info.profileId,
-      prescriptionItemId: a.itemId,
-      prescriptionId: a.prescriptionId,
-      sourceDocumentId: a.documentId,
+      kind: 'medicine',
       nameAsWritten: line.written ?? line.med.written,
-      normalizedMedicineName: line.uncertain ? null : line.med.generic,
+      // Never guessed: no medicine catalogue yet (rule 12).
+      normalizedMedicineName: null,
       strength: line.uncertain ? null : line.med.strength,
-      dosageForm: line.med.form,
-      route: line.med.route,
-      prescribedInstructions: line.instructions ?? line.frequency ?? null,
+      form: line.med.form,
+      amountPerDose: null,
+      instructions: line.instructions ?? line.frequency ?? null,
+      notes: noteText,
       status,
-      startDate: a.start,
-      endDate: end,
-      reminderTimes: times === null ? undefined : times,
-      notes: line.notes ?? null,
-      discontinuedReason: status === 'DISCONTINUED' ? line.discontinuedReason ?? rng.pick(['Side effects', 'Doctor changed medicine', 'Felt better', 'Too expensive', 'Ran out']) : null,
-      discontinuedAt: status === 'DISCONTINUED' ? endedAt : null,
-      completedAt: status === 'COMPLETED' ? endedAt : null,
+      pausedOn: status === 'PAUSED' && endedAt ? startOfUtcDay(endedAt) : null,
+      pauseReason: null,
+      stoppedOn: status === 'DISCONTINUED' && endedAt ? startOfUtcDay(endedAt) : null,
+      stopReason: status === 'DISCONTINUED' ? line.discontinuedReason ?? rng.pick(['Side effects', 'Doctor changed medicine', 'Felt better', 'Too expensive', 'Ran out']) : null,
+      completedOn: status === 'COMPLETED' && endedAt ? startOfUtcDay(endedAt) : null,
+      source: 'ADDED_BY_YOU',
       createdAt: a.createdAt,
       updatedAt: endedAt ?? a.createdAt,
     });
+    this.w.schedules.push({
+      id: rng.uuid(),
+      courseId: id,
+      patientProfileId: this.info.profileId,
+      version: 1,
+      timesOfDay: times,
+      daysOfWeek: [],
+      startDate: isoToDate(startDay),
+      endDate: end ? isoToDate(localDate(end, tz)) : null,
+      asNeeded: false,
+      timeZone: tz,
+      effectiveFrom: null,
+      effectiveUntil: closedAt,
+      createdAt: a.createdAt,
+    });
 
-    if (times && times.length > 0 && a.start) {
-      const scheduleEnd = status === 'ACTIVE' ? end : endedAt && end ? new Date(Math.min(endedAt.getTime(), end.getTime())) : endedAt ?? end;
-      this.addDoses(id, a.start, scheduleEnd, times, status === 'ACTIVE');
-    }
+    const scheduleEnd = status === 'ACTIVE' ? end : endedAt && end ? new Date(Math.min(endedAt.getTime(), end.getTime())) : endedAt ?? end;
+    this.addIntakes(id, a.start, scheduleEnd, times, status === 'ACTIVE');
     return id;
   }
 
-  private addDoses(medicationId: string, start: Date, end: Date | null, times: string[], future: boolean): void {
+  /** Only what the person recorded becomes an entry. Doses nobody recorded have no row (rule 15). */
+  private addIntakes(courseId: string, start: Date, end: Date | null, times: string[], future: boolean): void {
     const rng = this.rng;
     const now = this.b.now;
     const tz = this.info.tz;
@@ -470,6 +496,7 @@ export class Patient {
     const firstDay = localDay(new Date(Math.max(start.getTime(), windowStart.getTime())), tz);
     const lastInstant = end ? Math.min(horizon.getTime(), end.getTime() + DAY) : horizon.getTime();
     const seen = new Set<number>();
+    const slots = new Set<string>();
     const mix = DOSE_MIX[this.info.adherence];
 
     for (let day = firstDay; day.getTime() <= lastInstant; day = addDays(day, 1)) {
@@ -478,41 +505,26 @@ export class Patient {
         const ms = at.getTime();
         if (ms < start.getTime() || ms > lastInstant || seen.has(ms)) continue;
         seen.add(ms);
-        const row: Prisma.DoseLogCreateManyInput = {
-          id: rng.uuid(),
-          medicationId,
-          patientProfileId: this.info.profileId,
-          scheduledTime: at,
-          status: 'PENDING',
-          createdAt: new Date(Math.min(ms, now.getTime()) - DAY),
-          updatedAt: new Date(Math.min(ms, now.getTime()) - DAY),
-        };
-        if (ms <= now.getTime()) {
-          const pick = rng.weighted(mix);
-          const recentSnooze = now.getTime() - ms < 2 * HOUR && pick !== 'PENDING' && rng.bool(0.4);
-          if (recentSnooze) {
-            row.status = 'SNOOZED';
-            row.snoozeMinutes = rng.pick([5, 10, 15, 30, 60]);
-            row.actionTime = new Date(ms + rng.int(0, 5) * MINUTE);
-          } else if (pick === 'TAKEN') {
-            row.status = 'TAKEN';
-            row.actionTime = new Date(ms + rng.int(-15, 45) * MINUTE);
-          } else if (pick === 'TAKEN_LATE') {
-            row.status = 'TAKEN';
-            row.actionTime = new Date(Math.min(now.getTime(), ms + rng.int(2 * 60, 14 * 60) * MINUTE));
-            row.notes = rng.bool(0.3) ? 'Took it late' : null;
-          } else if (pick === 'SKIPPED') {
-            row.status = 'SKIPPED';
-            row.actionTime = new Date(ms + rng.int(0, 90) * MINUTE);
-            row.notes = rng.pick([null, 'Felt nauseous', 'Out of stock', 'Doctor said to skip', 'Travelling']);
-          } else if (pick === 'MISSED') {
-            row.status = 'MISSED';
-            row.actionTime = new Date(Math.min(now.getTime(), ms + rng.int(3, 20) * HOUR));
-          }
-          if (row.actionTime instanceof Date && row.actionTime.getTime() > now.getTime()) row.actionTime = new Date(now.getTime() - MINUTE);
-          if (row.actionTime) row.updatedAt = row.actionTime;
+        if (ms > now.getTime()) continue;
+        // One entry per dose: a zone's daylight-saving change can name the same wall-clock slot twice.
+        const slot = `${localDate(at, tz)}|${t}`;
+        if (slots.has(slot)) continue;
+        slots.add(slot);
+        const pick = rng.weighted(mix);
+        if (pick === 'PENDING') continue;
+        const scheduledDate = isoToDate(localDate(at, tz));
+        const base = { id: rng.uuid(), courseId, patientProfileId: this.info.profileId, scheduledDate, scheduledTime: t, occurredAt: at };
+        if (pick === 'TAKEN' || pick === 'TAKEN_LATE') {
+          const actual = pick === 'TAKEN' ? new Date(ms + rng.int(-15, 45) * MINUTE) : new Date(Math.min(now.getTime(), ms + rng.int(2 * 60, 14 * 60) * MINUTE));
+          const actualAt = actual.getTime() > now.getTime() ? new Date(now.getTime() - MINUTE) : actual;
+          this.w.intakes.push({ ...base, status: 'taken', actualAt, occurredAt: actualAt, createdAt: actualAt, updatedAt: actualAt });
+        } else if (pick === 'SKIPPED') {
+          const when = new Date(Math.min(now.getTime(), ms + rng.int(0, 90) * MINUTE));
+          this.w.intakes.push({ ...base, status: 'skipped', skipReason: rng.pick(['FELT_UNWELL', 'DOCTOR_ADVISED', 'RAN_OUT', 'SIDE_EFFECTS', 'OTHER']), createdAt: when, updatedAt: when });
+        } else {
+          const when = new Date(Math.min(now.getTime(), ms + rng.int(3, 20) * HOUR));
+          this.w.intakes.push({ ...base, status: 'missed', createdAt: when, updatedAt: when });
         }
-        this.w.doses.push(row);
       }
     }
   }

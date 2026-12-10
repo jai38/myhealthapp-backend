@@ -139,31 +139,6 @@ enum RecurrenceType {
   EVERY_N_DAYS
 }
 
-enum DoseStatus {
-  PENDING
-  TAKEN
-  SKIPPED
-  SNOOZED
-  MISSED
-}
-
-/// Why the patient skipped a dose, chosen from a fixed list so it never lives in free text.
-enum SkipReason {
-  FELT_UNWELL
-  DOCTOR_ADVISED
-  RAN_OUT
-  SIDE_EFFECTS
-  OTHER
-}
-
-enum MedicationStatus {
-  INACTIVE
-  ACTIVE
-  PAUSED
-  COMPLETED
-  DISCONTINUED
-}
-
 model User {
   id                      String       @id @default(uuid()) @db.Uuid
   /// Login email of the older email accounts. Phone accounts have none (their optional email is
@@ -215,23 +190,25 @@ model PatientProfile {
   createdAt             DateTime  @default(now()) @map("created_at")
   updatedAt             DateTime  @updatedAt @map("updated_at")
 
-  user              User               @relation(fields: [userId], references: [id], onDelete: Cascade)
-  access            PatientAccess[]
-  healthProfile     HealthProfile?
-  allergies         Allergy[]
-  implants          Implant[]
-  emergencyContact  EmergencyContact?
-  documents         Document[]
-  healthRecords     HealthRecord[]
-  healthRecordPages HealthRecordPage[]
-  recordReadings    RecordReading[]
-  recordReadingItems RecordReadingItem[]
+  user                User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  access              PatientAccess[]
+  healthProfile       HealthProfile?
+  allergies           Allergy[]
+  implants            Implant[]
+  emergencyContact    EmergencyContact?
+  documents           Document[]
+  healthRecords       HealthRecord[]
+  healthRecordPages   HealthRecordPage[]
+  recordReadings      RecordReading[]
+  recordReadingItems  RecordReadingItem[]
   recordReadingFields RecordReadingField[]
-  uploadIntents     UploadIntent[]
-  prescriptions     Prescription[]
-  timelineEvents    TimelineEvent[]
-  medications       Medication[]
-  doseLogs          DoseLog[]
+  uploadIntents       UploadIntent[]
+  prescriptions       Prescription[]
+  timelineEvents      TimelineEvent[]
+  courses             Course[]
+  courseDetailHistory CourseDetailHistory[]
+  scheduleVersions    ScheduleVersion[]
+  intakeEntries       IntakeEntry[]
 
   @@map("patient_profiles")
 }
@@ -256,7 +233,6 @@ model Document {
   prescriptions     Prescription[]
   prescriptionItems PrescriptionItem[]
   timelineEvents    TimelineEvent[]
-  medications       Medication[]
   recordPages       HealthRecordPage[]
 
   @@index([patientProfileId])
@@ -304,7 +280,6 @@ model Prescription {
   confirmedByUser User               @relation("ConfirmedPrescriptions", fields: [confirmedByUserId], references: [id])
   items           PrescriptionItem[]
   timelineEvents  TimelineEvent[]
-  medications     Medication[]
 
   @@index([patientProfileId])
   @@index([documentId])
@@ -329,7 +304,6 @@ model PrescriptionItem {
 
   prescription   Prescription @relation(fields: [prescriptionId], references: [id], onDelete: Cascade)
   sourceDocument Document     @relation(fields: [sourceDocumentId], references: [id], onDelete: Cascade)
-  medication     Medication?
 
   @@index([prescriptionId])
   @@index([sourceDocumentId])
@@ -360,59 +334,125 @@ model TimelineEvent {
   @@map("timeline_events")
 }
 
-model Medication {
-  id                     String           @id @default(uuid()) @db.Uuid
-  patientProfileId       String           @map("patient_profile_id") @db.Uuid
-  prescriptionItemId     String?          @unique @map("prescription_item_id") @db.Uuid
-  prescriptionId         String?          @map("prescription_id") @db.Uuid
-  sourceDocumentId       String?          @map("source_document_id") @db.Uuid
-  nameAsWritten          String           @map("name_as_written")
-  normalizedMedicineName String?          @map("normalized_medicine_name")
+/// Plan v2 Phase 6: one medicine or supplement the person takes or took (hard rules 10-15).
+/// nameAsWritten is exactly what they typed; normalizedMedicineName stays null until a medicine catalogue
+/// exists and is never guessed. strength ("500 mg") and amountPerDose ("1 tablet") are kept apart and never
+/// converted. status is stored as the person set it; Completed-by-end-date is worked out on read.
+model Course {
+  id                     String    @id @default(uuid()) @db.Uuid
+  patientProfileId       String    @map("patient_profile_id") @db.Uuid
+  /// medicine | supplement
+  kind                   String
+  nameAsWritten          String    @map("name_as_written")
+  normalizedMedicineName String?   @map("normalized_medicine_name")
   strength               String?
-  dosageForm             String           @map("dosage_form")
-  route                  String           @default("ORAL")
-  prescribedInstructions String?          @map("prescribed_instructions")
-  status                 MedicationStatus @default(INACTIVE)
-  startDate              DateTime?        @map("start_date") @db.Date
-  endDate                DateTime?        @map("end_date") @db.Date
-  reminderTimes          Json?            @map("reminder_times")
+  form                   String?
+  amountPerDose          String?   @map("amount_per_dose")
+  /// BEFORE_FOOD | WITH_FOOD | AFTER_FOOD | ANY_TIME, or null when not given.
+  foodTiming             String?   @map("food_timing")
+  instructions           String?
   notes                  String?
-  discontinuedReason     String?          @map("discontinued_reason")
-  discontinuedAt         DateTime?        @map("discontinued_at")
-  completedAt            DateTime?        @map("completed_at")
-  createdAt              DateTime         @default(now()) @map("created_at")
-  updatedAt              DateTime         @updatedAt @map("updated_at")
+  /// ACTIVE | PAUSED | DISCONTINUED | COMPLETED | INACTIVE (INACTIVE is created only by Phase 7).
+  status                 String    @default("ACTIVE")
+  pausedOn               DateTime? @map("paused_on") @db.Date
+  pauseReason            String?   @map("pause_reason")
+  stoppedOn              DateTime? @map("stopped_on") @db.Date
+  stopReason             String?   @map("stop_reason")
+  completedOn            DateTime? @map("completed_on") @db.Date
+  /// ADDED_BY_YOU in this phase; PRESCRIBED arrives with Phase 7.
+  source                 String    @default("ADDED_BY_YOU")
+  /// The earlier course this one was started from ("Start a new course").
+  previousCourseId       String?   @map("previous_course_id") @db.Uuid
+  createdAt              DateTime  @default(now()) @map("created_at")
+  updatedAt              DateTime  @updatedAt @map("updated_at")
 
-  patientProfile   PatientProfile    @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
-  prescriptionItem PrescriptionItem? @relation(fields: [prescriptionItemId], references: [id], onDelete: SetNull)
-  prescription     Prescription?     @relation(fields: [prescriptionId], references: [id], onDelete: SetNull)
-  sourceDocument   Document?         @relation(fields: [sourceDocumentId], references: [id], onDelete: SetNull)
-  doseLogs         DoseLog[]
+  patientProfile PatientProfile        @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  previousCourse Course?               @relation("CourseRestart", fields: [previousCourseId], references: [id], onDelete: SetNull)
+  nextCourses    Course[]              @relation("CourseRestart")
+  detailHistory  CourseDetailHistory[]
+  schedules      ScheduleVersion[]
+  intakes        IntakeEntry[]
 
-  @@index([patientProfileId])
-  @@index([status])
-  @@map("medications")
+  @@index([patientProfileId, status])
+  @@map("courses")
 }
 
-model DoseLog {
-  id               String      @id @default(uuid()) @db.Uuid
-  medicationId     String      @map("medication_id") @db.Uuid
-  patientProfileId String      @map("patient_profile_id") @db.Uuid
-  scheduledTime    DateTime    @map("scheduled_time")
-  status           DoseStatus  @default(PENDING)
-  actionTime       DateTime?   @map("action_time")
-  snoozeMinutes    Int?        @map("snooze_minutes")
-  skipReason       SkipReason? @map("skip_reason")
+/// The details a course had before an edit (D7). One row per edit, holding the values that were replaced.
+model CourseDetailHistory {
+  id               String   @id @default(uuid()) @db.Uuid
+  courseId         String   @map("course_id") @db.Uuid
+  patientProfileId String   @map("patient_profile_id") @db.Uuid
+  kind             String
+  nameAsWritten    String   @map("name_as_written")
+  strength         String?
+  form             String?
+  amountPerDose    String?  @map("amount_per_dose")
+  foodTiming       String?  @map("food_timing")
+  instructions     String?
   notes            String?
-  createdAt        DateTime    @default(now()) @map("created_at")
-  updatedAt        DateTime    @updatedAt @map("updated_at")
+  replacedAt       DateTime @default(now()) @map("replaced_at")
 
-  medication     Medication     @relation(fields: [medicationId], references: [id], onDelete: Cascade)
+  course         Course         @relation(fields: [courseId], references: [id], onDelete: Cascade)
   patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
 
-  @@unique([medicationId, scheduledTime])
-  @@index([patientProfileId, scheduledTime])
-  @@map("dose_logs")
+  @@index([courseId, replacedAt])
+  @@map("course_detail_history")
+}
+
+/// When and how often a course is taken (D1, D3). A change adds a version with a later effectiveFrom and
+/// never rewrites an earlier one, so past doses keep the times they had. Times are wall-clock "HH:mm" in
+/// timeZone. daysOfWeek holds ISO weekdays (1 Monday .. 7 Sunday); empty means every day. An as-needed
+/// version has no times and produces no doses. A pause, stop or completion sets effectiveUntil on the
+/// current version; resuming adds a copy, so doses never appear for the days in between.
+model ScheduleVersion {
+  id               String    @id @default(uuid()) @db.Uuid
+  courseId         String    @map("course_id") @db.Uuid
+  patientProfileId String    @map("patient_profile_id") @db.Uuid
+  version          Int
+  timesOfDay       String[]  @map("times_of_day")
+  daysOfWeek       Int[]     @map("days_of_week")
+  startDate        DateTime  @map("start_date") @db.Date
+  endDate          DateTime? @map("end_date") @db.Date
+  asNeeded         Boolean   @default(false) @map("as_needed")
+  timeZone         String    @default("Asia/Kolkata") @map("time_zone")
+  /// Null for the first version (it governs from its start date); the moment of the change for later ones.
+  effectiveFrom    DateTime? @map("effective_from")
+  /// Set once, when a pause, stop or completion closes this version (the version stops governing doses from then).
+  effectiveUntil   DateTime? @map("effective_until")
+  createdAt        DateTime  @default(now()) @map("created_at")
+
+  course         Course         @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+
+  @@unique([courseId, version])
+  @@map("schedule_versions")
+}
+
+/// What the person said happened to a dose: taken, skipped or missed, only by an explicit action
+/// (hard rules 14 and 15). A scheduled dose is named by its date and wall-clock time; an unscheduled
+/// "taken" (as-needed, or a dose outside the schedule) has neither. occurredAt is when it happened:
+/// the actual time for taken, the slot's time for skipped and missed.
+model IntakeEntry {
+  id               String    @id @default(uuid()) @db.Uuid
+  courseId         String    @map("course_id") @db.Uuid
+  patientProfileId String    @map("patient_profile_id") @db.Uuid
+  /// taken | skipped | missed
+  status           String
+  scheduledDate    DateTime? @map("scheduled_date") @db.Date
+  scheduledTime    String?   @map("scheduled_time")
+  actualAt         DateTime? @map("actual_at")
+  occurredAt       DateTime  @map("occurred_at")
+  /// FELT_UNWELL | DOCTOR_ADVISED | RAN_OUT | SIDE_EFFECTS | OTHER; only with skipped.
+  skipReason       String?   @map("skip_reason")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+
+  course         Course         @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+
+  @@index([courseId, occurredAt])
+  @@index([patientProfileId, scheduledDate])
+  @@map("intake_entries")
 }
 
 model RefreshToken {
@@ -686,27 +726,27 @@ model EmergencyContact {
 /// documentDate only ever comes from a value the person confirmed (never the upload date); isRestricted is
 /// set for genetic reports (CLR-08); previousVersionId links an "updated copy" (D8).
 model HealthRecord {
-  id                  String    @id @default(uuid()) @db.Uuid
-  patientProfileId    String    @map("patient_profile_id") @db.Uuid
-  title               String?
-  documentType        String?   @map("document_type")
-  typeConfirmedAt     DateTime? @map("type_confirmed_at")
-  savedAt             DateTime? @map("saved_at")
-  verificationStatus  String    @default("unverified") @map("verification_status")
-  documentDate        DateTime? @map("document_date") @db.Date
-  isRestricted        Boolean   @default(false) @map("is_restricted")
-  previousVersionId   String?   @map("previous_version_id") @db.Uuid
-  splitFromRecordId   String?   @map("split_from_record_id") @db.Uuid
-  nameAcceptedAt      DateTime? @map("name_accepted_at")
-  createdAt           DateTime  @default(now()) @map("created_at")
-  updatedAt           DateTime  @updatedAt @map("updated_at")
-  deletedAt           DateTime? @map("deleted_at")
+  id                 String    @id @default(uuid()) @db.Uuid
+  patientProfileId   String    @map("patient_profile_id") @db.Uuid
+  title              String?
+  documentType       String?   @map("document_type")
+  typeConfirmedAt    DateTime? @map("type_confirmed_at")
+  savedAt            DateTime? @map("saved_at")
+  verificationStatus String    @default("unverified") @map("verification_status")
+  documentDate       DateTime? @map("document_date") @db.Date
+  isRestricted       Boolean   @default(false) @map("is_restricted")
+  previousVersionId  String?   @map("previous_version_id") @db.Uuid
+  splitFromRecordId  String?   @map("split_from_record_id") @db.Uuid
+  nameAcceptedAt     DateTime? @map("name_accepted_at")
+  createdAt          DateTime  @default(now()) @map("created_at")
+  updatedAt          DateTime  @updatedAt @map("updated_at")
+  deletedAt          DateTime? @map("deleted_at")
 
-  patientProfile  PatientProfile      @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
-  previousVersion HealthRecord?       @relation("RecordVersions", fields: [previousVersionId], references: [id], onDelete: SetNull)
-  nextVersions    HealthRecord[]      @relation("RecordVersions")
-  splitFrom       HealthRecord?       @relation("RecordSplits", fields: [splitFromRecordId], references: [id], onDelete: SetNull)
-  splitInto       HealthRecord[]      @relation("RecordSplits")
+  patientProfile  PatientProfile       @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  previousVersion HealthRecord?        @relation("RecordVersions", fields: [previousVersionId], references: [id], onDelete: SetNull)
+  nextVersions    HealthRecord[]       @relation("RecordVersions")
+  splitFrom       HealthRecord?        @relation("RecordSplits", fields: [splitFromRecordId], references: [id], onDelete: SetNull)
+  splitInto       HealthRecord[]       @relation("RecordSplits")
   pages           HealthRecordPage[]
   readings        RecordReading[]
   readingItems    RecordReadingItem[]
@@ -778,22 +818,22 @@ model RecordReading {
 /// unable_to_verify | removed | added_by_you | not_on_document. crop is a normalised [ymin, xmin, ymax, xmax] on
 /// 0-1000 or null (D11); it is never logged.
 model RecordReadingItem {
-  id               String   @id @default(uuid()) @db.Uuid
-  readingId        String   @map("reading_id") @db.Uuid
-  recordId         String   @map("record_id") @db.Uuid
-  patientProfileId String   @map("patient_profile_id") @db.Uuid
-  groupKey         String   @map("group_key")
+  id               String    @id @default(uuid()) @db.Uuid
+  readingId        String    @map("reading_id") @db.Uuid
+  recordId         String    @map("record_id") @db.Uuid
+  patientProfileId String    @map("patient_profile_id") @db.Uuid
+  groupKey         String    @map("group_key")
   kind             String
   position         Int
   section          String?
-  sourcePage       Int?     @map("source_page")
+  sourcePage       Int?      @map("source_page")
   crop             Json?
-  asWritten        String?  @map("as_written")
-  state            String   @default("needs_check")
-  origin           String   @default("read")
+  asWritten        String?   @map("as_written")
+  state            String    @default("needs_check")
+  origin           String    @default("read")
   checkedAt        DateTime? @map("checked_at")
-  createdAt        DateTime @default(now()) @map("created_at")
-  updatedAt        DateTime @updatedAt @map("updated_at")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
 
   reading        RecordReading        @relation(fields: [readingId], references: [id], onDelete: Cascade)
   record         HealthRecord         @relation(fields: [recordId], references: [id], onDelete: Cascade)
