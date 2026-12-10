@@ -60,6 +60,22 @@ enum AllergySeverity {
   NOT_SURE
 }
 
+/// PR-03 "Implants and devices": the chips on the Add screen. The name is always kept as typed too.
+enum ImplantKind {
+  PACEMAKER
+  STENT
+  JOINT_REPLACEMENT
+  EYE_LENS
+  OTHER
+}
+
+/// Why an implant was removed from the list (PR-03). Set only on a soft delete.
+enum ImplantRemovalReason {
+  ADDED_BY_MISTAKE
+  TAKEN_OUT
+  OTHER
+}
+
 /// What a code is for. A code only works for its own purpose.
 /// How a code was sent. WhatsApp is always tried first; SMS is the backup (S01/S02 v1.2).
 enum OtpChannel {
@@ -199,17 +215,19 @@ model PatientProfile {
   createdAt             DateTime  @default(now()) @map("created_at")
   updatedAt             DateTime  @updatedAt @map("updated_at")
 
-  user           User            @relation(fields: [userId], references: [id], onDelete: Cascade)
-  access         PatientAccess[]
-  healthProfile  HealthProfile?
-  allergies      Allergy[]
-  documents      Document[]
-  uploadIntents  UploadIntent[]
-  extractionJobs ExtractionJob[]
-  prescriptions  Prescription[]
-  timelineEvents TimelineEvent[]
-  medications    Medication[]
-  doseLogs       DoseLog[]
+  user             User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  access           PatientAccess[]
+  healthProfile    HealthProfile?
+  allergies        Allergy[]
+  implants         Implant[]
+  emergencyContact EmergencyContact?
+  documents        Document[]
+  uploadIntents    UploadIntent[]
+  extractionJobs   ExtractionJob[]
+  prescriptions    Prescription[]
+  timelineEvents   TimelineEvent[]
+  medications      Medication[]
+  doseLogs         DoseLog[]
 
   @@map("patient_profiles")
 }
@@ -538,20 +556,20 @@ model SecondFactorChallenge {
 /// code matched the account found by the old number (P02), so a new number may be verified. Only a hash of the
 /// token is stored.
 model ProofToken {
-  id         String    @id @default(uuid()) @db.Uuid
-  userId     String    @map("user_id") @db.Uuid
+  id           String    @id @default(uuid()) @db.Uuid
+  userId       String    @map("user_id") @db.Uuid
   /// PHONE_CHANGE or RECOVERY.
-  kind       String
+  kind         String
   /// CURRENT_NUMBER_CODE or RECOVERY_CODE.
-  method     String
-  tokenHash  String    @unique @map("token_hash")
+  method       String
+  tokenHash    String    @unique @map("token_hash")
   /// PHONE_CHANGE only: the device that passed the step; nobody else may use the token.
-  deviceId   String?   @map("device_id") @db.Uuid
+  deviceId     String?   @map("device_id") @db.Uuid
   /// RECOVERY_CODE proofs: the keyed hash of the code that was proven, so a code made since can't be swapped away by it.
-  recoveryHmac String? @map("recovery_hmac")
-  expiresAt  DateTime  @map("expires_at")
-  consumedAt DateTime? @map("consumed_at")
-  createdAt  DateTime  @default(now()) @map("created_at")
+  recoveryHmac String?   @map("recovery_hmac")
+  expiresAt    DateTime  @map("expires_at")
+  consumedAt   DateTime? @map("consumed_at")
+  createdAt    DateTime  @default(now()) @map("created_at")
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -641,4 +659,46 @@ model Allergy {
 
   @@index([patientProfileId, deletedAt])
   @@map("allergies")
+}
+
+/// One implant or device (PR-03 v1.2). Stored only: never in logs or audit values, never acted on.
+/// name is what the person typed or picked; kind is the chip when one was used. The date is a month
+/// and year, each empty when "Not sure" (hard rule 13). Removing sets deletedAt and keeps the row.
+model Implant {
+  id               String                @id @default(uuid()) @db.Uuid
+  patientProfileId String                @map("patient_profile_id") @db.Uuid
+  name             String
+  kind             ImplantKind?
+  bodyLocation     String?               @map("body_location")
+  placedYear       Int?                  @map("placed_year")
+  placedMonth      Int?                  @map("placed_month")
+  hospital         String?
+  brandModel       String?               @map("brand_model")
+  serialNumber     String?               @map("serial_number")
+  notes            String?
+  removalReason    ImplantRemovalReason? @map("removal_reason")
+  createdAt        DateTime              @default(now()) @map("created_at")
+  updatedAt        DateTime              @updatedAt @map("updated_at")
+  deletedAt        DateTime?             @map("deleted_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+
+  @@index([patientProfileId, deletedAt])
+  @@map("implants")
+}
+
+/// The one person to call in an emergency (Plan v2 D4): name, relationship, phone in E.164. Every
+/// field is optional on its own (PR-01), a row exists only while at least one is set. Only the
+/// patient sees it in Phase 3.
+model EmergencyContact {
+  patientProfileId String   @id @map("patient_profile_id") @db.Uuid
+  name             String?
+  relationship     String?
+  phoneE164        String?  @map("phone_e164")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+
+  @@map("emergency_contacts")
 }

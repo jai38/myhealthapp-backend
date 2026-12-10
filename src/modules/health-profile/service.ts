@@ -21,8 +21,8 @@ import type {
 
 /**
  * S04 health profile and allergies (Phase 6 tasks 5 and 6). Allergies are stored and shown only:
- * nothing here, or anywhere else, warns, blocks or highlights from them (hard rule 4). Nothing is
- * logged, and audit records aren't written for these values (rule 8).
+ * nothing here, or anywhere else, warns, blocks or highlights from them (hard rule 4, D3). Nothing is
+ * logged, and the audit rows written for every create, update and delete hold ids and action codes only (rule 8).
  */
 
 /** The S03 facts the completeness count needs, read for the signed-in account. */
@@ -112,7 +112,7 @@ export class HealthProfileService {
     }
 
     if (fields.length > 0) return { ok: false, status: 400, code: 'VALIDATION_ERROR', message: 'Invalid health profile', fields };
-    if (Object.keys(next).length > 0) await this.store.upsertProfile(patientProfileId, next);
+    if (Object.keys(next).length > 0) await this.store.upsertProfile(patientProfileId, next, { userId, kind: 'PROFILE_UPDATED' });
     return { ok: true, value: await this.view(userId, patientProfileId) };
   }
 
@@ -120,25 +120,24 @@ export class HealthProfileService {
     return suggestAllergens(query);
   }
 
-  async addAllergy(patientProfileId: string, input: AllergyBody): Promise<Result<ReturnType<typeof allergyView>>> {
+  async addAllergy(userId: string, patientProfileId: string, input: AllergyBody): Promise<Result<ReturnType<typeof allergyView>>> {
     const checked = checkAllergy(input, true);
     if (!checked.ok) return checked;
-    const row = await this.store.createAllergy(patientProfileId, checked.value as AllergyInput);
-    // Saving an allergy answers the question.
-    await this.store.upsertProfile(patientProfileId, { allergyStatus: 'HAS_ALLERGIES' });
+    // The store also sets the status to HAS_ALLERGIES: saving an allergy answers the question.
+    const row = await this.store.createAllergy(patientProfileId, checked.value as AllergyInput, userId);
     return { ok: true, value: allergyView(row) };
   }
 
-  async editAllergy(patientProfileId: string, id: string, input: AllergyBody): Promise<Result<ReturnType<typeof allergyView>>> {
+  async editAllergy(userId: string, patientProfileId: string, id: string, input: AllergyBody): Promise<Result<ReturnType<typeof allergyView>>> {
     const checked = checkAllergy(input, false);
     if (!checked.ok) return checked;
-    const row = await this.store.updateAllergy(patientProfileId, id, checked.value);
+    const row = await this.store.updateAllergy(patientProfileId, id, checked.value, userId);
     if (!row) return { ok: false, status: 404, code: 'NOT_FOUND', message: 'Allergy not found' };
     return { ok: true, value: allergyView(row) };
   }
 
-  async removeAllergy(patientProfileId: string, id: string): Promise<boolean> {
-    return this.store.softDeleteAllergy(patientProfileId, id, new Date());
+  async removeAllergy(userId: string, patientProfileId: string, id: string): Promise<boolean> {
+    return this.store.softDeleteAllergy(patientProfileId, id, new Date(), userId);
   }
 }
 

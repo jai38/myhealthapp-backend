@@ -132,6 +132,7 @@ export interface PatientAResources {
   manualMedicationId: string;
   doseId: string;
   allergyId: string;
+  implantId: string;
 }
 
 /** Builds a full set of resources owned by Patient A. */
@@ -181,6 +182,17 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
     .send({ height: { value: 163, unit: 'cm' }, weight: { value: 58.5, unit: 'kg' }, bloodGroup: 'B_POS' });
   if (profile.status !== 200) throw new Error(`health profile failed: ${profile.status}`);
 
+  const implant = await request(w.app)
+    .post(`${API}/patient/implants`)
+    .set('Authorization', w.A.token)
+    .send({ name: 'Testmed pacemaker A', kind: 'PACEMAKER', notes: 'Planted-implant-note-A' });
+  if (implant.status !== 201) throw new Error(`implant failed: ${implant.status}`);
+  const contact = await request(w.app)
+    .put(`${API}/patient/emergency-contact`)
+    .set('Authorization', w.A.token)
+    .send({ name: 'Asha Test contact', relationship: 'Sister', phone: '9876543210' });
+  if (contact.status !== 200) throw new Error(`emergency contact failed: ${contact.status}`);
+
   return {
     documentId,
     storageKey,
@@ -192,5 +204,6 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
     manualMedicationId: manual.body.data.id,
     doseId: doses.body.data[0].id,
     allergyId: allergy.body.data.id,
+    implantId: implant.body.data.id,
   };
 }
