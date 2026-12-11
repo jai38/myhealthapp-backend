@@ -332,6 +332,63 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
     });
   });
 
+  describe('dev test numbers skip the per-number code caps and lock', () => {
+    const TEST_NUMBER = '9999900001';
+    const TEST_E164 = '+919999900001';
+
+    async function lockCode(t: World, phone: string) {
+      const req = await requestCode(t, phone, crypto.randomUUID());
+      for (let i = 0; i < 3; i++) await verify(t, req.body.data.requestId, '000000');
+      advance(t, 31);
+    }
+
+    it('a test number on a fixed-code config can ask for more than 10 codes in a day and is never locked', async () => {
+      const t = build({ fixedCode: '123456', testNumbers: [TEST_E164] });
+      for (let i = 0; i < 12; i++) {
+        expect((await requestCode(t, TEST_NUMBER, crypto.randomUUID(), `198.51.100.${i}`)).status).toBe(200);
+        advance(t, 31);
+      }
+      // Locked codes (three wrong tries each) do not lock the number either.
+      await lockCode(t, TEST_NUMBER);
+      await lockCode(t, TEST_NUMBER);
+      await lockCode(t, TEST_NUMBER);
+      const ok = await requestCode(t, TEST_NUMBER, crypto.randomUUID(), '198.51.100.99');
+      expect(ok.status).toBe(200);
+      expect((await verify(t, ok.body.data.requestId, '123456')).status).toBe(200);
+    });
+
+    it('a test number still gets the 30-second resend gap', async () => {
+      const t = build({ fixedCode: '123456', testNumbers: [TEST_E164] });
+      await requestCode(t, TEST_NUMBER);
+      advance(t, 10);
+      const res = await requestCode(t, TEST_NUMBER);
+      expect(res.status).toBe(429);
+      expect(res.body.error.details.reason).toBe('RESEND_TOO_SOON');
+    });
+
+    it('a normal number on the same config still hits TOO_MANY_CODES', async () => {
+      const t = build({ fixedCode: '123456', testNumbers: [TEST_E164] });
+      for (let i = 0; i < 10; i++) {
+        expect((await requestCode(t, NUMBER, crypto.randomUUID(), `198.51.100.${i}`)).status).toBe(200);
+        advance(t, 3 * 60);
+      }
+      const res = await requestCode(t, NUMBER, crypto.randomUUID(), '198.51.100.200');
+      expect(res.status).toBe(429);
+      expect(res.body.error.details.reason).toBe('TOO_MANY_CODES');
+    });
+
+    it('with no fixed code, a listed test number gets the normal caps', async () => {
+      const t = build({ testNumbers: [TEST_E164] });
+      for (let i = 0; i < 4; i++) {
+        expect((await requestCode(t, TEST_NUMBER, crypto.randomUUID(), `198.51.100.${i}`)).status).toBe(200);
+        advance(t, 31);
+      }
+      const res = await requestCode(t, TEST_NUMBER, crypto.randomUUID(), '198.51.100.200');
+      expect(res.status).toBe(429);
+      expect(res.body.error.details.reason).toBe('TOO_MANY_CODES');
+    });
+  });
+
   describe('parallel guesses (reserve the try before the compare)', () => {
     it('ten parallel wrong codes use exactly three tries', async () => {
       const req = await requestCode(w);

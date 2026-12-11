@@ -162,6 +162,11 @@ export class PhoneAuthService {
     return Boolean(country) && this.smsSender.enabled && (this.opts.smsCountries ?? []).includes(country!);
   }
 
+  /** A configured test number with a fixed code active (dev only: validateProductionConfig refuses both in production). */
+  private isFixedCodeNumber(phoneE164: string): boolean {
+    return Boolean(this.opts.fixedCode) && (this.opts.testNumbers ?? []).includes(phoneE164);
+  }
+
   /** Whether SMS is on for this country right now: switched on, and today's SMS cap not reached. */
   private async smsAvailableFor(country: string | undefined, now: Date): Promise<boolean> {
     if (!this.smsSwitchedOn(country)) return false;
@@ -207,7 +212,7 @@ export class PhoneAuthService {
   ): Promise<RequestCodeResult> {
     const { channel } = meta;
     // A configured test number never sends, so it works while the sender is disabled (dev before Meta approval).
-    const isTestNumber = Boolean(this.opts.fixedCode) && (this.opts.testNumbers ?? []).includes(phoneE164);
+    const isTestNumber = this.isFixedCodeNumber(phoneE164);
     if (channel === 'WHATSAPP' && !this.opts.sender.enabled && !isTestNumber) return { ok: false, error: 'OTP_UNAVAILABLE' };
 
     const now = this.now();
@@ -229,7 +234,7 @@ export class PhoneAuthService {
       }
     }
 
-    const limited = await this.checkRequestLimits(phoneHmac, installIdHmac, ipHmac, now, channel);
+    const limited = await this.checkRequestLimits(phoneHmac, installIdHmac, ipHmac, now, channel, isTestNumber);
     if (limited) return limited;
 
     const code = isTestNumber ? this.opts.fixedCode! : generateOtpCode(L.codeLength);
@@ -287,6 +292,7 @@ export class PhoneAuthService {
     ipHmac: string,
     now: Date,
     channel: OtpChannel,
+    isTestNumber = false,
   ): Promise<RequestCodeResult | null> {
     const { store } = this.opts;
     const t = now.getTime();
@@ -299,7 +305,7 @@ export class PhoneAuthService {
       return { ok: false, error: 'RATE_LIMITED', reason: 'DAILY_LIMIT', retryAfterSeconds: Math.ceil((nextDay - t) / 1000) };
     }
 
-    const numberLimit = await this.numberLimit(phoneHmac, now);
+    const numberLimit = await this.numberLimit(phoneHmac, now, isTestNumber);
     if (numberLimit) return { ok: false, error: 'RATE_LIMITED', ...numberLimit };
 
     // Windows exclude their far edge: a request exactly a window old no longer counts.
@@ -349,13 +355,16 @@ export class PhoneAuthService {
   private async numberLimit(
     phoneHmac: string,
     now: Date,
+    isTestNumber = false,
   ): Promise<{ reason: 'RESEND_TOO_SOON' | 'TOO_MANY_CODES' | 'NUMBER_LOCKED'; retryAfterSeconds: number } | null> {
     const { store } = this.opts;
     const t = now.getTime();
     const secs = (ms: number) => Math.max(1, Math.ceil(ms / 1000));
     const daySince = new Date(t - L.numberDayWindowSeconds * 1000 + 1);
 
-    const locked = await store.lockedOtpRequestTimes(phoneHmac, daySince);
+    // Dev test numbers (fixed code, nothing sent) skip the 10-minute and 24-hour code caps and the
+    // locked-codes lock, so testing the app can't lock them out. The resend gap still applies.
+    const locked = isTestNumber ? [] : await store.lockedOtpRequestTimes(phoneHmac, daySince);
     if (locked.length >= L.maxLockedCodesPerNumberPerDay) {
       const latest = locked[locked.length - 1]!.getTime();
       return { reason: 'NUMBER_LOCKED', retryAfterSeconds: secs(latest + L.numberDayWindowSeconds * 1000 - t) };
@@ -366,6 +375,7 @@ export class PhoneAuthService {
     if (last && t - last.getTime() < L.resendAfterSeconds * 1000) {
       return { reason: 'RESEND_TOO_SOON', retryAfterSeconds: secs(last.getTime() + L.resendAfterSeconds * 1000 - t) };
     }
+    if (isTestNumber) return null;
     const windowStart = t - L.numberWindowSeconds * 1000 + 1;
     const recent = day.filter((d) => d.getTime() >= windowStart);
     if (recent.length >= L.maxCodesPerNumber) {
@@ -380,8 +390,8 @@ export class PhoneAuthService {
   }
 
   /** Seconds until this number may ask for a new code (0 when it can now). */
-  private async secondsUntilNextCode(phoneHmac: string, now: Date): Promise<number> {
-    return (await this.numberLimit(phoneHmac, now))?.retryAfterSeconds ?? 0;
+  private async secondsUntilNextCode(phoneHmac: string, now: Date, phoneE164: string): Promise<number> {
+    return (await this.numberLimit(phoneHmac, now, this.isFixedCodeNumber(phoneE164)))?.retryAfterSeconds ?? 0;
   }
 
   /** Deletes code requests (and the numbers in them) older than a day. Run hourly by the API. */
@@ -425,7 +435,7 @@ export class PhoneAuthService {
     const locked = async (): Promise<VerifyCodeResult> => ({
       ok: false,
       error: 'LOCKED',
-      retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now),
+      retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now, row.phoneE164),
     });
     if (row.attempts >= L.maxAttemptsPerCode) return locked();
 
@@ -785,7 +795,7 @@ export class PhoneAuthService {
     // Nobody else's request, and no other kind of code, is visible here (rule 4).
     if (!row || row.purpose !== 'CURRENT_NUMBER' || row.userId !== input.userId) return { ok: false, error: 'NOT_FOUND' };
     if (row.consumedAt || row.cancelledAt || row.expiresAt.getTime() <= now.getTime()) return { ok: false, error: 'CODE_EXPIRED' };
-    const locked = async () => ({ ok: false as const, error: 'LOCKED' as const, retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now) });
+    const locked = async () => ({ ok: false as const, error: 'LOCKED' as const, retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now, row.phoneE164) });
     if (row.attempts >= L.maxAttemptsPerCode) return locked();
     const attempts = await store.reserveAttempt(row.id, now);
     if (attempts === null) {
@@ -891,7 +901,7 @@ export class PhoneAuthService {
     // Someone else's change request, or any other kind of code, is not found (rule 4).
     if (!row || row.purpose !== 'PHONE_CHANGE' || row.userId !== input.userId) return { ok: false, error: 'NOT_FOUND' };
     if (row.consumedAt || row.cancelledAt || row.expiresAt.getTime() <= now.getTime()) return { ok: false, error: 'CODE_EXPIRED' };
-    const locked = async () => ({ ok: false as const, error: 'LOCKED' as const, retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now) });
+    const locked = async () => ({ ok: false as const, error: 'LOCKED' as const, retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now, row.phoneE164) });
     if (row.attempts >= L.maxAttemptsPerCode) return locked();
     const attempts = await store.reserveAttempt(row.id, now);
     if (attempts === null) {
@@ -1033,7 +1043,7 @@ export class PhoneAuthService {
     ) {
       return { ok: false, error: 'CODE_EXPIRED' };
     }
-    const locked = async () => ({ ok: false as const, error: 'LOCKED' as const, retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now) });
+    const locked = async () => ({ ok: false as const, error: 'LOCKED' as const, retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now, row.phoneE164) });
     if (row.attempts >= L.maxAttemptsPerCode) return locked();
     const attempts = await store.reserveAttempt(row.id, now);
     if (attempts === null) {
