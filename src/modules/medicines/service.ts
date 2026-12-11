@@ -643,6 +643,33 @@ export class MedicineService {
     return this.getCourse(pid, id, s.timeZone);
   }
 
+  /**
+   * The reminder switch and the every-few-hours choice, changed on the schedule version now in force. Not a dose
+   * change: times, days, dates and amounts stay as they are, no version is added, and nothing is written to intake.
+   */
+  async setReminders(userId: string, pid: string, id: string, input: { remindersOn?: boolean; everyHoursReminder?: 'every_dose' | 'first_dose' }) {
+    const now = this.clock();
+    const course = await this.loadCourse(pid, id);
+    const latest = course.schedules[course.schedules.length - 1];
+    if (!latest) throw conflict('COURSE_NOT_SCHEDULED', 'A recorded medicine has no schedule, so it has no reminders');
+    const status = this.statusOf(course, now);
+    if (status === 'PAUSED') throw conflict('COURSE_PAUSED', 'Resume this medicine before changing its reminders');
+    if (status !== 'ACTIVE') throw conflict('COURSE_NOT_ACTIVE', status === 'COMPLETED' ? 'This course has ended. Extend it or start a new course' : 'This medicine is not active');
+    if (input.remindersOn === true && latest.asNeeded) throw invalid('remindersOn', 'A when-needed medicine has no reminders');
+    if (input.everyHoursReminder === 'first_dose' && (latest.asNeeded || latest.intervalHours == null)) throw invalid('everyHoursReminder', 'Only for every few hours');
+    await runTransaction(this.prisma, async (tx) => {
+      await tx.scheduleVersion.update({
+        where: { id: latest.id },
+        data: {
+          ...(input.remindersOn !== undefined ? { remindersOn: input.remindersOn } : {}),
+          ...(input.everyHoursReminder !== undefined ? { everyHoursReminder: input.everyHoursReminder } : {}),
+        },
+      });
+      await recordMedicineAudit(tx, { userId, kind: 'COURSE_REMINDERS_CHANGED', resourceId: id });
+    });
+    return this.getCourse(pid, id, latest.timeZone);
+  }
+
   private async addVersion(
     userId: string,
     id: string,
