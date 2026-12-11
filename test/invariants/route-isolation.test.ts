@@ -175,6 +175,22 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`PATCH ${API}/intakes/:id`]: { kind: 'owned', params: { id: 'intakeId' }, body: () => ({ status: 'taken' }) },
   [`DELETE ${API}/intakes/:id`]: { kind: 'owned', params: { id: 'intakeId' } },
   [`GET ${API}/today/`]: { kind: 'collection' },
+
+  // ---- notifications, check reminder and this phone's settings (Plan v2 Phase 8 T1) ----
+  [`GET ${API}/notifications/`]: { kind: 'collection' },
+  [`POST ${API}/notifications/read-all`]: { kind: 'collection', body: () => ({}) },
+  [`POST ${API}/notifications/:id/read`]: { kind: 'owned', params: { id: 'notificationId' }, body: () => ({}) },
+  [`POST ${API}/notifications/:id/dismiss`]: { kind: 'owned', params: { id: 'notificationId' }, body: () => ({}) },
+  [`POST ${API}/notifications/:id/undo-dismiss`]: { kind: 'owned', params: { id: 'notificationId' }, body: () => ({}) },
+  [`POST ${API}/notifications/:id/this-was-me`]: { kind: 'owned', params: { id: 'notificationId' }, body: () => ({}) },
+  [`POST ${API}/notifications/:id/finish-course`]: { kind: 'owned', params: { id: 'notificationId' }, body: () => ({}) },
+  [`PUT ${API}/records/:id/check-reminder`]: { kind: 'owned', params: { id: 'readRecordId' }, body: () => ({ at: new Date(Date.now() + 86_400_000).toISOString() }) },
+  [`DELETE ${API}/records/:id/check-reminder`]: { kind: 'owned', params: { id: 'readRecordId' } },
+  // Phone sessions only; any other token gets 404. The device is the one in the token. Cross-user cases are in test/notifications.test.ts.
+  [`PUT ${API}/auth/devices/current/push-token`]: { kind: 'self', body: () => ({ token: 'ExponentPushToken[planted-token-b-0001]' }) },
+  [`DELETE ${API}/auth/devices/current/push-token`]: { kind: 'self' },
+  [`GET ${API}/auth/devices/current/reminders`]: { kind: 'self' },
+  [`PUT ${API}/auth/devices/current/reminders`]: { kind: 'self', body: () => ({ enabled: true }) },
   [`POST ${API}/medicine-records/`]: { kind: 'collection' },
 
 };
@@ -320,7 +336,7 @@ describe('Invariant: every registered route is isolated per patient', () => {
    * every patient-data route answers 404 to User A's valid token, so no route skips the guard.
    */
   it('every patient-data route goes through the access guard (revoked access is 404 everywhere)', async () => {
-    const DATA = /^\/api\/v1\/(documents|records|prescriptions|timeline|courses|intakes|today|medicine-records|tasks|patient)\b/;
+    const DATA = /^\/api\/v1\/(documents|records|prescriptions|timeline|courses|intakes|today|medicine-records|tasks|notifications|patient)\b/;
     const dataRoutes = entries().filter(([key]) => DATA.test(key.split(' ')[1]!));
     expect(dataRoutes.length).toBeGreaterThan(25);
     await w.revokeAccess(w.A);

@@ -76,6 +76,9 @@ import {
 import { createAuthRouter } from './modules/auth/routes.js';
 import { getPrismaClient } from './modules/persistence/database.js';
 import { asSystem, runAsSystem } from './modules/persistence/patient-context.js';
+import { NotificationService } from './modules/notifications/service.js';
+import { createCheckReminderRouter, createDeviceSettingsRouter, createNotificationRouter } from './modules/notifications/routes.js';
+import { pushSenderFromToken, type PushSender } from './modules/notifications/push.js';
 
 export interface AppOptions {
   /** Overrides the env-derived app-status values (tests). */
@@ -112,6 +115,8 @@ export interface AppOptions {
   patientAccessRepo?: PatientAccessRepository;
   /** S04 health profile and allergies (Phase 6). */
   healthProfileStore?: HealthProfileStore;
+  /** Phase 8 D9: the server push sender. Tests pass a fake; the default is off unless EXPO_ACCESS_TOKEN is set. */
+  pushSender?: PushSender;
 }
 
 function smsSenderFromEnv(): SmsSender {
@@ -171,6 +176,12 @@ export const createApp = (options?: AppOptions): Express => {
     })
   );
 
+  // Phase 8: the bell, push tokens and "reminders on this phone". Push is off unless EXPO_ACCESS_TOKEN is set.
+  const notificationService = new NotificationService(getPrismaClient(), {
+    push: options?.pushSender ?? pushSenderFromToken(env.EXPO_ACCESS_TOKEN),
+    now: options?.now,
+  });
+
   const phoneAuth =
     options?.phoneAuthService ??
     new PhoneAuthService({
@@ -186,6 +197,7 @@ export const createApp = (options?: AppOptions): Express => {
       fixedCode: env.OTP_FIXED_CODE,
       testNumbers: (env.OTP_TEST_NUMBERS ?? '').split(',').map((n) => n.trim()).filter(Boolean),
       metric: emitOtpMetric,
+      onAccountEvent: (event) => notificationService.onAccountEvent(event),
     });
 
   app.locals.phoneAuthService = phoneAuth;
@@ -298,6 +310,7 @@ export const createApp = (options?: AppOptions): Express => {
 
   app.use(`${env.API_PREFIX}/auth`, createPhoneAuthRouter(phoneAuth));
   app.use(`${env.API_PREFIX}/auth`, createPhoneAccountRouter(phoneAuth, authMiddleware));
+  app.use(`${env.API_PREFIX}/auth/devices/current`, createDeviceSettingsRouter(notificationService, authMiddleware));
   app.use(
     `${env.API_PREFIX}/auth`,
     createAuthRouter(authAdapter, authMiddleware, {
@@ -323,9 +336,11 @@ export const createApp = (options?: AppOptions): Express => {
   recordsRouter.use(
     createRecordRouter(new RecordService(getPrismaClient(), storageProvider, readingService, options?.pageRenderer), new ReviewService(getPrismaClient(), readingService)),
     createReconcileRouter(reconcileService),
+    createCheckReminderRouter(notificationService),
   );
   app.use(`${env.API_PREFIX}/records`, ...patientGuard, recordsRouter);
   app.use(`${env.API_PREFIX}/tasks`, ...patientGuard, createTaskRouter(reconcileService));
+  app.use(`${env.API_PREFIX}/notifications`, ...patientGuard, createNotificationRouter(notificationService, medicineService));
 
   app.use(
     `${env.API_PREFIX}/prescriptions`,

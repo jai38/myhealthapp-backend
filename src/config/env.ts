@@ -86,6 +86,8 @@ export const envSchema = z.object({
   }),
   // Local and test only (refused in production): numbers in OTP_TEST_NUMBERS (comma-separated E.164)
   // get OTP_FIXED_CODE and nothing is sent.
+  // Phase 8 D9: the Expo push access token. Unset means server push is off (the bell item is still made). Not required in production yet.
+  EXPO_ACCESS_TOKEN: z.string().optional(),
   OTP_FIXED_CODE: z.string().regex(/^\d{6}$/).optional(),
   OTP_TEST_NUMBERS: z.string().optional(),
 }).superRefine((cfg, ctx) => {

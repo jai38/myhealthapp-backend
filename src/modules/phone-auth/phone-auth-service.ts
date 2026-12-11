@@ -3,6 +3,7 @@ import jwt from 'jsonwebtoken';
 import { PHONE_AUTH_LIMITS as L } from './limits.js';
 import { countryOf, parseAnyPhone, parsePhone } from './phone.js';
 import { cleanDeviceModel } from './device-model.js';
+import type { AccountEvent } from '../notifications/service.js';
 import {
   KeyedHasher,
   generateOtpCode,
@@ -132,12 +133,23 @@ export interface PhoneAuthOptions {
     value: number,
   ) => void;
   clock?: () => Date;
+  /** Phase 8: account events for the bell (new phone, recovery code used, number changed) and push cleanup. Never throws into a sign-in. */
+  onAccountEvent?: (event: AccountEvent) => Promise<void> | void;
 }
 
 export class PhoneAuthService {
   private readonly hasher: KeyedHasher;
   private readonly now: () => Date;
   private readonly metric: NonNullable<PhoneAuthOptions['metric']>;
+
+  /** Tells the bell about an account event. A failure is swallowed: sign-in never depends on it. */
+  private async emit(event: AccountEvent): Promise<void> {
+    try {
+      await this.opts.onAccountEvent?.(event);
+    } catch {
+      console.error(JSON.stringify({ level: 'warn', event: 'account_event_failed', type: event.type }));
+    }
+  }
 
   constructor(private readonly opts: PhoneAuthOptions) {
     this.hasher = new KeyedHasher(opts.hmacSecret);
@@ -561,6 +573,7 @@ export class PhoneAuthService {
     if (!(await store.consumeRecoveryCode(user.id, user.recoveryCodeHmac!, now))) return { ok: false, error: 'CHALLENGE_EXPIRED' };
     await this.clearRecoveryTries([this.userTryKey(user.id)]);
     await store.audit(user.id, 'RECOVERY_CODE_USED', 'USER', user.id);
+    await this.emit({ type: 'recovery_code_used', userId: user.id, patientProfileId: user.patientProfileId, at: now });
 
     const result = await this.signIn(
       user,
@@ -590,6 +603,8 @@ export class PhoneAuthService {
       if (model && model !== deviceRow.model) await store.setDeviceModel(deviceRow.id, model);
     }
     if (!ctx.device) await store.audit(user.id, 'DEVICE_ADDED', 'DEVICE', deviceRow.id);
+    // A new phone for an existing account (not the first phone of a new account) is an Attention item and a generic push (D9, D10).
+    if (!ctx.device && !ctx.isNewUser) await this.emit({ type: 'new_phone', userId: user.id, patientProfileId: user.patientProfileId, deviceId: deviceRow.id });
     await store.touchUser(user.id, ctx.now);
     await store.audit(user.id, 'LOGIN', 'USER', user.id);
 
@@ -930,6 +945,10 @@ export class PhoneAuthService {
     });
     if (changed.status === 'taken') return { ok: false, error: 'PHONE_IN_USE' };
     if (changed.status === 'expired') return { ok: false, error: 'PROOF_EXPIRED' };
+    const patientProfileId = user.patientProfileId;
+    await this.emit({ type: 'phone_changed', userId: user.id, patientProfileId, at: now });
+    if (usedRecovery) await this.emit({ type: 'recovery_code_used', userId: user.id, patientProfileId, at: now });
+    await this.emit({ type: 'other_devices_revoked', userId: user.id, currentDeviceId: input.deviceId });
     return { ok: true, phone: row.phoneE164, otherDevicesSignedOut: changed.signedOut, ...(newCode ? { recoveryCode: newCode } : {}) };
   }
 
@@ -1084,6 +1103,9 @@ export class PhoneAuthService {
       expiresAt: now.getTime() + L.accessTokenTtlSeconds * 1000,
       deviceId: done.device.id,
     };
+    await this.emit({ type: 'phone_changed', userId: user.id, patientProfileId: user.patientProfileId, at: now });
+    await this.emit({ type: 'recovery_code_used', userId: user.id, patientProfileId: user.patientProfileId, at: now });
+    await this.emit({ type: 'other_devices_revoked', userId: user.id, currentDeviceId: done.device.id });
     return { ok: true, phone: row.phoneE164, session, recoveryCode, profileComplete: user.profileCompletedAt !== null, otherDevicesSignedOut: done.signedOut };
   }
 
@@ -1106,7 +1128,10 @@ export class PhoneAuthService {
 
   async revokeDevice(userId: string, deviceId: string): Promise<boolean> {
     const done = await this.opts.store.revokeDevice(userId, deviceId, this.now());
-    if (done) await this.opts.store.audit(userId, 'DEVICE_REVOKED', 'DEVICE', deviceId);
+    if (done) {
+      await this.opts.store.audit(userId, 'DEVICE_REVOKED', 'DEVICE', deviceId);
+      await this.emit({ type: 'device_revoked', userId, deviceId });
+    }
     return done;
   }
 
@@ -1114,6 +1139,7 @@ export class PhoneAuthService {
   async revokeOtherDevices(userId: string, currentDeviceId: string): Promise<number> {
     const revoked = await this.opts.store.revokeOtherDevices(userId, currentDeviceId, this.now());
     await this.opts.store.audit(userId, 'DEVICES_REVOKED_OTHERS', 'DEVICE', currentDeviceId);
+    await this.emit({ type: 'other_devices_revoked', userId, currentDeviceId });
     return revoked;
   }
 

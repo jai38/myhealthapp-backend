@@ -20,14 +20,15 @@ const TABLES = [
   'timeline_events', 'courses', 'course_detail_history', 'schedule_versions', 'intake_entries', 'patient_access',
   'health_records', 'health_record_pages', 'record_readings', 'record_reading_items', 'record_reading_fields',
   'allergies', 'allergy_reactions', 'record_tasks', 'reconcile_decisions', 'reconcile_requests',
+  'notifications',
 ];
 
 describe.skipIf(!ADMIN_URL)('row-level security on Postgres', () => {
   let admin: PrismaClient;
   let appBase: PrismaClient;
   let app: PrismaClient;
-  const A = { user: crypto.randomUUID(), patient: crypto.randomUUID(), med: crypto.randomUUID(), record: crypto.randomUUID(), reading: crypto.randomUUID(), item: crypto.randomUUID(), allergy: crypto.randomUUID(), reaction: crypto.randomUUID(), task: crypto.randomUUID(), decision: crypto.randomUUID(), request: crypto.randomUUID() };
-  const B = { user: crypto.randomUUID(), patient: crypto.randomUUID(), med: crypto.randomUUID(), record: crypto.randomUUID(), reading: crypto.randomUUID(), item: crypto.randomUUID(), allergy: crypto.randomUUID(), reaction: crypto.randomUUID(), task: crypto.randomUUID(), decision: crypto.randomUUID(), request: crypto.randomUUID() };
+  const A = { user: crypto.randomUUID(), patient: crypto.randomUUID(), med: crypto.randomUUID(), record: crypto.randomUUID(), reading: crypto.randomUUID(), item: crypto.randomUUID(), allergy: crypto.randomUUID(), reaction: crypto.randomUUID(), task: crypto.randomUUID(), decision: crypto.randomUUID(), request: crypto.randomUUID(), note: crypto.randomUUID() };
+  const B = { user: crypto.randomUUID(), patient: crypto.randomUUID(), med: crypto.randomUUID(), record: crypto.randomUUID(), reading: crypto.randomUUID(), item: crypto.randomUUID(), allergy: crypto.randomUUID(), reaction: crypto.randomUUID(), task: crypto.randomUUID(), decision: crypto.randomUUID(), request: crypto.randomUUID(), note: crypto.randomUUID() };
 
   beforeAll(async () => {
     admin = new PrismaClient({ datasourceUrl: ADMIN_URL });
@@ -51,6 +52,7 @@ describe.skipIf(!ADMIN_URL)('row-level security on Postgres', () => {
       await admin.allergyReaction.create({ data: { id: p.reaction, allergyId: p.allergy, patientProfileId: p.patient, whatHappened: 'Rash' } });
       await admin.recordTask.create({ data: { id: p.task, patientProfileId: p.patient, recordId: p.record, kind: 'test', title: 'Testmed test', dedupeKey: `test:testmed test ${p.task}` } });
       await admin.reconcileDecision.create({ data: { id: p.decision, patientProfileId: p.patient, recordId: p.record, itemId: p.item, decision: 'decide_later' } });
+      await admin.notification.create({ data: { id: p.note, patientProfileId: p.patient, type: 'record_ready', groupKind: 'attention', recordId: p.record, dedupeKey: `reading_read:${p.note}` } });
       await admin.reconcileRequest.create({ data: { id: p.request, patientProfileId: p.patient, recordId: p.record, idempotencyKey: `key-${p.request}`, requestHash: 'h' } });
     }
 
@@ -215,5 +217,19 @@ describe.skipIf(!ADMIN_URL)('row-level security on Postgres', () => {
     for (const t of ['allergies', 'allergy_reactions', 'record_tasks', 'reconcile_decisions', 'reconcile_requests']) {
       expect(await appBase.$queryRawUnsafe(`SELECT id FROM ${t}`), t).toEqual([]);
     }
+  });
+
+  // Phase 8: the notification feed is a patient table too.
+  it("notifications: scoped to A, none of B's are visible, and none can be written, changed or deleted across patients", async () => {
+    const ids = async <T extends { id: string }>(q: () => Promise<T[]>) => (await runAsPatient(A.patient, async () => await q())).map((r) => r.id);
+    expect(await ids(() => app.notification.findMany({ where: { id: { in: [A.note, B.note] } } }))).toEqual([A.note]);
+    await expect(runAsPatient(A.patient, async () =>
+      await app.notification.create({ data: { patientProfileId: B.patient, type: 'new_phone', groupKind: 'attention', dedupeKey: 'x' } }))).rejects.toThrow();
+    expect((await runAsPatient(A.patient, async () => await app.notification.updateMany({ where: { id: B.note }, data: { readAt: new Date() } }))).count).toBe(0);
+    expect((await runAsPatient(A.patient, async () => await app.notification.deleteMany({ where: { id: B.note } }))).count).toBe(0);
+  });
+
+  it('fails closed for notifications: a connection that sets nothing sees none', async () => {
+    expect(await appBase.$queryRawUnsafe(`SELECT id FROM notifications`)).toEqual([]);
   });
 });

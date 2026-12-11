@@ -66,6 +66,13 @@ const ROUTES_WITH_PARAMS = [
   'POST /api/v1/records/:id/reading/groups/:group/confirm',
   'POST /api/v1/records/:id/save',
   'POST /api/v1/records/:id/not-mine',
+  'PUT /api/v1/records/:id/check-reminder',
+  'DELETE /api/v1/records/:id/check-reminder',
+  'POST /api/v1/notifications/:id/read',
+  'POST /api/v1/notifications/:id/dismiss',
+  'POST /api/v1/notifications/:id/undo-dismiss',
+  'POST /api/v1/notifications/:id/this-was-me',
+  'POST /api/v1/notifications/:id/finish-course',
 ].sort();
 
 /** Walks the Express 4 router tree and returns every `METHOD /full/path` that has a `:param`. */

@@ -68,6 +68,8 @@ export interface RecordSummary {
   progress: Progress | null;
   /** The confirmed lab, centre, hospital, doctor or clinic, issuer or provider; null until the person confirmed it. Null on a restricted record in a list. */
   provider: string | null;
+  /** Phase 8 D13: the "finish checking" reminder the person set, or null. Off by default. */
+  checkReminderAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -142,6 +144,7 @@ export function summarize(row: RecordRow): RecordSummary {
     documentDate: isoDate(row.documentDate),
     progress: verificationOf(type, reading).progress,
     provider: providerFor(type, reading),
+    checkReminderAt: row.checkReminderAt ? row.checkReminderAt.toISOString() : null,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };

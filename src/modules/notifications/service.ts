@@ -1,0 +1,454 @@
+import type { Prisma, PrismaClient, Notification } from '@prisma/client';
+import { runTransaction } from '../persistence/database.js';
+import { runAsPatient } from '../persistence/patient-context.js';
+import { effectiveStatus, type VersionFacts } from '../medicines/engine.js';
+import { dateToIso, localDate } from '../medicines/time.js';
+import type { MedicineService } from '../medicines/service.js';
+import { recordNotificationAudit } from './audit.js';
+import { createItem } from './events.js';
+import { actionsOf, doneLabel, GROUP_OF, opensOf, renderItem, type DoneReason, type ItemType, type RenderCtx } from './items.js';
+import { DisabledPushSender, type PushSender } from './push.js';
+
+export class NotificationError extends Error {
+  constructor(readonly status: number, readonly code: string, message: string, readonly fields?: Array<{ path: string; message: string }>) {
+    super(message);
+  }
+}
+const notFound = (what = 'Notification') => new NotificationError(404, 'NOT_FOUND', `${what} not found`);
+
+/** Updates and Done items are kept this long (NB-OD-2). Attention items stay until done or dismissed. */
+export const KEEP_DAYS = 90;
+const KEEP_MS = KEEP_DAYS * 86_400_000;
+/** At most this many Updates and Done items are returned, newest first. */
+export const UPDATES_LIMIT = 100;
+/** A phone clock may run this far ahead or behind the server's. */
+const SKEW_MS = 120_000;
+const MAX_REMINDER_AHEAD_MS = 366 * 86_400_000;
+
+export interface NotificationView {
+  id: string;
+  type: ItemType;
+  group: 'attention' | 'updates';
+  title: string;
+  detail: string | null;
+  createdAt: string;
+  read: boolean;
+  readAt: string | null;
+  done: boolean;
+  doneAt: string | null;
+  doneLabel: string | null;
+  dismissed: boolean;
+  opens: string;
+  actions: string[];
+  recordId: string | null;
+  courseId: string | null;
+  deviceId: string | null;
+}
+
+export type AccountEvent =
+  | { type: 'new_phone'; userId: string; patientProfileId: string; deviceId: string }
+  | { type: 'recovery_code_used' | 'phone_changed' | 'account_restored' | 'schedule_back'; userId: string; patientProfileId: string; at: Date }
+  | { type: 'device_revoked'; userId: string; deviceId: string }
+  | { type: 'other_devices_revoked'; userId: string; currentDeviceId: string };
+
+export interface RemindersState {
+  remindersEnabled: boolean;
+  phonesSignedIn: number;
+  /** The phone that rings: this one when it is on, else another that is on, else null. */
+  ringsOn: { id: string; name: string; model: string | null; current: boolean } | null;
+}
+
+export class NotificationService {
+  constructor(
+    private readonly prisma: PrismaClient,
+    private readonly options: { push?: PushSender; now?: () => Date } = {},
+  ) {}
+
+  private get push(): PushSender {
+    return this.options.push ?? new DisabledPushSender();
+  }
+  private clock(): Date {
+    return this.options.now ? this.options.now() : new Date();
+  }
+
+  // ---------------------------------------------------------------- the feed
+
+  /** Works out what the feed needs from the current facts (course ended, reminder due, done tasks), then lists it. */
+  async feed(userId: string, pid: string) {
+    const now = this.clock();
+    await this.sync(userId, pid, now);
+    const cutoff = new Date(now.getTime() - KEEP_MS);
+    const rows = await this.prisma.notification.findMany({
+      where: {
+        patientProfileId: pid,
+        dismissedAt: null,
+        OR: [{ doneAt: null, groupKind: 'attention' }, { doneAt: null, createdAt: { gte: cutoff } }, { doneAt: { gte: cutoff } }],
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    const views = await this.views(pid, rows, now);
+    const attention = views.filter((v) => v.group === 'attention' && !v.done);
+    const updates = views
+      .filter((v) => v.group === 'updates' || v.done)
+      .sort((a, b) => Date.parse(b.doneAt ?? b.createdAt) - Date.parse(a.doneAt ?? a.createdAt))
+      .slice(0, UPDATES_LIMIT);
+    return {
+      /** Unfinished Attention items: the bell count. Updates and Done items never add to it. */
+      count: attention.length,
+      unreadCount: [...attention, ...updates].filter((v) => !v.read && !v.done).length,
+      attention,
+      updates,
+    };
+  }
+
+  private async sync(userId: string, pid: string, now: Date): Promise<void> {
+    const p = this.prisma;
+    // Old Updates and Done items are dropped (not dismissed ones: they keep an event from coming back).
+    const cutoff = new Date(now.getTime() - KEEP_MS);
+    await p.notification.deleteMany({
+      where: { patientProfileId: pid, dismissedAt: null, OR: [{ groupKind: 'updates', createdAt: { lt: cutoff } }, { doneAt: { lt: cutoff } }] },
+    });
+
+    // Course ended: an ACTIVE course whose end date has passed (it shows Completed the day after, as everywhere).
+    const courses = await p.course.findMany({ where: { patientProfileId: pid, status: 'ACTIVE' }, include: { schedules: { orderBy: { version: 'desc' }, take: 1 } } });
+    for (const c of courses) {
+      const v = c.schedules[0];
+      if (!v || v.asNeeded || !v.endDate) continue;
+      if (effectiveStatus('ACTIVE', [factsOf(v)], now) !== 'COMPLETED') continue;
+      const endDate = dateToIso(v.endDate);
+      await createItem(p, { patientProfileId: pid, type: 'course_ended', dedupeKey: `course_ended:${c.id}:${endDate}`, courseId: c.id, params: { endDate, timeZone: v.timeZone } });
+    }
+
+    // Record checking reminder due: the person set it, the time has come, and the record is not fully checked.
+    const due = await p.healthRecord.findMany({
+      where: { patientProfileId: pid, deletedAt: null, checkReminderAt: { lte: now }, verificationStatus: { not: 'verified' } },
+      select: { id: true, checkReminderAt: true, documentType: true },
+    });
+    for (const r of due) {
+      await createItem(p, {
+        patientProfileId: pid,
+        type: 'record_check_reminder',
+        dedupeKey: `record_check_reminder:${r.id}:${r.checkReminderAt!.getTime()}`,
+        recordId: r.id,
+        params: { at: r.checkReminderAt!.toISOString(), ...(r.documentType ? { documentType: r.documentType } : {}) },
+      });
+    }
+
+    await this.completeFinished(userId, pid, now);
+  }
+
+  /** Done automatically: an item whose task was done anywhere moves to Done (D11). */
+  private async completeFinished(userId: string, pid: string, now: Date): Promise<void> {
+    const p = this.prisma;
+    const open = await p.notification.findMany({ where: { patientProfileId: pid, doneAt: null, dismissedAt: null } });
+    if (open.length === 0) return;
+    const byReason = new Map<DoneReason, string[]>();
+    const mark = (id: string, reason: DoneReason) => byReason.set(reason, [...(byReason.get(reason) ?? []), id]);
+
+    const recordIds = [...new Set(open.map((n) => n.recordId).filter((x): x is string => !!x))];
+    const records = recordIds.length ? await p.healthRecord.findMany({ where: { id: { in: recordIds }, patientProfileId: pid }, select: { id: true, savedAt: true, verificationStatus: true, checkReminderAt: true } }) : [];
+    const recMap = new Map(records.map((r) => [r.id, r]));
+    const readingIds = open.map((n) => str((n.params as Prisma.JsonObject).readingId)).filter((x): x is string => !!x);
+    const readings = readingIds.length ? await p.recordReading.findMany({ where: { id: { in: readingIds }, patientProfileId: pid }, select: { id: true, supersededAt: true } }) : [];
+    const supersededReading = new Set(readings.filter((r) => r.supersededAt).map((r) => r.id));
+    const courseIds = [...new Set(open.map((n) => n.courseId).filter((x): x is string => !!x))];
+    const courses = courseIds.length ? await p.course.findMany({ where: { id: { in: courseIds }, patientProfileId: pid }, include: { schedules: { orderBy: { version: 'desc' }, take: 1 } } }) : [];
+    const courseMap = new Map(courses.map((c) => [c.id, c]));
+    const deviceIds = [...new Set(open.map((n) => n.deviceId).filter((x): x is string => !!x))];
+    const devices = deviceIds.length ? await p.device.findMany({ where: { id: { in: deviceIds }, userId }, select: { id: true, revokedAt: true } }) : [];
+    const deviceMap = new Map(devices.map((d) => [d.id, d]));
+    const user = open.some((n) => n.type === 'recovery_code_used') ? await p.user.findUnique({ where: { id: userId }, select: { recoveryCodeUsedAt: true } }) : null;
+
+    for (const n of open) {
+      const params = n.params as Prisma.JsonObject;
+      const rec = n.recordId ? recMap.get(n.recordId) : undefined;
+      const readingId = str(params.readingId);
+      switch (n.type as ItemType) {
+        case 'record_ready':
+        case 'reading_failed':
+          if (rec && (rec.savedAt || rec.verificationStatus === 'verified')) mark(n.id, 'record_checked');
+          else if (readingId && supersededReading.has(readingId)) mark(n.id, 'read_again');
+          break;
+        case 'record_check_reminder':
+          if (rec?.verificationStatus === 'verified') mark(n.id, 'record_checked');
+          else if (rec && rec.checkReminderAt?.toISOString() !== str(params.at)) mark(n.id, 'reminder_removed');
+          break;
+        case 'course_ended': {
+          const c = n.courseId ? courseMap.get(n.courseId) : undefined;
+          const v = c?.schedules[0];
+          if (!c || !v) break;
+          if (c.status === 'COMPLETED') mark(n.id, 'course_finished');
+          else if (c.status === 'DISCONTINUED') mark(n.id, 'course_stopped');
+          else if (c.status === 'ACTIVE' && effectiveStatus('ACTIVE', [factsOf(v)], now) === 'ACTIVE') mark(n.id, 'course_extended');
+          break;
+        }
+        case 'new_phone':
+          if (n.deviceId && deviceMap.get(n.deviceId)?.revokedAt) mark(n.id, 'phone_reviewed');
+          break;
+        case 'recovery_code_used':
+          if (user && user.recoveryCodeUsedAt === null) mark(n.id, 'code_renewed');
+          break;
+        default:
+          break;
+      }
+    }
+    for (const [reason, ids] of byReason) {
+      await p.notification.updateMany({ where: { id: { in: ids }, patientProfileId: pid, doneAt: null }, data: { doneAt: now, doneReason: reason } });
+    }
+  }
+
+  private async views(pid: string, rows: Notification[], now: Date): Promise<NotificationView[]> {
+    const p = this.prisma;
+    const recordIds = [...new Set(rows.map((n) => n.recordId).filter((x): x is string => !!x))];
+    const records = recordIds.length ? await p.healthRecord.findMany({ where: { id: { in: recordIds }, patientProfileId: pid }, select: { id: true, title: true, createdAt: true, documentDate: true, documentType: true, deletedAt: true } }) : [];
+    const recMap = new Map(records.map((r) => [r.id, r]));
+    const deviceIds = [...new Set(rows.map((n) => n.deviceId).filter((x): x is string => !!x))];
+    const devices = deviceIds.length ? await p.device.findMany({ where: { id: { in: deviceIds } }, select: { id: true, name: true, model: true } }) : [];
+    const devMap = new Map(devices.map((d) => [d.id, d]));
+    const today = localDate(now, 'Asia/Kolkata');
+    const out: NotificationView[] = [];
+    for (const n of rows) {
+      const rec = n.recordId ? recMap.get(n.recordId) : undefined;
+      // A deleted record's items are hidden; Undo or restore brings them back.
+      if (n.recordId && (!rec || rec.deletedAt)) continue;
+      const ctx: RenderCtx = { record: rec ?? null, device: n.deviceId ? (devMap.get(n.deviceId) ?? null) : null, today };
+      const type = n.type as ItemType;
+      const { title, detail } = renderItem(type, n.params as Prisma.JsonObject, ctx);
+      const done = n.doneAt !== null;
+      out.push({
+        id: n.id,
+        type,
+        group: GROUP_OF[type] === 'attention' && !done ? 'attention' : 'updates',
+        title,
+        detail,
+        createdAt: n.createdAt.toISOString(),
+        read: n.readAt !== null,
+        readAt: n.readAt ? n.readAt.toISOString() : null,
+        done,
+        doneAt: n.doneAt ? n.doneAt.toISOString() : null,
+        doneLabel: done ? doneLabel(n.doneReason) : null,
+        dismissed: n.dismissedAt !== null,
+        opens: opensOf(type),
+        actions: done ? [] : actionsOf(type),
+        recordId: n.recordId,
+        courseId: n.courseId,
+        deviceId: n.deviceId,
+      });
+    }
+    return out;
+  }
+
+  private async load(pid: string, id: string): Promise<Notification> {
+    const row = await this.prisma.notification.findFirst({ where: { id, patientProfileId: pid } });
+    if (!row) throw notFound();
+    return row;
+  }
+  private async view(pid: string, row: Notification): Promise<NotificationView> {
+    const [v] = await this.views(pid, [row], this.clock());
+    if (!v) throw notFound();
+    return v;
+  }
+
+  // ---------------------------------------------------------------- actions on items
+
+  async markRead(pid: string, id: string): Promise<NotificationView> {
+    const row = await this.load(pid, id);
+    const next = row.readAt ? row : await this.prisma.notification.update({ where: { id }, data: { readAt: this.clock() } });
+    return this.view(pid, next);
+  }
+
+  /** Clears the unread dots only. It never completes or dismisses an Attention item, so the count stays. */
+  async readAll(userId: string, pid: string): Promise<{ marked: number }> {
+    const now = this.clock();
+    const marked = await runTransaction(this.prisma, async (tx) => {
+      const r = await tx.notification.updateMany({ where: { patientProfileId: pid, readAt: null, dismissedAt: null }, data: { readAt: now } });
+      await recordNotificationAudit(tx, { userId, kind: 'NOTIFICATIONS_READ_ALL' });
+      return r.count;
+    });
+    return { marked };
+  }
+
+  async dismiss(userId: string, pid: string, id: string): Promise<NotificationView> {
+    const row = await this.load(pid, id);
+    const next = row.dismissedAt ? row : await runTransaction(this.prisma, async (tx) => {
+      const u = await tx.notification.update({ where: { id }, data: { dismissedAt: this.clock(), readAt: row.readAt ?? this.clock() } });
+      await recordNotificationAudit(tx, { userId, kind: 'NOTIFICATION_DISMISSED', resourceId: id });
+      return u;
+    });
+    return this.view(pid, next);
+  }
+
+  async undoDismiss(userId: string, pid: string, id: string): Promise<NotificationView> {
+    const row = await this.load(pid, id);
+    const next = !row.dismissedAt ? row : await runTransaction(this.prisma, async (tx) => {
+      const u = await tx.notification.update({ where: { id }, data: { dismissedAt: null } });
+      await recordNotificationAudit(tx, { userId, kind: 'NOTIFICATION_DISMISS_UNDONE', resourceId: id });
+      return u;
+    });
+    return this.view(pid, next);
+  }
+
+  /** "This Was Me" on a new-phone item: Done. Changes nothing else. */
+  async thisWasMe(userId: string, pid: string, id: string): Promise<NotificationView> {
+    const row = await this.load(pid, id);
+    if (row.type !== 'new_phone') throw new NotificationError(409, 'ACTION_NOT_AVAILABLE', 'This item has no such answer');
+    if (row.doneAt) return this.view(pid, row);
+    const now = this.clock();
+    const next = await runTransaction(this.prisma, async (tx) => {
+      const u = await tx.notification.update({ where: { id }, data: { doneAt: now, doneReason: 'this_was_me', readAt: row.readAt ?? now } });
+      await recordNotificationAudit(tx, { userId, kind: 'NOTIFICATION_THIS_WAS_ME', resourceId: id });
+      return u;
+    });
+    return this.view(pid, next);
+  }
+
+  /** "I've Finished" on a course-ended item: the course is confirmed finished by the existing complete rule, the item is Done. */
+  async finishCourse(medicines: MedicineService, userId: string, pid: string, id: string): Promise<NotificationView> {
+    let row = await this.load(pid, id);
+    if (row.type !== 'course_ended' || !row.courseId) throw new NotificationError(409, 'ACTION_NOT_AVAILABLE', 'This item has no such answer');
+    await this.completeFinished(userId, pid, this.clock());
+    row = await this.load(pid, id);
+    if (row.doneAt) return this.view(pid, row);
+    await medicines.confirmFinished(userId, pid, row.courseId!);
+    const now = this.clock();
+    const next = await runTransaction(this.prisma, async (tx) => {
+      const u = await tx.notification.update({ where: { id }, data: { doneAt: now, doneReason: 'course_finished', readAt: row.readAt ?? now } });
+      await recordNotificationAudit(tx, { userId, kind: 'NOTIFICATION_COURSE_FINISHED', resourceId: id });
+      return u;
+    });
+    return this.view(pid, next);
+  }
+
+  // ---------------------------------------------------------------- record checking reminder (D13)
+
+  async setCheckReminder(userId: string, pid: string, recordId: string, at: Date) {
+    const now = this.clock();
+    if (at.getTime() < now.getTime() - SKEW_MS) throw new NotificationError(400, 'VALIDATION_ERROR', 'Invalid request', [{ path: 'at', message: 'The reminder time cannot be in the past' }]);
+    if (at.getTime() > now.getTime() + MAX_REMINDER_AHEAD_MS) throw new NotificationError(400, 'VALIDATION_ERROR', 'Invalid request', [{ path: 'at', message: 'The reminder time is too far ahead' }]);
+    const record = await this.prisma.healthRecord.findFirst({ where: { id: recordId, patientProfileId: pid, deletedAt: null }, select: { id: true, verificationStatus: true } });
+    if (!record) throw notFound('Record');
+    if (record.verificationStatus === 'verified') throw new NotificationError(409, 'RECORD_ALREADY_CHECKED', 'This record is already fully checked');
+    await runTransaction(this.prisma, async (tx) => {
+      await tx.healthRecord.update({ where: { id: recordId }, data: { checkReminderAt: at } });
+      await recordNotificationAudit(tx, { userId, kind: 'RECORD_CHECK_REMINDER_SET', resourceId: recordId });
+    });
+    return { recordId, checkReminderAt: at.toISOString() };
+  }
+
+  async clearCheckReminder(userId: string, pid: string, recordId: string) {
+    const record = await this.prisma.healthRecord.findFirst({ where: { id: recordId, patientProfileId: pid, deletedAt: null }, select: { id: true, checkReminderAt: true } });
+    if (!record) throw notFound('Record');
+    if (record.checkReminderAt) {
+      await runTransaction(this.prisma, async (tx) => {
+        await tx.healthRecord.update({ where: { id: recordId }, data: { checkReminderAt: null } });
+        await recordNotificationAudit(tx, { userId, kind: 'RECORD_CHECK_REMINDER_CLEARED', resourceId: recordId });
+      });
+    }
+    return { recordId, checkReminderAt: null };
+  }
+
+  // ---------------------------------------------------------------- this phone: push token, reminders (D7, D9)
+
+  async registerPushToken(userId: string, deviceId: string, token: string, platform: string | null): Promise<void> {
+    await runTransaction(this.prisma, async (tx) => {
+      // A token belongs to one phone: if it was registered by an earlier sign-in, that registration goes.
+      await tx.devicePushToken.deleteMany({ where: { token, deviceId: { not: deviceId } } });
+      await tx.devicePushToken.upsert({ where: { deviceId }, create: { deviceId, userId, token, platform }, update: { userId, token, platform } });
+      await recordNotificationAudit(tx, { userId, kind: 'PUSH_TOKEN_REGISTERED', resourceId: deviceId });
+    });
+  }
+
+  async removePushToken(userId: string, deviceId: string): Promise<void> {
+    await runTransaction(this.prisma, async (tx) => {
+      const r = await tx.devicePushToken.deleteMany({ where: { deviceId, userId } });
+      if (r.count > 0) await recordNotificationAudit(tx, { userId, kind: 'PUSH_TOKEN_REMOVED', resourceId: deviceId });
+    });
+  }
+
+  async reminders(userId: string, deviceId: string): Promise<RemindersState> {
+    const devices = await this.prisma.device.findMany({ where: { userId, revokedAt: null }, orderBy: { createdAt: 'asc' }, select: { id: true, name: true, model: true, remindersEnabled: true } });
+    const me = devices.find((d) => d.id === deviceId);
+    if (!me) throw notFound('Device');
+    const ringing = me.remindersEnabled ? me : devices.find((d) => d.remindersEnabled);
+    return {
+      remindersEnabled: me.remindersEnabled,
+      phonesSignedIn: devices.length,
+      ringsOn: ringing ? { id: ringing.id, name: ringing.name, model: ringing.model, current: ringing.id === deviceId } : null,
+    };
+  }
+
+  /**
+   * `enabled` sets this phone. `useDefault` is the D7 rule, for the moment a reminder is first turned on here: this
+   * phone gets reminders only if no other signed-in phone already has them. One at a time per account.
+   */
+  async setReminders(userId: string, deviceId: string, input: { enabled: boolean } | { useDefault: true }): Promise<RemindersState & { claimed?: boolean }> {
+    let claimed: boolean | undefined;
+    await runTransaction(this.prisma, async (tx) => {
+      await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId}::uuid FOR UPDATE`;
+      const devices = await tx.device.findMany({ where: { userId, revokedAt: null }, select: { id: true, remindersEnabled: true } });
+      const me = devices.find((d) => d.id === deviceId);
+      if (!me) throw notFound('Device');
+      let value: boolean;
+      if ('enabled' in input) value = input.enabled;
+      else {
+        value = me.remindersEnabled || !devices.some((d) => d.id !== deviceId && d.remindersEnabled);
+        claimed = value;
+      }
+      if (value !== me.remindersEnabled) {
+        await tx.device.update({ where: { id: deviceId }, data: { remindersEnabled: value } });
+        await recordNotificationAudit(tx, { userId, kind: 'DEVICE_REMINDERS_CHANGED', resourceId: deviceId });
+      }
+    });
+    return { ...(await this.reminders(userId, deviceId)), ...(claimed !== undefined ? { claimed } : {}) };
+  }
+
+  // ---------------------------------------------------------------- account events (from sign-in and recovery)
+
+  /** Never throws: an alert that cannot be made must not stop a sign-in. Logs a fixed line only. */
+  async onAccountEvent(event: AccountEvent): Promise<void> {
+    try {
+      await this.handle(event);
+    } catch {
+      console.error(JSON.stringify({ level: 'warn', event: 'notification_event_failed', type: event.type }));
+    }
+  }
+
+  private async handle(event: AccountEvent): Promise<void> {
+    const p = this.prisma;
+    if (event.type === 'device_revoked') {
+      await p.devicePushToken.deleteMany({ where: { deviceId: event.deviceId, userId: event.userId } });
+      return;
+    }
+    if (event.type === 'other_devices_revoked') {
+      await p.devicePushToken.deleteMany({ where: { userId: event.userId, deviceId: { not: event.currentDeviceId } } });
+      return;
+    }
+    const pid = event.patientProfileId;
+    if (event.type === 'new_phone') {
+      await runAsPatient(pid, () => createItem(p, { patientProfileId: pid, type: 'new_phone', dedupeKey: `new_phone:${event.deviceId}`, deviceId: event.deviceId }));
+      await this.pushNewPhone(event.userId, event.deviceId);
+      return;
+    }
+    await runAsPatient(pid, () => createItem(p, { patientProfileId: pid, type: event.type, dedupeKey: `${event.type}:${event.at.getTime()}` }));
+  }
+
+  /** The generic alert to the account's other phones. Never any health data, never the new phone's name. */
+  private async pushNewPhone(userId: string, newDeviceId: string): Promise<void> {
+    if (!this.push.enabled) return;
+    const tokens = await this.prisma.devicePushToken.findMany({ where: { userId, deviceId: { not: newDeviceId }, device: { revokedAt: null } }, select: { token: true } });
+    if (tokens.length === 0) return;
+    const outcome = await this.push.send(
+      tokens.map((t) => ({ to: t.token, title: 'Signed in on a new phone', body: "If this wasn't you, open Ayoreni to sign it out.", data: { type: 'new_phone' }, channelId: 'account_security' })),
+    );
+    if (outcome.invalidTokens.length > 0) await this.prisma.devicePushToken.deleteMany({ where: { token: { in: outcome.invalidTokens } } });
+  }
+}
+
+const str = (v: unknown): string | null => (typeof v === 'string' && v ? v : null);
+
+function factsOf(v: { id: string; version: number; timesOfDay: string[]; daysOfWeek: number[]; startDate: Date; endDate: Date | null; asNeeded: boolean; timeZone: string; effectiveFrom: Date | null; effectiveUntil: Date | null }): VersionFacts {
+  return {
+    id: v.id, version: v.version, timesOfDay: v.timesOfDay, daysOfWeek: v.daysOfWeek, startDate: dateToIso(v.startDate),
+    endDate: v.endDate ? dateToIso(v.endDate) : null, asNeeded: v.asNeeded, timeZone: v.timeZone, effectiveFrom: v.effectiveFrom, effectiveUntil: v.effectiveUntil,
+  };
+}
