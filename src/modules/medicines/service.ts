@@ -54,6 +54,14 @@ export interface DetailsInput {
   notes?: string | null;
 }
 
+/** The extra details M03 may send with a course (Additional details). Each is as the person gave it, or missing. */
+export interface CourseExtras {
+  takenFor?: string | null;
+  suggestedBy?: 'MYSELF' | 'DOCTOR' | 'PHARMACIST' | 'FAMILY_FRIEND' | null;
+  route?: string | null;
+  systemOfMedicine?: string | null;
+}
+
 /** Either as-needed, or explicit times. There is no default time and no default length (B1, D5). */
 export interface ScheduleInput {
   asNeeded: boolean;
@@ -178,7 +186,7 @@ export class MedicineService {
     return effectiveStatus(course.status as CourseStatus, course.schedules.map(toFacts), now);
   }
 
-  private view(course: CourseWithVersions, now: Date, allergens: readonly AllergyFacts[], stats?: { takenCount: number; lastTakenAt: Date | null }) {
+  private view(course: CourseWithVersions, now: Date, allergens: readonly AllergyFacts[], stats?: { takenCount: number; lastTakenAt: Date | null }, recordedRange: RecordedRange | null = null) {
     const versions = course.schedules.map(toFacts);
     const latest = latestVersion(versions);
     const reactionMatches = matchAllergies(course.nameAsWritten, allergens);
@@ -219,9 +227,28 @@ export class MedicineService {
       systemOfMedicine: course.systemOfMedicine,
       takenCount: stats?.takenCount ?? 0,
       lastTakenAt: iso(stats?.lastTakenAt ?? null),
+      /** For a RECORDED medicine only: the span the person gave (months or days) and whether any of it was approximate. Never guessed. */
+      recordedRange: course.source === 'RECORDED' ? recordedRange : null,
       createdAt: course.createdAt.toISOString(),
       updatedAt: course.updatedAt.toISOString(),
     };
+  }
+
+  /** The span the person gave for each recorded medicine, from its own entries (nothing is worked out beyond min and max). */
+  private async recordedRanges(pid: string, courseIds: string[]): Promise<Map<string, RecordedRange>> {
+    const out = new Map<string, RecordedRange>();
+    if (courseIds.length === 0) return out;
+    const entries = await this.prisma.intakeEntry.findMany({
+      where: { patientProfileId: pid, courseId: { in: courseIds }, status: 'taken' },
+      select: { courseId: true, precision: true, approximate: true, rangeFrom: true, rangeTo: true, occurredAt: true },
+    });
+    const byCourse = new Map<string, typeof entries>();
+    for (const e of entries) byCourse.set(e.courseId, [...(byCourse.get(e.courseId) ?? []), e]);
+    for (const [id, list] of byCourse) {
+      const range = recordedRangeOf(list);
+      if (range) out.set(id, range);
+    }
+    return out;
   }
 
   async listCourses(pid: string, opts: { tab: ListTab; kind?: CourseKind }) {
@@ -245,7 +272,8 @@ export class MedicineService {
       const latest = latestVersion(c.schedules.map(toFacts));
       return status === 'ACTIVE' && latest && !latest.asNeeded ? 'scheduled' : 'history';
     };
-    const rows = courses.map((c) => ({ course: c, tab: tabOf(c), view: this.view(c, now, allergens, statMap.get(c.id)) }));
+    const ranges = await this.recordedRanges(pid, courses.filter((c) => c.source === 'RECORDED').map((c) => c.id));
+    const rows = courses.map((c) => ({ course: c, tab: tabOf(c), view: this.view(c, now, allergens, statMap.get(c.id), ranges.get(c.id) ?? null) }));
     const counts = { scheduled: 0, paused: 0, history: 0 };
     for (const r of rows) counts[r.tab]++;
 
@@ -279,7 +307,7 @@ export class MedicineService {
     const day = localDate(now, timeZone);
     const todays = (await this.dosesForDay([course], now, timeZone, day)).doses;
     return {
-      ...this.view(course, now, allergens, { takenCount: stats._count._all, lastTakenAt: stats._max.occurredAt }),
+      ...this.view(course, now, allergens, { takenCount: stats._count._all, lastTakenAt: stats._max.occurredAt }, (await this.recordedRanges(pid, course.source === 'RECORDED' ? [id] : [])).get(id) ?? null),
       scheduleVersions: course.schedules.map((v) => ({
         ...scheduleView(toFacts(v)),
         effectiveFrom: iso(v.effectiveFrom),
@@ -451,10 +479,10 @@ export class MedicineService {
     };
   }
 
-  async createCourse(userId: string, pid: string, details: DetailsInput, schedule: ScheduleInput, previousCourseId?: string) {
+  async createCourse(userId: string, pid: string, details: DetailsInput, schedule: ScheduleInput, previousCourseId?: string, extras: CourseExtras = {}) {
     const now = this.clock();
     const s = this.normalizeSchedule(schedule, now, {});
-    const id = await runTransaction(this.prisma, (tx) => this.createCourseIn(tx, userId, pid, details, s, { previousCourseId }));
+    const id = await runTransaction(this.prisma, (tx) => this.createCourseIn(tx, userId, pid, details, s, { previousCourseId, ...extras }));
     return this.getCourse(pid, id, s.timeZone);
   }
 
@@ -468,7 +496,7 @@ export class MedicineService {
     pid: string,
     details: DetailsInput,
     s: NormalizedSchedule | null,
-    extra: { previousCourseId?: string; source?: 'ADDED_BY_YOU' | 'PRESCRIBED'; suggestedBy?: 'DOCTOR' | null; route?: string | null } = {},
+    extra: CourseExtras & { previousCourseId?: string; source?: 'ADDED_BY_YOU' | 'PRESCRIBED' } = {},
   ): Promise<string> {
     const course = await tx.course.create({
       data: {
@@ -485,8 +513,10 @@ export class MedicineService {
         notes: details.notes ?? null,
         status: s ? 'ACTIVE' : 'INACTIVE',
         source: extra.source ?? 'ADDED_BY_YOU',
+        takenFor: extra.takenFor ?? null,
         suggestedBy: extra.suggestedBy ?? null,
         route: extra.route ?? null,
+        systemOfMedicine: extra.systemOfMedicine ?? null,
         previousCourseId: extra.previousCourseId ?? null,
         ...(s ? { schedules: { create: this.versionDataFor(pid, 1, s, null) } } : {}),
       },
@@ -515,10 +545,18 @@ export class MedicineService {
   }
 
   /** Start a new course from a stopped or completed one (M02 section 6). The earlier course and its history stay. */
-  async startNewCourse(userId: string, pid: string, fromId: string, schedule: ScheduleInput, overrides: Partial<DetailsInput>) {
+  async startNewCourse(userId: string, pid: string, fromId: string, schedule: ScheduleInput, overrides: Partial<DetailsInput> & CourseExtras) {
     const old = await this.loadCourse(pid, fromId);
     const status = this.statusOf(old, this.clock());
     if (status !== 'DISCONTINUED' && status !== 'COMPLETED') throw conflict('COURSE_NOT_FINISHED', 'Only a stopped or completed course can be started again');
+    const { takenFor, suggestedBy, route, systemOfMedicine, ...detailOverrides } = overrides;
+    // The earlier course's extras carry over unless the person sends a new value (null clears one).
+    const extras: CourseExtras = {
+      takenFor: takenFor !== undefined ? takenFor : old.takenFor,
+      suggestedBy: suggestedBy !== undefined ? suggestedBy : (old.suggestedBy as CourseExtras['suggestedBy']),
+      route: route !== undefined ? route : old.route,
+      systemOfMedicine: systemOfMedicine !== undefined ? systemOfMedicine : old.systemOfMedicine,
+    };
     const details: DetailsInput = {
       kind: old.kind as CourseKind,
       nameAsWritten: old.nameAsWritten,
@@ -528,9 +566,9 @@ export class MedicineService {
       foodTiming: old.foodTiming as FoodTiming | null,
       instructions: old.instructions,
       notes: old.notes,
-      ...overrides,
+      ...detailOverrides,
     };
-    return this.createCourse(userId, pid, details, schedule, old.id);
+    return this.createCourse(userId, pid, details, schedule, old.id, extras);
   }
 
   /** The earlier values are kept in history (D7). Changing times or days is a schedule edit, not this. */
@@ -1003,6 +1041,33 @@ function scheduleView(v: VersionFacts) {
     endDate: v.endDate,
     timeZone: v.timeZone,
     remindersOn: v.remindersOn === true,
+  };
+}
+
+/** `from` and `to` are 'YYYY-MM-DD', or 'YYYY-MM' when every entry was a run of months. */
+export interface RecordedRange {
+  from: string;
+  to: string;
+  approximate: boolean;
+}
+
+export function recordedRangeOf(entries: ReadonlyArray<Pick<IntakeEntry, 'precision' | 'approximate' | 'rangeFrom' | 'rangeTo' | 'occurredAt'>>): RecordedRange | null {
+  if (entries.length === 0) return null;
+  // An exact entry has no range of its own: its day is the day it happened in the default zone.
+  const dayOf = (d: Date | null, e: { occurredAt: Date }) => (d ? dateToIso(d) : localDate(e.occurredAt, DEFAULT_TIME_ZONE));
+  let from = '';
+  let to = '';
+  for (const e of entries) {
+    const f = dayOf(e.rangeFrom, e);
+    const t = dayOf(e.rangeTo, e);
+    if (from === '' || f < from) from = f;
+    if (to === '' || t > to) to = t;
+  }
+  const monthsOnly = entries.every((e) => e.precision === 'period');
+  return {
+    from: monthsOnly ? from.slice(0, 7) : from,
+    to: monthsOnly ? to.slice(0, 7) : to,
+    approximate: entries.some((e) => e.approximate),
   };
 }
 
