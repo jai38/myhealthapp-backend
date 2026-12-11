@@ -189,7 +189,7 @@ describe('Phase 6: health profile and allergies (tasks 5 and 6)', () => {
   });
 
   describe('hard rules', () => {
-    it('no code outside the health-profile module reads allergies (hard rule 4: nothing warns from them)', () => {
+    it('no code outside the health-profile module reads allergies except through the one shared matcher (hard rule 4)', () => {
       // Reading allergy records means importing the module, or touching the allergy table or its store.
       const READS = /health-profile\/|\.allergy\b|prisma\.allergy|listActiveAllergies|HealthProfileStore|HealthProfileService|allergyStatus/;
       const root = path.resolve(__dirname, '../src');
@@ -203,11 +203,16 @@ describe('Phase 6: health profile and allergies (tasks 5 and 6)', () => {
       };
       walk(root);
       // app.ts only wires the module's router to /patient, behind the access guard.
-      // Plan v2 Phase 6 D10: the medicine engine reads the allergen words once, for the information-only
-      // "Reaction on record" flag. It never blocks, warns or changes anything (checked below).
-      expect(offenders.filter((f) => !f.startsWith('modules/health-profile/')).sort()).toEqual(['app.ts', 'modules/medicines/service.ts']);
-      const medicineReads = fs.readFileSync(path.join(root, 'modules/medicines/service.ts'), 'utf8').match(/prisma\.allergy\.\w+/g) ?? [];
-      expect(medicineReads).toEqual(['prisma.allergy.findMany']);
+      // Plan v2 Phase 6 D10 and Phase 7 D8: the medicine engine and reconcile read the allergen words only through the one
+      // shared matcher (health-profile/allergy-matcher.ts), for information-only flags. They never block or change anything
+      // of the allergy, and reconcile blocks only "Track" for a matching line (checked in test/reconcile.test.ts).
+      expect(offenders.filter((f) => !f.startsWith('modules/health-profile/')).sort()).toEqual(['app.ts', 'modules/medicines/service.ts', 'modules/reconcile/service.ts']);
+      // Neither of them touches the allergy table itself: one reader, in the matcher.
+      for (const f of ['modules/medicines/service.ts', 'modules/reconcile/service.ts']) {
+        expect(fs.readFileSync(path.join(root, f), 'utf8').match(/prisma\.allergy\.\w+|tx\.allergy\.\w+/g) ?? [], f).toEqual([]);
+      }
+      const matcher = fs.readFileSync(path.join(root, 'modules/health-profile/allergy-matcher.ts'), 'utf8').match(/db\.allergy\.\w+/g) ?? [];
+      expect(matcher).toEqual(['db.allergy.findMany']);
       const wiring = fs.readFileSync(path.join(root, 'app.ts'), 'utf8').split('\n').filter((l) => READS.test(l));
       expect(wiring.every((l) => /import|} from '|HealthProfileService\(|HealthProfileStore|healthProfileStore/.test(l))).toBe(true);
     });

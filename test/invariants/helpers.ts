@@ -13,7 +13,8 @@ import type { Express } from 'express';
 import { createApp } from '../../src/app.js';
 import { MemoryStorageProvider } from '../../src/modules/storage/storage-provider.js';
 import { MockReadingProvider } from '../../src/modules/ai-extraction/mock-provider.js';
-import { asPatient, createPatient, setAccessRevoked, type TestPatient } from '../support/db.js';
+import { getPrismaClient } from '../../src/modules/persistence/database.js';
+import { asPatient, createPatient, setAccessRevoked, sys, type TestPatient } from '../support/db.js';
 import { createConfirmedPrescription } from '../support/legacy-prescription.js';
 
 export const API = '/api/v1';
@@ -106,6 +107,8 @@ export interface PatientAResources {
   courseId: string;
   intakeId: string;
   allergyId: string;
+  /** A planned task (Phase 7) made from A's read record. */
+  taskId: string;
   implantId: string;
   recordId: string;
   recordPageId: string;
@@ -205,6 +208,12 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
   const firstItem = reading.body.data?.items?.[0];
   if (reading.status !== 200 || !firstItem) throw new Error(`reading not ready: ${reading.status}`);
 
+  const task = await sys(() =>
+    getPrismaClient().recordTask.create({
+      data: { patientProfileId: w.A.patientProfileId, recordId: readRecord.body.data.id, kind: 'test', title: 'Testmed HbA1c test', dedupeKey: 'test:testmed hba1c test' },
+    }),
+  );
+
   return {
     documentId,
     storageKey,
@@ -213,6 +222,7 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
     courseId: course.body.data.id,
     intakeId: intake.body.data.entry.id,
     allergyId: allergy.body.data.id,
+    taskId: task.id,
     implantId: implant.body.data.id,
     recordId: record.body.data.id,
     recordPageId: record.body.data.pages[0].id,

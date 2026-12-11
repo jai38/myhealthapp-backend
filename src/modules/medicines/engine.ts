@@ -33,6 +33,8 @@ export interface VersionFacts {
   timeZone: string;
   effectiveFrom: Date | null;
   effectiveUntil: Date | null;
+  /** The person's reminder switch for this version (stored only; delivery is Phase 8). */
+  remindersOn?: boolean;
 }
 
 export interface Slot {

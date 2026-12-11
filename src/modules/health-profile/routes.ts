@@ -16,31 +16,59 @@ const ProfileSchema = z
   })
   .strict();
 
+const severity = z.enum(['MILD', 'MODERATE', 'SEVERE', 'NOT_SURE']);
+const reactionFields = {
+  whatHappened: z.string().trim().max(200).nullable().optional(),
+  severity: severity.nullable().optional(),
+  when: z
+    .object({ year: z.number().int().min(1900).max(2200).nullable().optional(), month: z.number().int().min(1).max(12).nullable().optional() })
+    .strict()
+    .refine((w) => w.month == null || w.year != null, 'A month needs a year')
+    .nullable()
+    .optional(),
+  whatWasDone: z.enum(['STOPPED_IT', 'TREATED_BY_DOCTOR', 'HOSPITAL_VISIT', 'NOTHING', 'OTHER']).nullable().optional(),
+  whatWasDoneNote: z.string().trim().max(200).nullable().optional(),
+};
+const hasContent = (r: { whatHappened?: string | null; severity?: unknown; when?: unknown; whatWasDone?: unknown }) =>
+  Boolean(r.whatHappened) || r.severity != null || r.when != null || r.whatWasDone != null;
+const NewReactionSchema = z.object(reactionFields).strict().refine(hasContent, 'Say what happened, how bad, when or what was done');
+const EditReactionSchema = z.object(reactionFields).strict().refine((r) => Object.keys(r).length > 0, 'Nothing to change');
+
 const allergyFields = {
   allergenAsTyped: z.string().trim().min(1).max(100),
   matchedName: z.string().max(100).nullable().optional(),
   category: z.enum(['MEDICINE', 'FOOD', 'ENVIRONMENT']).nullable().optional(),
   reaction: z.string().max(200).nullable().optional(),
-  severity: z.enum(['MILD', 'MODERATE', 'SEVERE', 'NOT_SURE']).nullable().optional(),
+  severity: severity.nullable().optional(),
+  kind: z.enum(['ALLERGY', 'SIDE_EFFECT', 'NOT_SURE']).optional(),
+  certainty: z.enum(['SUSPECTED', 'CONFIRMED']).optional(),
+  notes: z.string().max(1000).nullable().optional(),
 };
-const NewAllergySchema = z.object(allergyFields).strict();
+const NewAllergySchema = z
+  .object({
+    ...allergyFields,
+    reactions: z.array(z.object(reactionFields).strict().refine(hasContent, 'Say what happened, how bad, when or what was done')).max(20).optional(),
+    sourceRecordId: z.string().uuid().optional(),
+    mergeIntoExisting: z.boolean().optional(),
+  })
+  .strict();
 const EditAllergySchema = z.object({ ...allergyFields, allergenAsTyped: allergyFields.allergenAsTyped.optional() }).strict();
-
+const RemoveSchema = z.object({ reason: z.enum(['ADDED_BY_MISTAKE', 'RULED_OUT', 'OTHER']).optional() }).strict();
 
 function invalid(res: Response, error: z.ZodError): void {
   res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid request', fields: fieldErrors(error) } });
 }
 
-function send(res: Response, result: { ok: false; status: number; code: string; message: string; fields?: unknown[] }): void {
-  res.status(result.status).json({ error: { code: result.code, message: result.message, ...(result.fields ? { fields: result.fields } : {}) } });
+function send(res: Response, result: { ok: false; status: number; code: string; message: string; fields?: unknown[]; details?: unknown }): void {
+  res.status(result.status).json({ error: { code: result.code, message: result.message, ...(result.fields ? { fields: result.fields } : {}), ...(result.details !== undefined ? { details: result.details } : {}) } });
 }
 
 /**
  * Mounted at /patient behind the access guard: the patient is always the token's, never a client id.
  */
-export function createHealthProfileRouter(service: HealthProfileService): Router {
+export function createHealthProfileRouter(service: HealthProfileService, courseNames: (pid: string) => Promise<Array<{ courseId: string; nameAsWritten: string; status: string }>> = async () => []): Router {
   const router = Router();
-  requireUuidParams(router, ['id'], { code: 'NOT_FOUND', message: 'Allergy not found' });
+  requireUuidParams(router, ['id', 'reactionId'], { code: 'NOT_FOUND', message: 'Allergy not found' });
   const ids = (req: Request) => ({ userId: req.authContext!.userId, pid: req.authContext!.patientProfileId });
 
   router.get('/health-profile', async (req: Request, res: Response, next: NextFunction) => {
@@ -70,13 +98,32 @@ export function createHealthProfileRouter(service: HealthProfileService): Router
     res.status(200).json({ data: { suggestions: service.suggestions(q) } });
   });
 
+  router.get('/allergies/removed', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      res.status(200).json({ data: await service.listRemoved(ids(req).pid) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.post('/allergies', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const parsed = NewAllergySchema.safeParse(req.body);
       if (!parsed.success) return invalid(res, parsed.error);
       const result = await service.addAllergy(ids(req).userId, ids(req).pid, parsed.data);
       if (!result.ok) return send(res, result);
-      res.status(201).json({ data: result.value });
+      // Added to an entry that was already listed: 200, the entry with its new reaction.
+      res.status(result.created === false ? 200 : 201).json({ data: result.value });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/allergies/:id', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const result = await service.getAllergy(ids(req).pid, String(req.params.id ?? ''), courseNames);
+      if (!result.ok) return send(res, result);
+      res.status(200).json({ data: result.value });
     } catch (err) {
       next(err);
     }
@@ -98,12 +145,59 @@ export function createHealthProfileRouter(service: HealthProfileService): Router
   router.delete('/allergies/:id', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const id = String(req.params.id ?? '');
+      const parsed = RemoveSchema.safeParse(req.body ?? {});
+      if (!parsed.success) return invalid(res, parsed.error);
       // Another patient's allergy, or one already removed, is "not found" (rule 4).
-      if (!(await service.removeAllergy(ids(req).userId, ids(req).pid, id))) {
+      if (!(await service.removeAllergy(ids(req).userId, ids(req).pid, id, parsed.data.reason ?? null))) {
         res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Allergy not found' } });
         return;
       }
       res.status(204).end();
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/allergies/:id/restore', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      if (req.body && Object.keys(req.body).length > 0) return invalid(res, new z.ZodError([{ code: 'custom', path: [], message: 'No fields are accepted' }]));
+      const result = await service.restoreAllergy(ids(req).userId, ids(req).pid, String(req.params.id ?? ''));
+      if (!result.ok) return send(res, result);
+      res.status(200).json({ data: result.value });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/allergies/:id/reactions', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = NewReactionSchema.safeParse(req.body);
+      if (!parsed.success) return invalid(res, parsed.error);
+      const result = await service.addReaction(ids(req).userId, ids(req).pid, String(req.params.id ?? ''), parsed.data);
+      if (!result.ok) return send(res, result);
+      res.status(201).json({ data: result.value });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch('/allergies/:id/reactions/:reactionId', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = EditReactionSchema.safeParse(req.body);
+      if (!parsed.success) return invalid(res, parsed.error);
+      const result = await service.editReaction(ids(req).userId, ids(req).pid, String(req.params.id ?? ''), String(req.params.reactionId ?? ''), parsed.data);
+      if (!result.ok) return send(res, result);
+      res.status(200).json({ data: result.value });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.delete('/allergies/:id/reactions/:reactionId', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const result = await service.deleteReaction(ids(req).userId, ids(req).pid, String(req.params.id ?? ''), String(req.params.reactionId ?? ''));
+      if (!result.ok) return send(res, result);
+      res.status(200).json({ data: result.value });
     } catch (err) {
       next(err);
     }

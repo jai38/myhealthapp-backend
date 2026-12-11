@@ -13,7 +13,7 @@ const TIME = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Time must be HH:mm, 
 /** A scheduled time may be "24:00": midnight at the end of the day (every few hours, until 12 AM). */
 const SLOT_TIME = z.union([TIME, z.literal('24:00')]);
 const MONTH = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Month must be YYYY-MM');
-const DATE = z.string().refine(isRealDate, 'Date must be a real date, YYYY-MM-DD');
+export const DATE = z.string().refine(isRealDate, 'Date must be a real date, YYYY-MM-DD');
 const ZONE = z.string().max(64).refine(isValidTimeZone, 'Not a known time zone');
 const SKIP_REASON = z.enum(['FELT_UNWELL', 'DOCTOR_ADVISED', 'RAN_OUT', 'SIDE_EFFECTS', 'OTHER']);
 
@@ -32,7 +32,7 @@ const detailFields = {
  * B1 and D5: nothing invents times. Either the person marks the medicine as needed, or they give the times.
  * There is no default 08:00 or 20:00 and no default length: no end date means "until stopped".
  */
-const ScheduleSchema = z
+export const ScheduleSchema = z
   .object({
     asNeeded: z.boolean().optional().default(false),
     times: z.array(TIME).max(12).optional().default([]),
@@ -42,6 +42,8 @@ const ScheduleSchema = z
     startDate: DATE.optional(),
     endDate: DATE.nullable().optional(),
     timeZone: ZONE.optional(),
+    /** The reminder switch, stored on the version and off unless the person turns it on (Phase 7 D6). */
+    remindersOn: z.boolean().optional(),
   })
   .strict()
   .superRefine((v, ctx) => {

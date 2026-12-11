@@ -19,14 +19,15 @@ const TABLES = [
   'patient_profiles', 'documents', 'upload_intents', 'prescriptions', 'prescription_items',
   'timeline_events', 'courses', 'course_detail_history', 'schedule_versions', 'intake_entries', 'patient_access',
   'health_records', 'health_record_pages', 'record_readings', 'record_reading_items', 'record_reading_fields',
+  'allergies', 'allergy_reactions', 'record_tasks', 'reconcile_decisions', 'reconcile_requests',
 ];
 
 describe.skipIf(!ADMIN_URL)('row-level security on Postgres', () => {
   let admin: PrismaClient;
   let appBase: PrismaClient;
   let app: PrismaClient;
-  const A = { user: crypto.randomUUID(), patient: crypto.randomUUID(), med: crypto.randomUUID(), record: crypto.randomUUID(), reading: crypto.randomUUID(), item: crypto.randomUUID() };
-  const B = { user: crypto.randomUUID(), patient: crypto.randomUUID(), med: crypto.randomUUID(), record: crypto.randomUUID(), reading: crypto.randomUUID(), item: crypto.randomUUID() };
+  const A = { user: crypto.randomUUID(), patient: crypto.randomUUID(), med: crypto.randomUUID(), record: crypto.randomUUID(), reading: crypto.randomUUID(), item: crypto.randomUUID(), allergy: crypto.randomUUID(), reaction: crypto.randomUUID(), task: crypto.randomUUID(), decision: crypto.randomUUID(), request: crypto.randomUUID() };
+  const B = { user: crypto.randomUUID(), patient: crypto.randomUUID(), med: crypto.randomUUID(), record: crypto.randomUUID(), reading: crypto.randomUUID(), item: crypto.randomUUID(), allergy: crypto.randomUUID(), reaction: crypto.randomUUID(), task: crypto.randomUUID(), decision: crypto.randomUUID(), request: crypto.randomUUID() };
 
   beforeAll(async () => {
     admin = new PrismaClient({ datasourceUrl: ADMIN_URL });
@@ -45,6 +46,12 @@ describe.skipIf(!ADMIN_URL)('row-level security on Postgres', () => {
       await admin.healthRecord.create({ data: { id: p.record, patientProfileId: p.patient } });
       await admin.recordReading.create({ data: { id: p.reading, recordId: p.record, patientProfileId: p.patient, requestedByUserId: p.user } });
       await admin.recordReadingItem.create({ data: { id: p.item, readingId: p.reading, recordId: p.record, patientProfileId: p.patient, groupKey: 'details', kind: 'details', position: 0 } });
+      // Phase 7: allergy detail, tasks, decisions and the confirm requests.
+      await admin.allergy.create({ data: { id: p.allergy, patientProfileId: p.patient, allergenAsTyped: 'Testmed A' } });
+      await admin.allergyReaction.create({ data: { id: p.reaction, allergyId: p.allergy, patientProfileId: p.patient, whatHappened: 'Rash' } });
+      await admin.recordTask.create({ data: { id: p.task, patientProfileId: p.patient, recordId: p.record, kind: 'test', title: 'Testmed test', dedupeKey: `test:testmed test ${p.task}` } });
+      await admin.reconcileDecision.create({ data: { id: p.decision, patientProfileId: p.patient, recordId: p.record, itemId: p.item, decision: 'decide_later' } });
+      await admin.reconcileRequest.create({ data: { id: p.request, patientProfileId: p.patient, recordId: p.record, idempotencyKey: `key-${p.request}`, requestHash: 'h' } });
     }
 
     const url = new URL(ADMIN_URL!);
@@ -180,5 +187,33 @@ describe.skipIf(!ADMIN_URL)('row-level security on Postgres', () => {
   it('fails closed for records: a connection that sets nothing sees no health records or readings', async () => {
     expect(await appBase.$queryRawUnsafe(`SELECT id FROM health_records WHERE id IN ('${A.record}', '${B.record}')`)).toEqual([]);
     expect(await appBase.$queryRawUnsafe(`SELECT id FROM record_readings WHERE id IN ('${A.reading}', '${B.reading}')`)).toEqual([]);
+  });
+
+  // Phase 7: allergy detail, tasks, decisions and confirm requests are patient rows too.
+  it("allergies, reactions, tasks, decisions and confirm requests: scoped to A, none of B's are visible", async () => {
+    const ids = async <T extends { id: string }>(q: () => Promise<T[]>) => (await runAsPatient(A.patient, async () => await q())).map((r) => r.id);
+    expect(await ids(() => app.allergy.findMany({ where: { id: { in: [A.allergy, B.allergy] } } }))).toEqual([A.allergy]);
+    expect(await ids(() => app.allergyReaction.findMany({ where: { id: { in: [A.reaction, B.reaction] } } }))).toEqual([A.reaction]);
+    expect(await ids(() => app.recordTask.findMany({ where: { id: { in: [A.task, B.task] } } }))).toEqual([A.task]);
+    expect(await ids(() => app.reconcileDecision.findMany({ where: { id: { in: [A.decision, B.decision] } } }))).toEqual([A.decision]);
+    expect(await ids(() => app.reconcileRequest.findMany({ where: { id: { in: [A.request, B.request] } } }))).toEqual([A.request]);
+  });
+
+  it("can't write, change or delete another patient's allergy detail, task, decision or request while scoped to A", async () => {
+    await expect(runAsPatient(A.patient, async () =>
+      await app.recordTask.create({ data: { patientProfileId: B.patient, recordId: B.record, kind: 'test', title: 'x', dedupeKey: 'test:x' } }))).rejects.toThrow();
+    await expect(runAsPatient(A.patient, async () =>
+      await app.allergyReaction.create({ data: { allergyId: B.allergy, patientProfileId: B.patient, whatHappened: 'x' } }))).rejects.toThrow();
+    await expect(runAsPatient(A.patient, async () =>
+      await app.reconcileDecision.create({ data: { patientProfileId: B.patient, recordId: B.record, itemId: B.item, decision: 'track' } }))).rejects.toThrow();
+    expect((await runAsPatient(A.patient, async () => await app.recordTask.updateMany({ where: { id: B.task }, data: { status: 'cancelled' } }))).count).toBe(0);
+    expect((await runAsPatient(A.patient, async () => await app.allergy.updateMany({ where: { id: B.allergy }, data: { deletedAt: new Date() } }))).count).toBe(0);
+    expect((await runAsPatient(A.patient, async () => await app.reconcileRequest.deleteMany({ where: { id: B.request } }))).count).toBe(0);
+  });
+
+  it('fails closed for the Phase 7 tables: a connection that sets nothing sees none of their rows', async () => {
+    for (const t of ['allergies', 'allergy_reactions', 'record_tasks', 'reconcile_decisions', 'reconcile_requests']) {
+      expect(await appBase.$queryRawUnsafe(`SELECT id FROM ${t}`), t).toEqual([]);
+    }
   });
 });
