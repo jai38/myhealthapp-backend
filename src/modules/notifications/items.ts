@@ -1,0 +1,171 @@
+import { isDocumentType } from '../ai-extraction/document-types.js';
+
+/**
+ * Phase 8 D10, D11 (NB-01 section 3): the item types behind the bell, and the plain text each one shows.
+ * The text is written here from the type, the ids and a few plain parameters, so no item can name a medicine, a
+ * result, a diagnosis or a value: there is nothing here to take them from. A record's own title (which the person
+ * or Records chose) may appear, as in Records.
+ */
+export const ITEM_TYPES = [
+  'record_ready',
+  'record_check_reminder',
+  'reading_failed',
+  'reading_nothing_to_check',
+  'course_ended',
+  'new_phone',
+  'recovery_code_used',
+  'schedule_back',
+  'account_restored',
+  'phone_changed',
+] as const;
+export type ItemType = (typeof ITEM_TYPES)[number];
+export type GroupKind = 'attention' | 'updates';
+
+export const GROUP_OF: Record<ItemType, GroupKind> = {
+  record_ready: 'attention',
+  record_check_reminder: 'attention',
+  reading_failed: 'attention',
+  reading_nothing_to_check: 'updates',
+  course_ended: 'attention',
+  new_phone: 'attention',
+  recovery_code_used: 'attention',
+  schedule_back: 'attention',
+  account_restored: 'updates',
+  phone_changed: 'updates',
+};
+
+export type DoneReason =
+  | 'record_checked'
+  | 'read_again'
+  | 'reminder_removed'
+  | 'course_extended'
+  | 'course_finished'
+  | 'course_stopped'
+  | 'this_was_me'
+  | 'phone_reviewed'
+  | 'code_renewed';
+
+const DONE_LABEL: Record<DoneReason, string> = {
+  record_checked: 'Record checked',
+  read_again: 'Read again',
+  reminder_removed: 'Reminder removed',
+  course_extended: 'Course extended',
+  course_finished: 'Course finished',
+  course_stopped: 'Course stopped',
+  this_was_me: 'Phone confirmed',
+  phone_reviewed: 'Phones reviewed',
+  code_renewed: 'New recovery code made',
+};
+export const doneLabel = (reason: string | null): string | null => (reason && reason in DONE_LABEL ? DONE_LABEL[reason as DoneReason] : reason ? 'Done' : null);
+
+/** Where the app opens the item (NB-01 section 3, "Opens"). */
+export type Opens = 'record_review' | 'record_check' | 'upload_retry' | 'course' | 'signed_in_phones' | 'recovery_code' | 'medications_scheduled' | 'profile';
+const OPENS: Record<ItemType, Opens> = {
+  record_ready: 'record_review',
+  record_check_reminder: 'record_check',
+  reading_failed: 'upload_retry',
+  reading_nothing_to_check: 'record_check',
+  course_ended: 'course',
+  new_phone: 'signed_in_phones',
+  recovery_code_used: 'recovery_code',
+  schedule_back: 'medications_scheduled',
+  account_restored: 'profile',
+  phone_changed: 'profile',
+};
+export const opensOf = (type: ItemType): Opens => OPENS[type];
+
+/** The quick answers an item offers. "not_me" opens that phone's sign-out sheet in the app; the server does nothing for it. */
+export const actionsOf = (type: ItemType): string[] =>
+  type === 'new_phone' ? ['this_was_me', 'not_me'] : type === 'course_ended' ? ['extend', 'finished'] : [];
+
+const NOUN: Record<string, string> = {
+  prescription: 'prescription',
+  laboratory_report: 'lab report',
+  imaging_report: 'scan report',
+  consultation: 'consultation note',
+  hospitalization: 'hospital record',
+  vaccination: 'vaccination record',
+  medical_bill: 'bill',
+  genetic_report: 'genetic report',
+  other_document: 'document',
+};
+export const nounOf = (type: unknown): string => (isDocumentType(type) ? NOUN[type]! : 'document');
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+/** "7 Dec", the day in India time (the app is India-first), from an instant. */
+export function dayLabel(d: Date): string {
+  const ist = new Date(d.getTime() + 330 * 60 * 1000);
+  return `${ist.getUTCDate()} ${MONTHS[ist.getUTCMonth()]}`;
+}
+/** "7 Dec" from a YYYY-MM-DD date. */
+export function isoDayLabel(iso: string): string {
+  const [, m, d] = iso.split('-').map(Number);
+  return `${d} ${MONTHS[(m ?? 1) - 1]}`;
+}
+
+export interface RecordCtx {
+  title: string | null;
+  createdAt: Date;
+  documentDate: Date | null;
+  documentType: string | null;
+}
+export interface DeviceCtx {
+  name: string;
+  model: string | null;
+}
+export interface RenderCtx {
+  record?: RecordCtx | null;
+  device?: DeviceCtx | null;
+  /** The current day in India time, YYYY-MM-DD, for "today" and "yesterday". */
+  today: string;
+}
+
+type Params = Record<string, unknown>;
+const str = (v: unknown): string | null => (typeof v === 'string' && v ? v : null);
+const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
+export function renderItem(type: ItemType, params: Params, ctx: RenderCtx): { title: string; detail: string | null } {
+  const rec = ctx.record ?? null;
+  // The record's own title, only when the person or Records chose one (the default title is just the date).
+  const recTitle = rec?.title ?? null;
+  switch (type) {
+    case 'record_ready': {
+      const n = num(params.count);
+      const noun = nounOf(rec?.documentType ?? params.documentType);
+      const parts = [recTitle, rec ? dayLabel(rec.createdAt) : null, n !== null ? `${n} ${n === 1 ? 'item' : 'items'} to check` : null].filter(Boolean);
+      return { title: `Your ${noun} is ready to check`, detail: parts.join(' · ') || null };
+    }
+    case 'record_check_reminder': {
+      const noun = nounOf(rec?.documentType ?? params.documentType);
+      const date = rec ? dayLabel(rec.documentDate ?? rec.createdAt) : null;
+      return { title: `Finish checking your ${noun}`, detail: [recTitle, date].filter(Boolean).join(' · ') || null };
+    }
+    case 'reading_failed': {
+      const files = str(params.fileType) === 'PDF' ? 'File' : 'Photo';
+      const pages = num(params.pageCount);
+      const added = str(params.uploadedAt) ? dayLabel(new Date(String(params.uploadedAt))) : null;
+      const detail = [added ? `${files} added ${added}` : files, pages !== null ? `${pages} ${pages === 1 ? 'page' : 'pages'}` : null].filter(Boolean).join(' · ');
+      return { title: "We couldn't read your document", detail };
+    }
+    case 'reading_nothing_to_check':
+      return { title: `Your ${nounOf(rec?.documentType ?? params.documentType)} is saved`, detail: null };
+    case 'course_ended': {
+      const end = str(params.endDate);
+      const yesterday = end ? new Date(Date.parse(`${ctx.today}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10) : null;
+      const when = !end ? '' : end === ctx.today ? ' today' : end === yesterday ? ' yesterday' : ` on ${isoDayLabel(end)}`;
+      return { title: `A course ended${when}`, detail: 'Still taking it?' };
+    }
+    case 'new_phone': {
+      const label = ctx.device?.model ?? ctx.device?.name ?? str(params.deviceLabel);
+      return { title: label ? `Signed in on a new phone · ${label}` : 'Signed in on a new phone', detail: "If this wasn't you, sign it out" };
+    }
+    case 'recovery_code_used':
+      return { title: 'Your recovery code was used', detail: 'Make a new one' };
+    case 'schedule_back':
+      return { title: 'Your schedule is back', detail: 'Check your times' };
+    case 'account_restored':
+      return { title: 'Your account was restored', detail: null };
+    case 'phone_changed':
+      return { title: 'Phone number changed', detail: null };
+  }
+}

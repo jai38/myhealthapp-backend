@@ -44,6 +44,8 @@ export const ScheduleSchema = z
     timeZone: ZONE.optional(),
     /** The reminder switch, stored on the version and off unless the person turns it on (Phase 7 D6). */
     remindersOn: z.boolean().optional(),
+    /** Phase 8 D6: only for every few hours. */
+    everyHoursReminder: z.enum(['every_dose', 'first_dose']).optional(),
   })
   .strict()
   .superRefine((v, ctx) => {

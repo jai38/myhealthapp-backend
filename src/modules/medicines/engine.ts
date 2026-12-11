@@ -35,6 +35,8 @@ export interface VersionFacts {
   effectiveUntil: Date | null;
   /** The person's reminder switch for this version (stored only; delivery is Phase 8). */
   remindersOn?: boolean;
+  /** Phase 8 D6: every few hours, remind at every dose or only the first of the day. */
+  everyHoursReminder?: 'every_dose' | 'first_dose';
 }
 
 export interface Slot {

@@ -11,6 +11,7 @@ import { emptyDetailsItem, reparseReadingOutput, type ReadingOutput } from '../a
 import { typeDef, isDocumentType, type DocumentType } from '../ai-extraction/document-types.js';
 import { recordAudit } from './audit.js';
 import { computeVerification, documentDateOf } from './review-rules.js';
+import { notifyReadingFailed, notifyReadingRead } from '../notifications/events.js';
 import { itemsAsLike, sectionsOf, typeOrNull, type ReadingRow } from './reading-view.js';
 
 /**
@@ -217,6 +218,7 @@ export class ReadingService {
           if (failure || !output) {
             await tx.recordReading.update({ where: { id: reading.id }, data: { status: 'failed', failureCode: failure ?? 'INVALID_OUTPUT', completedAt: new Date() } });
             await recordAudit(tx, { userId: reading.requestedByUserId, kind: 'READING_FAILED', resourceId: record.id });
+            await notifyReadingFailed(tx, { patientProfileId: record.patientProfileId, recordId: record.id, readingId: reading.id });
             return true;
           }
 
@@ -243,6 +245,8 @@ export class ReadingService {
           }
           await recordAudit(tx, { userId: reading.requestedByUserId, kind: 'READ', resourceId: record.id });
           await syncRecord(tx, record.id);
+          const needsCheck = await tx.recordReadingItem.count({ where: { readingId: reading.id, state: 'needs_check' } });
+          await notifyReadingRead(tx, { patientProfileId: record.patientProfileId, recordId: record.id, readingId: reading.id, documentType: output.extractedType, needsCheck });
           return true;
         });
       } catch {
@@ -322,7 +326,10 @@ export class ReadingService {
                 where: { id: r.id, supersededAt: null, status: { in: ['queued', 'reading'] } },
                 data: { status: 'failed', failureCode: 'TIMEOUT', completedAt: new Date() },
               });
-              if (changed.count === 1) await recordAudit(tx, { userId: r.requestedByUserId, kind: 'READING_FAILED', resourceId: r.recordId });
+              if (changed.count === 1) {
+                await recordAudit(tx, { userId: r.requestedByUserId, kind: 'READING_FAILED', resourceId: r.recordId });
+                await notifyReadingFailed(tx, { patientProfileId: r.patientProfileId, recordId: r.recordId, readingId: r.id });
+              }
             }),
           );
         } else {
@@ -359,7 +366,8 @@ export async function syncRecord(tx: Tx, recordId: string): Promise<{ status: st
   }
   await tx.healthRecord.update({
     where: { id: recordId },
-    data: { verificationStatus: status, documentDate: documentDate ? new Date(`${documentDate}T00:00:00.000Z`) : null },
+    // A fully checked record needs no "finish checking" reminder (Phase 8 D13).
+    data: { verificationStatus: status, documentDate: documentDate ? new Date(`${documentDate}T00:00:00.000Z`) : null, ...(status === 'verified' ? { checkReminderAt: null } : {}) },
   });
   return { status, documentDate };
 }

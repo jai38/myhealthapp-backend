@@ -117,6 +117,8 @@ export interface PatientAResources {
   readItemId: string;
   /** A group key that exists on the prescription reading. */
   readGroup: string;
+  /** A feed item (Phase 8): a new-phone item for A. */
+  notificationId: string;
 }
 
 /** Builds a full set of resources owned by Patient A. */
@@ -214,6 +216,12 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
     }),
   );
 
+  const note = await sys(() =>
+    getPrismaClient().notification.create({
+      data: { patientProfileId: w.A.patientProfileId, type: 'recovery_code_used', groupKind: 'attention', dedupeKey: 'seed:recovery_code_used' },
+    }),
+  );
+
   return {
     documentId,
     storageKey,
@@ -229,5 +237,6 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
     readRecordId: readRecord.body.data.id,
     readItemId: firstItem.id,
     readGroup: 'details',
+    notificationId: note.id,
   };
 }

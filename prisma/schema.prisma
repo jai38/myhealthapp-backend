@@ -213,6 +213,7 @@ model PatientProfile {
   reconcileDecisions  ReconcileDecision[]
   reconcileRequests   ReconcileRequest[]
   recordTasks         RecordTask[]
+  notifications       Notification[]
 
   @@map("patient_profiles")
 }
@@ -384,6 +385,7 @@ model Course {
   schedules      ScheduleVersion[]
   intakes        IntakeEntry[]
   decisions      ReconcileDecision[]
+  notifications  Notification[]
 
   @@index([patientProfileId, status])
   @@map("courses")
@@ -439,6 +441,8 @@ model ScheduleVersion {
   effectiveUntil   DateTime? @map("effective_until")
   /// Phase 7 D6: the person's reminder switch, stored only (off unless they turn it on). Delivery is Phase 8.
   remindersOn      Boolean   @default(false) @map("reminders_on")
+  /// Phase 8 D6: for "every few hours", remind at every dose or only the first one of the day. every_dose | first_dose.
+  everyHoursReminder String  @default("every_dose") @map("every_hours_reminder")
   createdAt        DateTime  @default(now()) @map("created_at")
 
   course         Course         @relation(fields: [courseId], references: [id], onDelete: Cascade)
@@ -547,9 +551,13 @@ model Device {
   createdAt     DateTime  @default(now()) @map("created_at")
   lastSeenAt    DateTime  @default(now()) @map("last_seen_at")
   revokedAt     DateTime? @map("revoked_at")
+  /// Phase 8 D7: "Reminders on this phone". The first phone where a reminder is turned on gets it on; any other phone starts off.
+  remindersEnabled Boolean @default(false) @map("reminders_enabled")
 
   user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
   refreshTokens RefreshToken[]
+  pushTokens    DevicePushToken[]
+  notifications Notification[]
 
   @@index([userId])
   @@index([userId, installIdHmac])
@@ -806,6 +814,8 @@ model HealthRecord {
   deletedAt          DateTime? @map("deleted_at")
   /// Why the record is hidden, when that matters: "open_saved" is the only value, and only it can be restored.
   deletedReason      String?   @map("deleted_reason")
+  /// Phase 8 D13: the optional "finish checking" reminder, set by hand. Off (null) by default.
+  checkReminderAt    DateTime? @map("check_reminder_at")
 
   patientProfile  PatientProfile       @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
   previousVersion HealthRecord?        @relation("RecordVersions", fields: [previousVersionId], references: [id], onDelete: SetNull)
@@ -820,6 +830,7 @@ model HealthRecord {
   reconcileDecisions ReconcileDecision[]
   reconcileRequests  ReconcileRequest[]
   recordTasks        RecordTask[]
+  notifications      Notification[]
 
   @@index([patientProfileId, deletedAt, createdAt])
   @@map("health_records")
@@ -1018,4 +1029,57 @@ model RecordTask {
   @@index([patientProfileId, status])
   @@index([recordId])
   @@map("record_tasks")
+}
+
+/// Phase 8 D9: the Expo push token of one signed-in phone, used only for the generic account alerts (a new phone
+/// signed in). One per phone. The token is never returned by the API and never logged. No health data is ever sent.
+model DevicePushToken {
+  id        String   @id @default(uuid()) @db.Uuid
+  deviceId  String   @unique @map("device_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  token     String
+  platform  String?
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  device Device @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([token])
+  @@map("device_push_tokens")
+}
+
+/// Phase 8 D10, D11 (NB-01): one item behind the bell. Patient-scoped. It holds the type, the ids of what it is about
+/// and a few plain parameters (a date, a count, a file kind): never a medicine name, a result, a diagnosis or a value.
+/// The title and detail are written when the feed is read, from the type and these ids (NB-01 section 3).
+/// `dedupeKey` makes an event (or a feed read that works one out) create its item once.
+model Notification {
+  id               String    @id @default(uuid()) @db.Uuid
+  patientProfileId String    @map("patient_profile_id") @db.Uuid
+  type             String
+  /// attention (asks for an action) | updates (for information). A done item is shown with the updates.
+  groupKind        String    @map("group_kind")
+  params           Json      @default("{}")
+  recordId         String?   @map("record_id") @db.Uuid
+  courseId         String?   @map("course_id") @db.Uuid
+  deviceId         String?   @map("device_id") @db.Uuid
+  dedupeKey        String    @map("dedupe_key")
+  readAt           DateTime? @map("read_at")
+  doneAt           DateTime? @map("done_at")
+  doneReason       String?   @map("done_reason")
+  dismissedAt      DateTime? @map("dismissed_at")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  record         HealthRecord?  @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  course         Course?        @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  device         Device?        @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@unique([patientProfileId, dedupeKey])
+  @@index([patientProfileId, createdAt])
+  @@index([recordId])
+  @@index([courseId])
+  @@index([deviceId])
+  @@map("notifications")
 }

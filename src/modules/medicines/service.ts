@@ -76,6 +76,8 @@ export interface ScheduleInput {
   timeZone?: string;
   /** The reminder switch, stored on the version and off unless the person turns it on (Phase 7 D6). Delivery is Phase 8. */
   remindersOn?: boolean;
+  /** Phase 8 D6: for every few hours, remind at every dose (default) or only the first of the day. */
+  everyHoursReminder?: 'every_dose' | 'first_dose';
 }
 
 export type ApproxLabel = 'today' | 'yesterday' | 'this_week' | 'about_2_weeks_ago' | 'this_month' | 'earlier';
@@ -132,6 +134,7 @@ const toFacts = (v: ScheduleVersion): VersionFacts => ({
   effectiveFrom: v.effectiveFrom,
   effectiveUntil: v.effectiveUntil,
   remindersOn: v.remindersOn,
+  everyHoursReminder: v.everyHoursReminder === 'first_dose' ? 'first_dose' : 'every_dose',
 });
 
 const entryFacts = (e: IntakeEntry): EntryFacts => ({ id: e.id, status: e.status as EntryFacts['status'], actualAt: e.actualAt, skipReason: e.skipReason });
@@ -433,9 +436,10 @@ export class MedicineService {
     const timeZone = input.timeZone ?? opts.onEditFrom?.timeZone ?? DEFAULT_TIME_ZONE;
     const today = localDate(now, timeZone);
     const none = { intervalDays: null, intervalHours: null, intervalFrom: null, intervalTo: null };
+    if (input.everyHoursReminder === 'first_dose' && !input.everyHours) throw invalid('schedule.everyHoursReminder', 'Only for every few hours');
     if (input.asNeeded) {
       if (input.times.length > 0 || input.days.length > 0 || input.endDate || input.intervalDays || input.everyHours) throw invalid('schedule', 'A when-needed medicine has no times, days or end date');
-      return { timesOfDay: [], daysOfWeek: [], startDate: input.startDate ?? today, endDate: null, asNeeded: true, timeZone, remindersOn: input.remindersOn === true, ...none };
+      return { timesOfDay: [], daysOfWeek: [], startDate: input.startDate ?? today, endDate: null, asNeeded: true, timeZone, remindersOn: input.remindersOn === true, everyHoursReminder: 'every_dose' as const, ...none };
     }
     if (input.intervalDays && input.everyHours) throw invalid('schedule', 'Choose either every few days or every few hours');
     if (input.intervalDays && input.days.length > 0) throw invalid('schedule.days', 'Every few days has no weekdays');
@@ -472,6 +476,7 @@ export class MedicineService {
       asNeeded: false,
       timeZone,
       remindersOn: input.remindersOn === true,
+      everyHoursReminder: input.everyHoursReminder ?? 'every_dose',
       intervalDays: input.intervalDays ?? null,
       intervalHours,
       intervalFrom,
@@ -540,6 +545,7 @@ export class MedicineService {
       intervalTo: s.intervalTo,
       timeZone: s.timeZone,
       remindersOn: s.remindersOn,
+      everyHoursReminder: s.everyHoursReminder,
       effectiveFrom,
     };
   }
@@ -732,6 +738,27 @@ export class MedicineService {
       await recordMedicineAudit(tx, { userId, kind: 'COURSE_COMPLETED', resourceId: id });
     });
     return this.getCourse(pid, id, tz);
+  }
+
+  /**
+   * "I've Finished" on a course-ended item (Phase 8 NB-01). The existing complete rule, plus the one case it could not
+   * reach: a course whose end date passed (stored ACTIVE, shown Completed) is confirmed finished as planned.
+   * Already completed is a repeat and changes nothing. Stopped, or not found, is refused as `complete` does.
+   */
+  async confirmFinished(userId: string, pid: string, id: string) {
+    const now = this.clock();
+    const course = await this.loadCourse(pid, id);
+    const status = this.statusOf(course, now);
+    if (status === 'ACTIVE' || status === 'PAUSED') return this.complete(userId, pid, id);
+    const latest = course.schedules[course.schedules.length - 1];
+    if (status !== 'COMPLETED' || !latest) throw conflict('COURSE_NOT_ACTIVE', 'This medicine is already stopped or finished');
+    if (course.status === 'ACTIVE') {
+      await runTransaction(this.prisma, async (tx) => {
+        await tx.course.update({ where: { id }, data: { status: 'COMPLETED', completedOn: latest.endDate ?? isoToDate(localDate(now, latest.timeZone)) } });
+        await recordMedicineAudit(tx, { userId, kind: 'COURSE_COMPLETED', resourceId: id });
+      });
+    }
+    return this.getCourse(pid, id, latest.timeZone);
   }
 
   /** "Still taking it?": a new end date, as a new schedule version with the same times. Brings a Completed course back. */
@@ -1006,6 +1033,7 @@ export interface NormalizedSchedule {
   asNeeded: boolean;
   timeZone: string;
   remindersOn: boolean;
+  everyHoursReminder: 'every_dose' | 'first_dose';
   intervalDays: number | null;
   intervalHours: number | null;
   intervalFrom: string | null;
@@ -1022,6 +1050,7 @@ function copyOfVersion(v: ScheduleVersion, over: { endDate?: string }): Normaliz
     asNeeded: v.asNeeded,
     timeZone: v.timeZone,
     remindersOn: v.remindersOn,
+    everyHoursReminder: v.everyHoursReminder === 'first_dose' ? 'first_dose' : 'every_dose',
     intervalDays: v.intervalDays,
     intervalHours: v.intervalHours,
     intervalFrom: v.intervalFrom,
@@ -1041,6 +1070,7 @@ function scheduleView(v: VersionFacts) {
     endDate: v.endDate,
     timeZone: v.timeZone,
     remindersOn: v.remindersOn === true,
+    everyHoursReminder: v.everyHoursReminder === 'first_dose' ? ('first_dose' as const) : ('every_dose' as const),
   };
 }
 
