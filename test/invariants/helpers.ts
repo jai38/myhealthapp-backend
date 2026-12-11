@@ -125,6 +125,8 @@ export interface PatientAResources {
   conditionId: string;
   /** A reading of A's (Phase 9 T2) with a planted name, value and note. */
   measurementId: string;
+  /** A medical-timeline entry of A's (Phase 9 T3): the Started event of A's course. */
+  timelineEntryId: string;
 }
 
 /** Builds a full set of resources owned by Patient A. */
@@ -241,7 +243,10 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
     .send({ type: 'OTHER', otherName: PLANTED.measurement, value: 'planted-value-8675309', unit: 'plantedunit', notes: PLANTED.note });
   if (measurement.status !== 201) throw new Error(`measurement failed: ${measurement.status} ${JSON.stringify(measurement.body)}`);
 
+  const startedEvent = await sys(() => getPrismaClient().courseEvent.findFirstOrThrow({ where: { courseId: course.body.data.id, type: 'STARTED' } }));
+
   return {
+    timelineEntryId: `c_${startedEvent.id}`,
     documentId,
     storageKey,
     prescriptionId: rx.prescription.id,

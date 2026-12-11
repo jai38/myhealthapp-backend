@@ -222,6 +222,7 @@ model PatientProfile {
   conditionDismissals ConditionSuggestionDismissal[]
   conditionMerges     ConditionMerge[]
   measurements        Measurement[]
+  courseEvents        CourseEvent[]
   labTestLinks        LabTestLink[]
   healthProfileChanges HealthProfileChange[]
   implantDismissals   ImplantSuggestionDismissal[]
@@ -398,6 +399,7 @@ model Course {
   decisions      ReconcileDecision[]
   notifications  Notification[]
   conditionLinks ConditionCourseLink[]
+  events         CourseEvent[]
 
   @@index([patientProfileId, status])
   @@map("courses")
@@ -1365,4 +1367,39 @@ model ImplantSuggestionDismissal {
 
   @@index([patientProfileId])
   @@map("implant_suggestion_dismissals")
+}
+
+/// Plan v2 Phase 9 D5 (R-TL-01): what happened to a course and when, written in the same transaction as the change
+/// (create, pause, resume, stop, finish, extend, a recorded medicine). `courses` holds only the latest pausedOn,
+/// stoppedOn and completedOn, so this is where a second pause or a resume is kept. It is a history only: it never
+/// makes a dose, an intake entry or a reminder (rules 14 and 15). A prescribed-not-started (INACTIVE) course has no
+/// STARTED event. source BACKFILL rows come from the fields a course still held when the table was added; nothing
+/// that was lost is invented. The date is the person's own day (a day, or a month for a recorded medicine).
+model CourseEvent {
+  id               String   @id @default(uuid()) @db.Uuid
+  patientProfileId String   @map("patient_profile_id") @db.Uuid
+  courseId         String   @map("course_id") @db.Uuid
+  /// STARTED | PAUSED | RESUMED | STOPPED | COMPLETED | EXTENDED | RECORDED
+  type             String
+  occurredOn       DateTime @map("occurred_on") @db.Date
+  /// The last day of a span (a recorded few days or a period); null for one day or one month.
+  occurredTo       DateTime? @map("occurred_to") @db.Date
+  /// DAY | MONTH (MONTH: occurredOn is the first of that month, shown as "Mar 2024").
+  datePrecision    String   @default("DAY") @map("date_precision")
+  /// A recorded medicine the person dated roughly ("about 2 weeks ago", "sometime in March").
+  approximate      Boolean  @default(false)
+  /// The person's own words for a pause or a stop. Never in logs or audit.
+  reason           String?
+  /// EXTENDED: the new end date.
+  newEndDate       DateTime? @map("new_end_date") @db.Date
+  /// APP | BACKFILL
+  source           String   @default("APP")
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  course         Course         @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+
+  @@index([patientProfileId, occurredOn])
+  @@index([courseId, occurredOn])
+  @@map("course_events")
 }

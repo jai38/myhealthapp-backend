@@ -232,6 +232,9 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`POST ${API}/conditions/:id/courses`]: { kind: 'owned', params: { id: 'conditionId' }, body: (r) => ({ courseId: r.courseId }) },
   [`DELETE ${API}/conditions/:id/courses/:courseId`]: { kind: 'owned', params: { id: 'conditionId', courseId: 'courseId' } },
   [`POST ${API}/conditions/:id/merge`]: { kind: 'owned', params: { id: 'conditionId' }, body: (r) => ({ intoId: r.conditionId }) },
+  // ---- the medical timeline (Plan v2 Phase 9 T3) ----
+  [`GET ${API}/medical-timeline/`]: { kind: 'collection' },
+  [`GET ${API}/medical-timeline/entries/:entryId/preview`]: { kind: 'owned', params: { entryId: 'timelineEntryId' } },
   [`POST ${API}/conditions/:id/merges/:mergeId/undo`]: { kind: 'owned', params: { id: 'conditionId', mergeId: 'readItemId' }, body: () => ({}) },
 
 };
@@ -379,7 +382,7 @@ describe('Invariant: every registered route is isolated per patient', () => {
    * every patient-data route answers 404 to User A's valid token, so no route skips the guard.
    */
   it('every patient-data route goes through the access guard (revoked access is 404 everywhere)', async () => {
-    const DATA = /^\/api\/v1\/(documents|records|prescriptions|timeline|courses|intakes|today|medicine-records|tasks|notifications|conditions|measurements|patient)\b/;
+    const DATA = /^\/api\/v1\/(documents|records|prescriptions|timeline|courses|intakes|today|medicine-records|tasks|notifications|conditions|measurements|medical-timeline|patient)\b/;
     const dataRoutes = entries().filter(([key]) => DATA.test(key.split(' ')[1]!));
     expect(dataRoutes.length).toBeGreaterThan(25);
     await w.revokeAccess(w.A);

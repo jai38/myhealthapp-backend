@@ -187,11 +187,11 @@ export function createConditionRouter(service: ConditionService): Router {
 }
 
 /** `GET /records/summary`: mounted inside the records router BEFORE `/:id`, so "summary" is never read as an id. */
-export function createRecordsSummaryRouter(prisma: PrismaClient): Router {
+export function createRecordsSummaryRouter(prisma: PrismaClient, now: () => Date = () => new Date()): Router {
   const router = Router();
   router.get('/summary', handle(async (req, res) => {
     if (Object.keys(req.query).length > 0) return invalid(res, new z.ZodError([{ code: 'custom', path: [], message: 'No query is accepted' }]));
-    res.status(200).json({ data: await recordsSummary(prisma, who(req).pid) });
+    res.status(200).json({ data: await recordsSummary(prisma, who(req).pid, now()) });
   }));
   return router;
 }

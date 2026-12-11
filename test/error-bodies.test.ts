@@ -14,6 +14,7 @@ const LEAKS = /prisma|invalid `|SELECT |INSERT |UPDATE |FROM "|public\."|postgre
 const ROUTES_WITH_PARAMS = [
   'DELETE /api/v1/patient/allergies/:id/reactions/:reactionId',
   'DELETE /api/v1/tasks/:id',
+  'GET /api/v1/medical-timeline/entries/:entryId/preview',
   'GET /api/v1/patient/allergies/:id',
   'GET /api/v1/records/:id/reconcile',
   'GET /api/v1/records/:id/reconcile/compare',
