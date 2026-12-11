@@ -69,6 +69,7 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`DELETE ${API}/patient/allergies/:id`]: { kind: 'owned', params: { id: 'allergyId' } },
   // Plan v2 Phase 7 (PR-02): allergy detail, reactions, the Removed list and Restore.
   [`GET ${API}/patient/allergies/removed`]: { kind: 'collection' },
+  [`GET ${API}/patient/allergies/match`]: { kind: 'collection', query: '?name=Testmed' },
   [`GET ${API}/patient/allergies/:id`]: { kind: 'owned', params: { id: 'allergyId' } },
   [`POST ${API}/patient/allergies/:id/restore`]: { kind: 'owned', params: { id: 'allergyId' } },
   [`POST ${API}/patient/allergies/:id/reactions`]: { kind: 'owned', params: { id: 'allergyId' }, body: () => ({ whatHappened: 'changed by B' }) },
