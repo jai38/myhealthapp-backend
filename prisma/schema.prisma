@@ -221,6 +221,7 @@ model PatientProfile {
   conditionHistory    ConditionHistory[]
   conditionDismissals ConditionSuggestionDismissal[]
   conditionMerges     ConditionMerge[]
+  emergencyCardSettings EmergencyCardSettings?
   measurements        Measurement[]
   courseEvents        CourseEvent[]
   labTestLinks        LabTestLink[]
@@ -1402,4 +1403,24 @@ model CourseEvent {
   @@index([patientProfileId, occurredOn])
   @@index([courseId, occurredOn])
   @@map("course_events")
+}
+
+/// Plan v2 Phase 9 T4 (EM-01, D14): what the person chose to show on the emergency card, and when they last reviewed it.
+/// The hidden ids are the patient's own courses, conditions and implants (checked on write). `reviewedFingerprint` is a
+/// SHA-256 of the facts the card showed at the review, so a later change can be told from none; it holds no card text.
+model EmergencyCardSettings {
+  patientProfileId         String    @id @map("patient_profile_id") @db.Uuid
+  showGender               Boolean   @default(true) @map("show_gender")
+  includeNotSureConditions Boolean   @default(false) @map("include_not_sure_conditions")
+  hiddenCourseIds          String[]  @default([]) @map("hidden_course_ids") @db.Uuid
+  hiddenConditionIds       String[]  @default([]) @map("hidden_condition_ids") @db.Uuid
+  hiddenImplantIds         String[]  @default([]) @map("hidden_implant_ids") @db.Uuid
+  reviewedAt               DateTime? @map("reviewed_at")
+  reviewedFingerprint      String?   @map("reviewed_fingerprint")
+  createdAt                DateTime  @default(now()) @map("created_at")
+  updatedAt                DateTime  @updatedAt @map("updated_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+
+  @@map("emergency_card_settings")
 }

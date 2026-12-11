@@ -87,6 +87,8 @@ import { ConditionService } from './modules/conditions/service.js';
 import { createConditionRouter, createRecordsSummaryRouter } from './modules/conditions/routes.js';
 import { MedicalTimelineService } from './modules/medical-timeline/service.js';
 import { createMedicalTimelineRouter } from './modules/medical-timeline/routes.js';
+import { EmergencyCardService } from './modules/emergency-card/service.js';
+import { createEmergencyCardRouter } from './modules/emergency-card/routes.js';
 import { pushSenderFromToken, type PushSender } from './modules/notifications/push.js';
 
 export interface AppOptions {
@@ -375,17 +377,19 @@ export const createApp = (options?: AppOptions): Express => {
   app.use(`${env.API_PREFIX}/medicine-records`, ...patientGuard, medicine.records);
 
   // S04 health profile and allergies (Phase 6 tasks 5 and 6), behind the access guard.
+  // The S03 facts for the signed-in account: shared by the health profile and the emergency card.
+  const identityFacts = async (userId: string, patientProfileId: string): Promise<IdentityFacts> => {
+    const phone = await phoneAuth.accountSummary(userId);
+    if (phone) {
+      const p = phone.profileComplete ? phone.profile : null;
+      return { fullName: p?.fullName ?? null, dateOfBirth: p?.dateOfBirth ?? null, gender: p?.gender ?? null, phone: phone.phone };
+    }
+    // Email accounts: the name only (no S03 date of birth or gender, and no verified phone).
+    return { fullName: (await patientProfileRepo.findFullName(patientProfileId)) ?? null, dateOfBirth: null, gender: null, phone: null };
+  };
   const healthProfileService = new HealthProfileService(
     options?.healthProfileStore ?? new PrismaHealthProfileStore(getPrismaClient()),
-    async (userId, patientProfileId): Promise<IdentityFacts> => {
-      const phone = await phoneAuth.accountSummary(userId);
-      if (phone) {
-        const p = phone.profileComplete ? phone.profile : null;
-        return { fullName: p?.fullName ?? null, dateOfBirth: p?.dateOfBirth ?? null, gender: p?.gender ?? null, phone: phone.phone };
-      }
-      // Email accounts: the name only (no S03 date of birth or gender, and no verified phone).
-      return { fullName: (await patientProfileRepo.findFullName(patientProfileId)) ?? null, dateOfBirth: null, gender: null, phone: null };
-    },
+    identityFacts,
     new PrismaWeightPort(getPrismaClient()),
   );
   // Plan v2 Phase 9 T2: readings, units and the lab results view (HM-01), behind the same access guard.
@@ -403,6 +407,8 @@ export const createApp = (options?: AppOptions): Express => {
     createImplantRouter(new ImplantService(new PrismaImplantStore(getPrismaClient())), new ImplantSuggestionService(getPrismaClient())),
     createEmergencyContactRouter(new EmergencyContactService(new PrismaEmergencyContactStore(getPrismaClient()))),
   );
+  // Plan v2 Phase 9 T4: the emergency card (EM-01), built on the server from confirmed data only.
+  patientRouter.use('/emergency-card', createEmergencyCardRouter(new EmergencyCardService(getPrismaClient(), identityFacts, options?.now)));
   app.use(`${env.API_PREFIX}/patient`, ...patientGuard, patientRouter);
 
   app.use(errorHandler);

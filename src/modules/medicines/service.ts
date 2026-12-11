@@ -122,7 +122,7 @@ export interface IntakePatch {
 
 type CourseWithVersions = Course & { schedules: ScheduleVersion[] };
 
-const toFacts = (v: ScheduleVersion): VersionFacts => ({
+export const toFacts = (v: ScheduleVersion): VersionFacts => ({
   id: v.id,
   version: v.version,
   timesOfDay: v.timesOfDay,
@@ -1135,7 +1135,7 @@ function copyOfVersion(v: ScheduleVersion, over: { endDate?: string }): Normaliz
   };
 }
 
-function scheduleView(v: VersionFacts) {
+export function scheduleView(v: VersionFacts) {
   return {
     version: v.version,
     asNeeded: v.asNeeded,

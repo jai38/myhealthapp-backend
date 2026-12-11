@@ -235,6 +235,10 @@ const ROUTE_POLICY: Record<string, Policy> = {
   // ---- the medical timeline (Plan v2 Phase 9 T3) ----
   [`GET ${API}/medical-timeline/`]: { kind: 'collection' },
   [`GET ${API}/medical-timeline/entries/:entryId/preview`]: { kind: 'owned', params: { entryId: 'timelineEntryId' } },
+  // ---- the emergency card (Plan v2 Phase 9 T4) ----
+  [`GET ${API}/patient/emergency-card/`]: { kind: 'collection' },
+  [`PUT ${API}/patient/emergency-card/settings`]: { kind: 'owned', body: (r) => ({ hiddenCourseIds: [r.courseId], hiddenConditionIds: [r.conditionId] }) },
+  [`POST ${API}/patient/emergency-card/reviewed`]: { kind: 'self' },
   [`POST ${API}/conditions/:id/merges/:mergeId/undo`]: { kind: 'owned', params: { id: 'conditionId', mergeId: 'readItemId' }, body: () => ({}) },
 
 };
