@@ -443,6 +443,9 @@ model ScheduleVersion {
   remindersOn      Boolean   @default(false) @map("reminders_on")
   /// Phase 8 D6: for "every few hours", remind at every dose or only the first one of the day. every_dose | first_dose.
   everyHoursReminder String  @default("every_dose") @map("every_hours_reminder")
+  /// Phase 8 D14 (RX-MAT-13): an amount as typed for some of the times, {"08:00": "1 tablet", "21:00": "½ tablet"}. Keys are
+  /// members of timesOfDay; values are kept exactly as typed (never parsed or converted). Null means none: Course.amountPerDose applies.
+  timeAmounts      Json?     @map("time_amounts")
   createdAt        DateTime  @default(now()) @map("created_at")
 
   course         Course         @relation(fields: [courseId], references: [id], onDelete: Cascade)

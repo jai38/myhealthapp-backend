@@ -4,7 +4,7 @@ import { runTransaction } from '../persistence/database.js';
 import { isDocumentType, type DocumentType } from '../ai-extraction/document-types.js';
 import { effectiveValue, isChecked, providerOf } from '../records/review-rules.js';
 import { loadAllergyFacts, matchAllergies, mostSevere, type AllergyFacts } from '../health-profile/allergy-matcher.js';
-import { effectiveStatus, latestVersion, type CourseStatus, type VersionFacts } from '../medicines/engine.js';
+import { effectiveStatus, latestVersion, readTimeAmounts, type CourseStatus, type VersionFacts } from '../medicines/engine.js';
 import { MedicineError, type DetailsInput, type MedicineService, type ScheduleInput } from '../medicines/service.js';
 import { dateToIso, DEFAULT_TIME_ZONE, isoToDate, localDate, zonedToInstant } from '../medicines/time.js';
 import { recordMedicineAudit } from '../medicines/audit.js';
@@ -105,6 +105,7 @@ const factsOf = (v: ScheduleVersion): VersionFacts => ({
   endDate: v.endDate ? dateToIso(v.endDate) : null, asNeeded: v.asNeeded, intervalDays: v.intervalDays, intervalHours: v.intervalHours,
   intervalFrom: v.intervalFrom, intervalTo: v.intervalTo, timeZone: v.timeZone, effectiveFrom: v.effectiveFrom, effectiveUntil: v.effectiveUntil,
   remindersOn: v.remindersOn,
+  timeAmounts: readTimeAmounts(v.timeAmounts),
 });
 
 function stableStringify(value: unknown): string {
