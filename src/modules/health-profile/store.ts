@@ -17,6 +17,28 @@ export interface HealthProfileRow {
   allergyStatus: AllergyStatus | null;
 }
 
+/** D13: one change of height or blood group, written in the same transaction as the change. */
+export interface ProfileChangeInput {
+  field: 'HEIGHT' | 'BLOOD_GROUP';
+  previousValue: string | null;
+  previousUnit: string | null;
+  newValue: string | null;
+  newUnit: string | null;
+}
+
+export interface ProfileChangeRow {
+  at: Date;
+  previousValue: string | null;
+  previousUnit: string | null;
+  previousSource: string | null;
+}
+
+export interface ProfileWriteExtras {
+  changes?: ProfileChangeInput[];
+  /** Runs inside the same transaction, after the profile row is written (the weight reading, D12). */
+  inTx?: (tx: Prisma.TransactionClient) => Promise<void>;
+}
+
 export type AllergyKindCode = 'ALLERGY' | 'SIDE_EFFECT' | 'NOT_SURE';
 export type AllergyCertaintyCode = 'SUSPECTED' | 'CONFIRMED';
 export type AllergyRemovalReason = 'ADDED_BY_MISTAKE' | 'RULED_OUT' | 'OTHER';
@@ -67,7 +89,9 @@ export type AllergyInput = Pick<AllergyRow, 'allergenAsTyped' | 'matchedName' | 
 export interface HealthProfileStore {
   getProfile(patientProfileId: string): Promise<HealthProfileRow | null>;
   /** Fields left out stay as they are; null clears. With `audit`, the audit row is written in the same transaction. */
-  upsertProfile(patientProfileId: string, patch: Partial<HealthProfileRow>, audit?: Omit<AuditTarget, 'resourceId'>): Promise<HealthProfileRow>;
+  upsertProfile(patientProfileId: string, patch: Partial<HealthProfileRow>, audit?: Omit<AuditTarget, 'resourceId'>, extras?: ProfileWriteExtras): Promise<HealthProfileRow>;
+  /** The latest change of height and of blood group (D13); null for a field that never changed. */
+  lastChanges(patientProfileId: string): Promise<{ height: ProfileChangeRow | null; bloodGroup: ProfileChangeRow | null }>;
   listActiveAllergies(patientProfileId: string): Promise<AllergyRow[]>;
   /** The removed entries, newest removal first (PR-02 Removed list). */
   listRemovedAllergies(patientProfileId: string): Promise<AllergyRow[]>;
@@ -101,7 +125,7 @@ export class PrismaHealthProfileStore implements HealthProfileStore {
     return p ? (toProfile(p) as HealthProfileRow) : null;
   }
 
-  async upsertProfile(patientProfileId: string, patch: Partial<HealthProfileRow>, audit?: Omit<AuditTarget, 'resourceId'>): Promise<HealthProfileRow> {
+  async upsertProfile(patientProfileId: string, patch: Partial<HealthProfileRow>, audit?: Omit<AuditTarget, 'resourceId'>, extras?: ProfileWriteExtras): Promise<HealthProfileRow> {
     const p = await runTransaction(this.prisma, async (tx) => {
       const row = await tx.healthProfile.upsert({
         where: { patientProfileId },
@@ -109,9 +133,24 @@ export class PrismaHealthProfileStore implements HealthProfileStore {
         update: patch,
       });
       if (audit) await recordAudit(tx, { ...audit, resourceId: patientProfileId });
+      for (const c of extras?.changes ?? []) {
+        await tx.healthProfileChange.create({
+          data: { patientProfileId, field: c.field, previousValue: c.previousValue, previousUnit: c.previousUnit, previousSource: c.previousValue === null ? null : 'USER', newValue: c.newValue, newUnit: c.newUnit, source: 'USER' },
+        });
+      }
+      if (extras?.inTx) await extras.inTx(tx);
       return row;
     });
     return toProfile(p) as HealthProfileRow;
+  }
+
+  async lastChanges(patientProfileId: string) {
+    const one = async (field: 'HEIGHT' | 'BLOOD_GROUP'): Promise<ProfileChangeRow | null> => {
+      const c = await this.prisma.healthProfileChange.findFirst({ where: { patientProfileId, field }, orderBy: [{ createdAt: 'desc' }, { id: 'asc' }] });
+      return c ? { at: c.createdAt, previousValue: c.previousValue, previousUnit: c.previousUnit, previousSource: c.previousSource } : null;
+    };
+    const [height, bloodGroup] = await Promise.all([one('HEIGHT'), one('BLOOD_GROUP')]);
+    return { height, bloodGroup };
   }
 
   async listActiveAllergies(patientProfileId: string): Promise<AllergyRow[]> {

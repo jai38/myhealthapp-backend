@@ -3,13 +3,13 @@ import {
   HEIGHT_CM_RANGE,
   WEIGHT_KG_RANGE,
   fromCentimetres,
-  fromKilograms,
   toCentimetres,
   toKilograms,
   type HeightUnit,
   type WeightUnit,
 } from './units.js';
 import { foldWords, mostSevere } from './allergy-matcher.js';
+import type { WeightPort } from '../measurements/weights.js';
 import type {
   AllergyCertaintyCode,
   AllergyInput,
@@ -21,6 +21,8 @@ import type {
   BloodGroup,
   HealthProfileRow,
   HealthProfileStore,
+  ProfileChangeInput,
+  ProfileChangeRow,
   ReactionInput,
   ReactionRow,
   WhatWasDone,
@@ -67,32 +69,47 @@ export class HealthProfileService {
   constructor(
     private readonly store: HealthProfileStore,
     private readonly identity: (userId: string, patientProfileId: string) => Promise<IdentityFacts>,
+    /** Plan v2 Phase 9 D12: weight is a reading; the profile reads the latest one and writes one when a weight is sent. */
+    private readonly weights: WeightPort,
   ) {}
 
   async view(userId: string, patientProfileId: string) {
-    const [profile, allergies, facts] = await Promise.all([
+    const [profile, allergies, facts, weight, changes] = await Promise.all([
       this.store.getProfile(patientProfileId),
       this.store.listActiveAllergies(patientProfileId),
       this.identity(userId, patientProfileId),
+      this.weights.latest(patientProfileId),
+      this.store.lastChanges(patientProfileId),
     ]);
     const p = profile ?? { heightCm: null, heightUnit: null, weightKg: null, weightUnit: null, bloodGroup: null, allergyStatus: null };
     return {
       heightCm: p.heightCm ? p.heightCm.toNumber() : null,
       heightUnit: p.heightUnit,
       heightValue: p.heightCm && p.heightUnit ? fromCentimetres(p.heightCm, p.heightUnit) : null,
-      weightKg: p.weightKg ? p.weightKg.toNumber() : null,
-      weightUnit: p.weightUnit,
-      weightValue: p.weightKg && p.weightUnit ? fromKilograms(p.weightKg, p.weightUnit) : null,
+      // The latest weight reading, as typed and in its own unit (D12). `weightKg` is only a derived figure for older clients
+      // and is null when the unit is not kg or lb; nothing is stored converted.
+      weightKg: weight && (weight.unit === 'kg' || weight.unit === 'lb') ? toKilograms(Number(weight.value), weight.unit).toNumber() : null,
+      weightUnit: weight ? weight.unit : null,
+      weightValue: weight ? Number(weight.value) : null,
+      weightTakenAt: weight ? weight.takenAt.toISOString() : null,
+      weightReadingId: weight ? weight.id : null,
+      weightSource: weight ? weight.source : null,
+      weightRecordedBy: weight ? weight.recordedBy : null,
       bloodGroup: p.bloodGroup,
       allergyStatus: p.allergyStatus,
       allergies: allergies.map(allergyView),
-      completeness: completeness(p, allergies.length, facts),
+      /** D13: the one history line ("Last changed 3 Dec - was 167 cm"), or null when the value never changed from something. */
+      changes: { height: changeView(changes.height, 'height'), bloodGroup: changeView(changes.bloodGroup, 'bloodGroup') },
+      completeness: completeness(p, allergies.length, facts, weight !== null),
     };
   }
 
   async update(userId: string, patientProfileId: string, patch: ProfilePatch): Promise<Result<Awaited<ReturnType<HealthProfileService['view']>>>> {
     const fields: FieldError[] = [];
     const next: Partial<HealthProfileRow> = {};
+    const changes: ProfileChangeInput[] = [];
+    let weightReading: { value: string; unit: WeightUnit } | null = null;
+    const before = await this.store.getProfile(patientProfileId);
 
     if (patch.height !== undefined) {
       if (patch.height === null) Object.assign(next, { heightCm: null, heightUnit: null });
@@ -101,16 +118,24 @@ export class HealthProfileService {
         if (cm.lt(HEIGHT_CM_RANGE.min) || cm.gt(HEIGHT_CM_RANGE.max)) fields.push({ path: 'height.value', message: 'Height must be 30–250 cm (about 12–98 in)' });
         else Object.assign(next, { heightCm: cm, heightUnit: patch.height.unit });
       }
-    }
-    if (patch.weight !== undefined) {
-      if (patch.weight === null) Object.assign(next, { weightKg: null, weightUnit: null });
-      else {
-        const kg = toKilograms(patch.weight.value, patch.weight.unit);
-        if (kg.lt(WEIGHT_KG_RANGE.min) || kg.gt(WEIGHT_KG_RANGE.max)) fields.push({ path: 'weight.value', message: 'Weight must be 2–350 kg (about 4.4–771 lb)' });
-        else Object.assign(next, { weightKg: kg, weightUnit: patch.weight.unit });
+      const prev = before?.heightCm && before.heightUnit ? { value: String(fromCentimetres(before.heightCm, before.heightUnit)), unit: before.heightUnit } : null;
+      const now = patch.height ? { value: String(patch.height.value), unit: patch.height.unit } : null;
+      if (prev?.value !== now?.value || prev?.unit !== now?.unit) {
+        changes.push({ field: 'HEIGHT', previousValue: prev?.value ?? null, previousUnit: prev?.unit ?? null, newValue: now?.value ?? null, newUnit: now?.unit ?? null });
       }
     }
-    if (patch.bloodGroup !== undefined) next.bloodGroup = patch.bloodGroup;
+    // D12: a weight sent here (S04) is a new weight reading, dated now, as typed and in its unit. Nothing is overwritten.
+    // `weight: null` no longer clears anything: readings are removed one by one in Health Measurements.
+    if (patch.weight !== undefined && patch.weight !== null) {
+      const kg = toKilograms(patch.weight.value, patch.weight.unit);
+      if (kg.lt(WEIGHT_KG_RANGE.min) || kg.gt(WEIGHT_KG_RANGE.max)) fields.push({ path: 'weight.value', message: 'Weight must be 2–350 kg (about 4.4–771 lb)' });
+      else weightReading = { value: String(patch.weight.value), unit: patch.weight.unit };
+    }
+    if (patch.bloodGroup !== undefined) {
+      next.bloodGroup = patch.bloodGroup;
+      const prev = before?.bloodGroup ?? null;
+      if (prev !== patch.bloodGroup) changes.push({ field: 'BLOOD_GROUP', previousValue: prev, previousUnit: null, newValue: patch.bloodGroup, newUnit: null });
+    }
     if (patch.allergyStatus !== undefined) {
       // "No known allergies", "Not sure" or no answer would contradict saved allergies.
       if (patch.allergyStatus !== 'HAS_ALLERGIES' && (await this.store.listActiveAllergies(patientProfileId)).length > 0) {
@@ -119,7 +144,17 @@ export class HealthProfileService {
     }
 
     if (fields.length > 0) return { ok: false, status: 400, code: 'VALIDATION_ERROR', message: 'Invalid health profile', fields };
-    if (Object.keys(next).length > 0) await this.store.upsertProfile(patientProfileId, next, { userId, kind: 'PROFILE_UPDATED' });
+    if (Object.keys(next).length > 0 || changes.length > 0 || weightReading) {
+      const reading = weightReading;
+      await this.store.upsertProfile(patientProfileId, next, { userId, kind: 'PROFILE_UPDATED' }, {
+        changes,
+        inTx: reading
+          ? async (tx) => {
+              await this.weights.createInTx(tx, { userId, patientProfileId, value: reading.value, unit: reading.unit, takenAt: new Date() });
+            }
+          : undefined,
+      });
+    }
     return { ok: true, value: await this.view(userId, patientProfileId) };
   }
 
@@ -353,14 +388,24 @@ export function allergyView(a: AllergyRow) {
   };
 }
 
-function completeness(p: HealthProfileRow, activeAllergies: number, facts: IdentityFacts) {
+/** D13: the one history line. Nothing when the field was first set (there is no "was"). */
+function changeView(c: ProfileChangeRow | null, field: 'height' | 'bloodGroup') {
+  if (!c || c.previousValue === null) return null;
+  return {
+    changedAt: c.at.toISOString(),
+    previous: field === 'height' ? { value: Number(c.previousValue), unit: c.previousUnit as HeightUnit } : { value: c.previousValue as BloodGroup },
+    previousSource: (c.previousSource ?? 'USER') as 'USER',
+  };
+}
+
+function completeness(p: HealthProfileRow, activeAllergies: number, facts: IdentityFacts, hasWeight: boolean) {
   const answered: Record<CompletenessKey, boolean> = {
     fullName: Boolean(facts.fullName),
     dateOfBirth: Boolean(facts.dateOfBirth),
     gender: Boolean(facts.gender),
     phone: Boolean(facts.phone),
     height: p.heightCm !== null,
-    weight: p.weightKg !== null,
+    weight: hasWeight,
     bloodGroup: p.bloodGroup !== null,
     allergies: p.allergyStatus === 'NONE_KNOWN' || p.allergyStatus === 'NOT_SURE' || (p.allergyStatus === 'HAS_ALLERGIES' && activeAllergies > 0),
   };

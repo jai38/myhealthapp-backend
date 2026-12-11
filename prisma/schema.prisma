@@ -221,6 +221,10 @@ model PatientProfile {
   conditionHistory    ConditionHistory[]
   conditionDismissals ConditionSuggestionDismissal[]
   conditionMerges     ConditionMerge[]
+  measurements        Measurement[]
+  labTestLinks        LabTestLink[]
+  healthProfileChanges HealthProfileChange[]
+  implantDismissals   ImplantSuggestionDismissal[]
 
   @@map("patient_profiles")
 }
@@ -693,6 +697,11 @@ model HealthProfile {
   weightUnit       String?        @map("weight_unit")
   bloodGroup       BloodGroup?    @map("blood_group")
   allergyStatus    AllergyStatus? @map("allergy_status")
+  /// Plan v2 Phase 9 D9: the fixed units (kg | lb, mg/dL | mmol/L, °C | °F), set by the first reading of the type or by
+  /// sign-up, changed only on the Units screen. Null until set.
+  unitWeight       String?        @map("unit_weight")
+  unitBloodSugar   String?        @map("unit_blood_sugar")
+  unitTemperature  String?        @map("unit_temperature")
   updatedAt        DateTime       @updatedAt @map("updated_at")
 
   patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
@@ -773,13 +782,23 @@ model Implant {
   serialNumber     String?               @map("serial_number")
   notes            String?
   removalReason    ImplantRemovalReason? @map("removal_reason")
+  /// Plan v2 Phase 9 D16: the optional "taken out" month and year, only with the reason TAKEN_OUT. Never guessed.
+  removedYear      Int?                  @map("removed_year")
+  removedMonth     Int?                  @map("removed_month")
+  /// USER | DOCUMENT (added from a checked hospital record note, by the person's tap).
+  source           String                @default("USER")
+  sourceRecordId   String?               @map("source_record_id") @db.Uuid
+  sourceItemId     String?               @map("source_item_id") @db.Uuid
   createdAt        DateTime              @default(now()) @map("created_at")
   updatedAt        DateTime              @updatedAt @map("updated_at")
   deletedAt        DateTime?             @map("deleted_at")
 
   patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  sourceRecord   HealthRecord?       @relation(fields: [sourceRecordId], references: [id], onDelete: SetNull)
+  sourceItem     RecordReadingItem?  @relation(fields: [sourceItemId], references: [id], onDelete: SetNull)
 
   @@index([patientProfileId, deletedAt])
+  @@index([sourceItemId])
   @@map("implants")
 }
 
@@ -846,6 +865,9 @@ model HealthRecord {
   conditionLinks     ConditionRecordLink[]
   conditionDismissals ConditionSuggestionDismissal[]
   conditionsFrom     Condition[]
+  measurementsFrom   Measurement[]
+  implantsFrom       Implant[]
+  implantDismissals  ImplantSuggestionDismissal[]
 
   @@index([patientProfileId, deletedAt, createdAt])
   @@map("health_records")
@@ -938,6 +960,9 @@ model RecordReadingItem {
   tasks          RecordTask[]
   conditionWordings ConditionWording[]
   conditionDismissals ConditionSuggestionDismissal[]
+  measurementsFrom    Measurement[]
+  implantsFrom        Implant[]
+  implantDismissals   ImplantSuggestionDismissal[]
 
   @@index([readingId, groupKey, position])
   @@index([recordId])
@@ -1247,4 +1272,97 @@ model ConditionMerge {
 
   @@index([keptId])
   @@map("condition_merges")
+}
+
+/// Plan v2 Phase 9 D9 (HM-01): one reading the person has. The value is kept exactly as typed (`valueText`, for blood
+/// pressure "128/82"); `valueNum` and `valueNum2` are a numeric copy for charts and checks only. The unit is as entered and
+/// is never converted. `takenAt` is never in the future. Pulse typed with a blood pressure is kept on the BP row (saved
+/// once) and shown in Pulse history as "From BP reading". source USER = "Added by you"; DOCTOR_NOTE = added by the person's
+/// tap from a checked vital of a visit note, recorded as by the doctor.
+model Measurement {
+  id               String    @id @default(uuid()) @db.Uuid
+  patientProfileId String    @map("patient_profile_id") @db.Uuid
+  /// BLOOD_PRESSURE | BLOOD_SUGAR | WEIGHT | TEMPERATURE | PULSE | SPO2 | OTHER
+  type             String
+  /// What was measured, for type OTHER only, as typed.
+  otherName        String?   @map("other_name")
+  valueText        String    @map("value_text")
+  valueNum         Decimal?  @map("value_num") @db.Decimal(14, 4)
+  valueNum2        Decimal?  @map("value_num2") @db.Decimal(14, 4)
+  pulseText        String?   @map("pulse_text")
+  pulseNum         Decimal?  @map("pulse_num") @db.Decimal(14, 4)
+  unit             String
+  takenAt          DateTime  @map("taken_at")
+  /// False when only the day is known (a doctor's note): the app shows the date without a time.
+  timeKnown        Boolean   @default(true) @map("time_known")
+  context          String?
+  notes            String?
+  source           String    @default("USER")
+  sourceRecordId   String?   @map("source_record_id") @db.Uuid
+  sourceItemId     String?   @map("source_item_id") @db.Uuid
+  /// The doctor's name from the checked details card at the time of Add; never a guess.
+  recordedBy       String?   @map("recorded_by")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+  deletedAt        DateTime? @map("deleted_at")
+
+  patientProfile PatientProfile     @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  sourceRecord   HealthRecord?      @relation(fields: [sourceRecordId], references: [id], onDelete: SetNull)
+  sourceItem     RecordReadingItem? @relation(fields: [sourceItemId], references: [id], onDelete: SetNull)
+
+  @@index([patientProfileId, type, takenAt])
+  @@index([patientProfileId, deletedAt])
+  @@index([sourceItemId])
+  @@map("measurements")
+}
+
+/// Plan v2 Phase 9 D10: "Same test as ..." made by the person. `testKey` (a printed test name folded for case and spaces)
+/// is joined into `joinedIntoKey`, which is the group's root. Separate Tests deletes the links of a group.
+model LabTestLink {
+  id               String   @id @default(uuid()) @db.Uuid
+  patientProfileId String   @map("patient_profile_id") @db.Uuid
+  testKey          String   @map("test_key")
+  joinedIntoKey    String   @map("joined_into_key")
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+
+  @@unique([patientProfileId, testKey])
+  @@map("lab_test_links")
+}
+
+/// Plan v2 Phase 9 D13: every change of height or blood group, for the one "Last changed 3 Dec - was 167 cm" line.
+model HealthProfileChange {
+  id               String   @id @default(uuid()) @db.Uuid
+  patientProfileId String   @map("patient_profile_id") @db.Uuid
+  /// HEIGHT | BLOOD_GROUP
+  field            String
+  previousValue    String?  @map("previous_value")
+  previousUnit     String?  @map("previous_unit")
+  previousSource   String?  @map("previous_source")
+  newValue         String?  @map("new_value")
+  newUnit          String?  @map("new_unit")
+  source           String   @default("USER")
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+
+  @@index([patientProfileId, field, createdAt])
+  @@map("health_profile_changes")
+}
+
+/// Plan v2 Phase 9 D16: "This isn't an implant" on a checked implant note of a hospital record.
+model ImplantSuggestionDismissal {
+  id               String   @id @default(uuid()) @db.Uuid
+  patientProfileId String   @map("patient_profile_id") @db.Uuid
+  itemId           String   @unique @map("item_id") @db.Uuid
+  recordId         String   @map("record_id") @db.Uuid
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  patientProfile PatientProfile    @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  item           RecordReadingItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  record         HealthRecord      @relation(fields: [recordId], references: [id], onDelete: Cascade)
+
+  @@index([patientProfileId])
+  @@map("implant_suggestion_dismissals")
 }

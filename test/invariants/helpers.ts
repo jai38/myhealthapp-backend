@@ -31,6 +31,7 @@ export const PLANTED = {
   allergen: 'Planted-Allergen-Waldo',
   reaction: 'planted-reaction-fred',
   condition: 'Plantedcondition-QUUX',
+  measurement: 'Plantedmeasure-ZZZ',
 } as const;
 
 export async function makePdf(label = 'Doctor Prescription Note'): Promise<Buffer> {
@@ -122,6 +123,8 @@ export interface PatientAResources {
   notificationId: string;
   /** A condition of A's (Phase 9), with A's saved record and course linked. */
   conditionId: string;
+  /** A reading of A's (Phase 9 T2) with a planted name, value and note. */
+  measurementId: string;
 }
 
 /** Builds a full set of resources owned by Patient A. */
@@ -232,6 +235,12 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
   if (condition.status !== 201) throw new Error(`condition failed: ${condition.status} ${JSON.stringify(condition.body)}`);
   await request(w.app).post(`${API}/conditions/${condition.body.data.id}/courses`).set('Authorization', w.A.token).send({ courseId: course.body.data.id });
 
+  const measurement = await request(w.app)
+    .post(`${API}/measurements`)
+    .set('Authorization', w.A.token)
+    .send({ type: 'OTHER', otherName: PLANTED.measurement, value: 'planted-value-8675309', unit: 'plantedunit', notes: PLANTED.note });
+  if (measurement.status !== 201) throw new Error(`measurement failed: ${measurement.status} ${JSON.stringify(measurement.body)}`);
+
   return {
     documentId,
     storageKey,
@@ -249,5 +258,6 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
     readGroup: 'details',
     notificationId: note.id,
     conditionId: condition.body.data.id,
+    measurementId: measurement.body.data.id,
   };
 }

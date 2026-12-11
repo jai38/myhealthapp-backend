@@ -48,10 +48,14 @@ describe('Phase 6: health profile and allergies (tasks 5 and 6)', () => {
       const res = await put({ height: { value: 64, unit: 'in' }, weight: { value: 130, unit: 'lb' } });
       expect(res.status).toBe(200);
       expect(res.body.data).toMatchObject({ heightCm: 162.56, heightUnit: 'in', heightValue: 64, weightUnit: 'lb', weightValue: 130 });
-      // Stored exactly in decimal: 130 × 0.45359237 = 58.9670081, with no floating-point drift.
+      // Height is stored exactly in decimal. Weight is a reading now (Plan v2 Phase 9 D12): the number as typed, in its unit, never converted.
       const stored = (await sys(() => getPrismaClient().healthProfile.findUnique({ where: { patientProfileId: patientA.patientProfileId } })))!;
       expect(stored.heightCm!.toString()).toBe('162.56');
-      expect(stored.weightKg!.toString()).toBe('58.9670081');
+      expect(stored.weightKg).toBeNull();
+      const reading = (await sys(() => getPrismaClient().measurement.findMany({ where: { patientProfileId: patientA.patientProfileId } })))[0]!;
+      expect([reading.type, reading.valueText, reading.unit, reading.source]).toEqual(['WEIGHT', '130', 'lb', 'USER']);
+      // The older figure is derived from the reading for clients that still read it: 130 × 0.45359237 = 58.9670081.
+      expect(res.body.data.weightKg).toBe(58.9670081);
     });
 
     it('conversion helpers are exact for every tenth across the range', () => {

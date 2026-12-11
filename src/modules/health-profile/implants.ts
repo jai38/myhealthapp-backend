@@ -25,6 +25,12 @@ export interface ImplantRow {
   serialNumber: string | null;
   notes: string | null;
   removalReason: ImplantRemovalReason | null;
+  /** D16: when it was taken out, month and year, each empty when not given. Only with TAKEN_OUT. */
+  removedYear: number | null;
+  removedMonth: number | null;
+  /** USER, or DOCUMENT when added from a checked hospital record note by the person's tap. */
+  source: 'USER' | 'DOCUMENT';
+  sourceRecordId: string | null;
   createdAt: Date;
   updatedAt: Date;
   deletedAt: Date | null;
@@ -40,7 +46,7 @@ export interface ImplantStore {
   create(patientProfileId: string, input: ImplantInput, userId: string): Promise<ImplantRow>;
   update(patientProfileId: string, id: string, patch: Partial<ImplantInput>, userId: string): Promise<ImplantRow | null>;
   /** Null when it isn't this patient's or is already removed. */
-  remove(patientProfileId: string, id: string, reason: ImplantRemovalReason | null, now: Date, userId: string): Promise<boolean>;
+  remove(patientProfileId: string, id: string, reason: ImplantRemovalReason | null, now: Date, userId: string, removedOn?: { year: number | null; month: number | null }): Promise<boolean>;
   /** Null when it isn't this patient's or isn't removed. */
   restore(patientProfileId: string, id: string, userId: string): Promise<ImplantRow | null>;
 }
@@ -81,10 +87,13 @@ export class PrismaImplantStore implements ImplantStore {
     });
   }
 
-  async remove(patientProfileId: string, id: string, reason: ImplantRemovalReason | null, now: Date, userId: string): Promise<boolean> {
+  async remove(patientProfileId: string, id: string, reason: ImplantRemovalReason | null, now: Date, userId: string, removedOn?: { year: number | null; month: number | null }): Promise<boolean> {
     if (!UUID.test(id)) return false;
     return runTransaction(this.prisma, async (tx) => {
-      const updated = await tx.implant.updateMany({ where: { id, patientProfileId, deletedAt: null }, data: { deletedAt: now, removalReason: reason } });
+      const updated = await tx.implant.updateMany({
+        where: { id, patientProfileId, deletedAt: null },
+        data: { deletedAt: now, removalReason: reason, removedYear: removedOn?.year ?? null, removedMonth: removedOn?.month ?? null },
+      });
       if (updated.count !== 1) return false;
       await recordAudit(tx, { userId, kind: 'IMPLANT_DELETED', resourceId: id });
       return true;
@@ -94,7 +103,7 @@ export class PrismaImplantStore implements ImplantStore {
   async restore(patientProfileId: string, id: string, userId: string): Promise<ImplantRow | null> {
     if (!UUID.test(id)) return null;
     return runTransaction(this.prisma, async (tx) => {
-      const updated = await tx.implant.updateMany({ where: { id, patientProfileId, deletedAt: { not: null } }, data: { deletedAt: null, removalReason: null } });
+      const updated = await tx.implant.updateMany({ where: { id, patientProfileId, deletedAt: { not: null } }, data: { deletedAt: null, removalReason: null, removedYear: null, removedMonth: null } });
       if (updated.count !== 1) return null;
       await recordAudit(tx, { userId, kind: 'IMPLANT_RESTORED', resourceId: id });
       return (await tx.implant.findFirst({ where: { id, patientProfileId } })) as ImplantRow | null;
@@ -118,6 +127,23 @@ export interface ImplantBody {
 }
 
 const NOT_FOUND = { ok: false, status: 404, code: 'NOT_FOUND', message: 'Implant not found' } as const;
+
+export interface RemoveBody {
+  reason?: ImplantRemovalReason | null;
+  removedYear?: number | null;
+  removedMonth?: number | null;
+}
+
+/** A month and year, each empty when "Not sure" and never guessed (rule 13); a month alone, or a date in the future, is refused. */
+export function checkMonthYear(year: number | null, month: number | null, now: Date, yearPath: string, monthPath: string): FieldError[] {
+  if (month !== null && year === null) return [{ path: monthPath, message: 'Add the year too, or leave the month empty' }];
+  if (year === null) return [];
+  const thisYear = now.getUTCFullYear();
+  if (year > thisYear || (year === thisYear && month !== null && month > now.getUTCMonth() + 1)) {
+    return [{ path: month !== null && year === thisYear ? monthPath : yearPath, message: 'The date can’t be in the future' }];
+  }
+  return [];
+}
 
 export class ImplantService {
   constructor(private readonly store: ImplantStore, private readonly clock: () => Date = () => new Date()) {}
@@ -160,8 +186,26 @@ export class ImplantService {
     return row ? { ok: true, value: implantView(row) } : NOT_FOUND;
   }
 
-  async remove(userId: string, patientProfileId: string, id: string, reason: ImplantRemovalReason | null): Promise<boolean> {
-    return this.store.remove(patientProfileId, id, reason, this.clock(), userId);
+  /** D16: "When was it taken out?" is optional and only for TAKEN_OUT. Not in the future, not before it was put in. */
+  async remove(userId: string, patientProfileId: string, id: string, body: RemoveBody): Promise<ImplantResult<null>> {
+    const current = await this.store.getActive(patientProfileId, id);
+    if (!current) return NOT_FOUND;
+    const reason = body.reason ?? null;
+    const year = body.removedYear ?? null;
+    const month = body.removedMonth ?? null;
+    const fields: FieldError[] = [];
+    if ((year !== null || month !== null) && reason !== 'TAKEN_OUT') {
+      fields.push({ path: year !== null ? 'removedYear' : 'removedMonth', message: 'A date is only for “It was taken out”' });
+    } else {
+      fields.push(...checkMonthYear(year, month, this.clock(), 'removedYear', 'removedMonth'));
+      if (fields.length === 0 && year !== null && current.placedYear !== null) {
+        const before = year < current.placedYear || (year === current.placedYear && month !== null && current.placedMonth !== null && month < current.placedMonth);
+        if (before) fields.push({ path: year < current.placedYear ? 'removedYear' : 'removedMonth', message: 'It can’t be taken out before it was put in' });
+      }
+    }
+    if (fields.length > 0) return { ok: false, status: 400, code: 'VALIDATION_ERROR', message: 'Invalid implant', fields };
+    const removed = await this.store.remove(patientProfileId, id, reason, this.clock(), userId, { year, month });
+    return removed ? { ok: true, value: null } : NOT_FOUND;
   }
 
   async restore(userId: string, patientProfileId: string, id: string): Promise<ImplantResult<ReturnType<typeof implantView>>> {
@@ -171,14 +215,7 @@ export class ImplantService {
 
   /** Month and year are as told or empty (rule 13); a month alone, or a date in the future, is refused. */
   private checkDate(year: number | null, month: number | null): FieldError[] {
-    if (month !== null && year === null) return [{ path: 'placedMonth', message: 'Add the year too, or leave the month empty' }];
-    if (year === null) return [];
-    const now = this.clock();
-    const thisYear = now.getUTCFullYear();
-    if (year > thisYear || (year === thisYear && month !== null && month > now.getUTCMonth() + 1)) {
-      return [{ path: month !== null && year === thisYear ? 'placedMonth' : 'placedYear', message: 'The date can’t be in the future' }];
-    }
-    return [];
+    return checkMonthYear(year, month, this.clock(), 'placedYear', 'placedMonth');
   }
 }
 
@@ -196,7 +233,10 @@ export function implantView(i: ImplantRow) {
     notes: i.notes,
     removalReason: i.removalReason,
     removedAt: i.deletedAt ? i.deletedAt.toISOString() : null,
-    source: 'USER' as const,
+    removedYear: i.removedYear,
+    removedMonth: i.removedMonth,
+    source: i.source,
+    sourceRecordId: i.sourceRecordId,
     createdAt: i.createdAt.toISOString(),
     updatedAt: i.updatedAt.toISOString(),
   };

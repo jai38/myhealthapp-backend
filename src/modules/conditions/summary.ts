@@ -1,6 +1,7 @@
 import type { PrismaClient } from '@prisma/client';
 import { defaultRecordTitle } from '../records/records.js';
 import { eligibleItems } from './suggestions.js';
+import { measurementsSummary } from '../measurements/summary.js';
 
 /**
  * `GET /records/summary`, first cut (Plan v2 Phase 9 D20, D1): counts and the three newest saved records. Every
@@ -8,7 +9,7 @@ import { eligibleItems } from './suggestions.js';
  * `verificationStatus`), or a count. Never a condition name, a value, a result or a judgement.
  */
 export async function recordsSummary(prisma: PrismaClient, pid: string) {
-  const [documentsCount, recent, conditions, items] = await Promise.all([
+  const [documentsCount, recent, conditions, items, measurements] = await Promise.all([
     prisma.healthRecord.count({ where: { patientProfileId: pid, deletedAt: null, savedAt: { not: null } } }),
     prisma.healthRecord.findMany({
       where: { patientProfileId: pid, deletedAt: null, savedAt: { not: null } },
@@ -18,6 +19,7 @@ export async function recordsSummary(prisma: PrismaClient, pid: string) {
     }),
     prisma.condition.groupBy({ by: ['status'], where: { patientProfileId: pid, deletedAt: null, mergedIntoId: null }, _count: { _all: true } }),
     eligibleItems(prisma, pid),
+    measurementsSummary(prisma, pid),
   ]);
   const n = (s: string) => conditions.find((c) => c.status === s)?._count._all ?? 0;
   return {
@@ -29,6 +31,8 @@ export async function recordsSummary(prisma: PrismaClient, pid: string) {
       /** Wordings waiting in "Check what your doctors wrote": not linked, not dismissed. */
       toReview: items.filter((i) => !i.linked && !i.dismissed).length,
     },
+    /** Plan v2 Phase 9 T2: readings and checked lab results, counts and the latest entry's type and date only. */
+    measurements,
     recent: recent.map((r) => ({
       id: r.id,
       title: r.isRestricted ? 'Restricted record' : (r.title ?? defaultRecordTitle(r.createdAt)),
