@@ -9,14 +9,21 @@ import {
   type HeightUnit,
   type WeightUnit,
 } from './units.js';
+import { foldWords, mostSevere } from './allergy-matcher.js';
 import type {
+  AllergyCertaintyCode,
   AllergyInput,
+  AllergyKindCode,
+  AllergyRemovalReason,
   AllergyRow,
   AllergySeverity,
   AllergyStatus,
   BloodGroup,
   HealthProfileRow,
   HealthProfileStore,
+  ReactionInput,
+  ReactionRow,
+  WhatWasDone,
 } from './store.js';
 
 /**
@@ -54,7 +61,7 @@ export interface ProfilePatch {
 }
 
 export type FieldError = { path: string; message: string };
-export type Result<T> = { ok: true; value: T } | { ok: false; status: 400 | 404; code: string; message: string; fields?: FieldError[] };
+export type Result<T> = { ok: true; value: T } | { ok: false; status: 400 | 404 | 409; code: string; message: string; fields?: FieldError[]; details?: unknown };
 
 export class HealthProfileService {
   constructor(
@@ -120,33 +127,158 @@ export class HealthProfileService {
     return suggestAllergens(query);
   }
 
-  async addAllergy(userId: string, patientProfileId: string, input: AllergyBody): Promise<Result<ReturnType<typeof allergyView>>> {
+  async addAllergy(userId: string, patientProfileId: string, input: AllergyBody): Promise<Result<ReturnType<typeof allergyView>> & { created?: boolean }> {
     const checked = checkAllergy(input, true);
     if (!checked.ok) return checked;
+    if (input.sourceRecordId && !(await this.store.recordExists(patientProfileId, input.sourceRecordId))) return NOT_FOUND_RECORD;
+    // PR-02 §4: the same name is never listed twice. Either the person adds the reaction to the entry, or nothing is saved.
+    const existing = findSameName(await this.store.listActiveAllergies(patientProfileId), checked.value.allergenAsTyped!, checked.value.matchedName ?? null);
+    if (existing) {
+      if (!input.mergeIntoExisting) return alreadyListed(existing);
+      // Suspected and Confirmed (and the kind) are never merged: a different answer is changed on the entry itself.
+      if ((input.certainty !== undefined && input.certainty !== existing.certainty) || (input.kind !== undefined && input.kind !== existing.kind)) {
+        return { ok: false, status: 409, code: 'ALLERGY_DIFFERS', message: 'That entry says something different about how sure or what kind. Edit the entry itself', details: { existingId: existing.id } };
+      }
+      const reactions = reactionsOf(input, checked.value);
+      let row: AllergyRow | null = existing;
+      for (const r of reactions) row = (await this.store.addReaction(patientProfileId, existing.id, r, userId)) ?? row;
+      return { ok: true, value: allergyView(row), created: false };
+    }
     // The store also sets the status to HAS_ALLERGIES: saving an allergy answers the question.
-    const row = await this.store.createAllergy(patientProfileId, checked.value as AllergyInput, userId);
-    return { ok: true, value: allergyView(row) };
+    const row = await this.store.createAllergy(patientProfileId, { ...(checked.value as AllergyInput), reactions: reactionsOf(input, checked.value, false) }, userId);
+    return { ok: true, value: allergyView(row), created: true };
   }
 
   async editAllergy(userId: string, patientProfileId: string, id: string, input: AllergyBody): Promise<Result<ReturnType<typeof allergyView>>> {
     const checked = checkAllergy(input, false);
     if (!checked.ok) return checked;
-    const row = await this.store.updateAllergy(patientProfileId, id, checked.value, userId);
+    if (input.sourceRecordId !== undefined) return { ok: false, status: 400, code: 'VALIDATION_ERROR', message: 'Invalid allergy', fields: [{ path: 'sourceRecordId', message: 'The source cannot be changed' }] };
+    if (checked.value.allergenAsTyped !== undefined) {
+      // A new name must not collide with another active entry.
+      const same = findSameName((await this.store.listActiveAllergies(patientProfileId)).filter((a) => a.id !== id), checked.value.allergenAsTyped, checked.value.matchedName ?? null);
+      if (same) return alreadyListed(same);
+    }
+    const row = await this.store.updateAllergy(patientProfileId, id, checked.value, userId, true);
     if (!row) return { ok: false, status: 404, code: 'NOT_FOUND', message: 'Allergy not found' };
     return { ok: true, value: allergyView(row) };
   }
 
-  async removeAllergy(userId: string, patientProfileId: string, id: string): Promise<boolean> {
-    return this.store.softDeleteAllergy(patientProfileId, id, new Date(), userId);
+  async getAllergy(patientProfileId: string, id: string, medicineNames: (pid: string) => Promise<Array<{ courseId: string; nameAsWritten: string; status: string }>>): Promise<Result<ReturnType<typeof allergyView> & { history: Array<{ action: string; at: string }>; medicines: Array<{ courseId: string; nameAsWritten: string; status: string }> }>> {
+    const row = await this.store.getAllergy(patientProfileId, id);
+    if (!row) return NOT_FOUND_ALLERGY;
+    const [history, courses] = await Promise.all([this.store.allergyHistory(patientProfileId, id), medicineNames(patientProfileId)]);
+    const mine = [foldWords(row.allergenAsTyped), ...(row.matchedName ? [foldWords(row.matchedName)] : [])].filter((w) => w.length >= 3);
+    const medicines = courses.filter((c) => {
+      const n = ` ${foldWords(c.nameAsWritten)} `;
+      return mine.some((w) => n.includes(` ${w} `) || ` ${w} `.includes(n));
+    });
+    return { ok: true, value: { ...allergyView(row), history: history.map((h) => ({ action: h.action, at: h.at.toISOString() })), medicines } };
   }
+
+  async removeAllergy(userId: string, patientProfileId: string, id: string, reason: AllergyRemovalReason | null = null): Promise<boolean> {
+    return this.store.softDeleteAllergy(patientProfileId, id, new Date(), userId, reason);
+  }
+
+  async listRemoved(patientProfileId: string) {
+    return (await this.store.listRemovedAllergies(patientProfileId)).map((a) => ({ ...allergyView(a), removedAt: a.deletedAt!.toISOString(), removalReason: a.removalReason }));
+  }
+
+  async restoreAllergy(userId: string, patientProfileId: string, id: string): Promise<Result<ReturnType<typeof allergyView>>> {
+    const removed = (await this.store.listRemovedAllergies(patientProfileId)).find((a) => a.id === id);
+    if (!removed) return NOT_FOUND_ALLERGY;
+    const same = findSameName(await this.store.listActiveAllergies(patientProfileId), removed.allergenAsTyped, removed.matchedName);
+    if (same) return alreadyListed(same);
+    const row = await this.store.restoreAllergy(patientProfileId, id, userId);
+    return row ? { ok: true, value: allergyView(row) } : NOT_FOUND_ALLERGY;
+  }
+
+  async addReaction(userId: string, patientProfileId: string, allergyId: string, input: ReactionBody): Promise<Result<ReturnType<typeof allergyView>>> {
+    const row = await this.store.addReaction(patientProfileId, allergyId, toReactionInput(input), userId);
+    return row ? { ok: true, value: allergyView(row) } : NOT_FOUND_ALLERGY;
+  }
+
+  async editReaction(userId: string, patientProfileId: string, allergyId: string, reactionId: string, input: Partial<ReactionBody>): Promise<Result<ReturnType<typeof allergyView>>> {
+    const row = await this.store.updateReaction(patientProfileId, allergyId, reactionId, toReactionPatch(input), userId);
+    return row ? { ok: true, value: allergyView(row) } : NOT_FOUND_ALLERGY;
+  }
+
+  async deleteReaction(userId: string, patientProfileId: string, allergyId: string, reactionId: string): Promise<Result<ReturnType<typeof allergyView>>> {
+    const row = await this.store.deleteReaction(patientProfileId, allergyId, reactionId, userId);
+    return row ? { ok: true, value: allergyView(row) } : NOT_FOUND_ALLERGY;
+  }
+}
+
+const NOT_FOUND_ALLERGY = { ok: false, status: 404, code: 'NOT_FOUND', message: 'Allergy not found' } as const;
+const NOT_FOUND_RECORD = { ok: false, status: 404, code: 'NOT_FOUND', message: 'Record not found' } as const;
+
+const alreadyListed = (existing: AllergyRow): Result<never> => ({
+  ok: false,
+  status: 409,
+  code: 'ALLERGY_ALREADY_LISTED',
+  message: `${existing.allergenAsTyped} is already in your list. Add the reaction to that entry`,
+  details: { existingId: existing.id },
+});
+
+/** An active entry with the same name (case, spacing and punctuation ignored), on what was typed or the matched name. */
+function findSameName(entries: readonly AllergyRow[], allergenAsTyped: string, matchedName: string | null): AllergyRow | undefined {
+  const wanted = new Set([foldWords(allergenAsTyped), ...(matchedName ? [foldWords(matchedName)] : [])].filter(Boolean));
+  return entries.find((e) => [e.allergenAsTyped, ...(e.matchedName ? [e.matchedName] : [])].some((n) => wanted.has(foldWords(n))));
+}
+
+export interface ReactionBody {
+  whatHappened?: string | null;
+  severity?: AllergySeverity | null;
+  when?: { year?: number | null; month?: number | null } | null;
+  whatWasDone?: WhatWasDone | null;
+  whatWasDoneNote?: string | null;
+}
+
+function toReactionInput(r: ReactionBody): ReactionInput {
+  return {
+    whatHappened: r.whatHappened?.trim() || null,
+    severity: r.severity ?? null,
+    whenYear: r.when?.year ?? null,
+    whenMonth: r.when?.year ? r.when?.month ?? null : null,
+    whatWasDone: r.whatWasDone ?? null,
+    whatWasDoneNote: r.whatWasDoneNote?.trim() || null,
+  };
+}
+
+function toReactionPatch(r: Partial<ReactionBody>): Partial<ReactionInput> {
+  const out: Partial<ReactionInput> = {};
+  if (r.whatHappened !== undefined) out.whatHappened = r.whatHappened?.trim() || null;
+  if (r.severity !== undefined) out.severity = r.severity;
+  if (r.when !== undefined) {
+    out.whenYear = r.when?.year ?? null;
+    out.whenMonth = r.when?.year ? r.when?.month ?? null : null;
+  }
+  if (r.whatWasDone !== undefined) out.whatWasDone = r.whatWasDone;
+  if (r.whatWasDoneNote !== undefined) out.whatWasDoneNote = r.whatWasDoneNote?.trim() || null;
+  return out;
 }
 
 export interface AllergyBody {
   allergenAsTyped?: string;
   matchedName?: string | null;
   category?: AllergyCategory | null;
+  /** The older single reaction and severity fields (S04); kept as they were. */
   reaction?: string | null;
   severity?: AllergySeverity | null;
+  kind?: AllergyKindCode;
+  certainty?: AllergyCertaintyCode;
+  notes?: string | null;
+  reactions?: ReactionBody[];
+  sourceRecordId?: string;
+  mergeIntoExisting?: boolean;
+}
+
+/** The reactions to save for a body: the list, plus the older single fields as one reaction when they are the only ones given. */
+function reactionsOf(body: AllergyBody, checked: Partial<AllergyInput>, includeLegacy = true): ReactionInput[] {
+  const list = (body.reactions ?? []).map(toReactionInput);
+  if (includeLegacy && list.length === 0 && (checked.reaction || checked.severity)) {
+    list.push({ whatHappened: checked.reaction ?? null, severity: checked.severity ?? null, whenYear: null, whenMonth: null, whatWasDone: null, whatWasDoneNote: null });
+  }
+  return list;
 }
 
 /** matchedName must be one of the suggestions, so nothing typed is ever presented as a match. */
@@ -163,16 +295,39 @@ function checkAllergy(input: AllergyBody, creating: boolean): Result<Partial<All
   if (input.category !== undefined) out.category = input.category;
   if (input.reaction !== undefined) out.reaction = input.reaction?.trim() || null;
   if (input.severity !== undefined) out.severity = input.severity;
+  if (input.kind !== undefined) out.kind = input.kind;
+  if (input.certainty !== undefined) {
+    out.certainty = input.certainty;
+    out.certaintySet = true;
+  }
+  if (input.notes !== undefined) out.notes = input.notes?.trim() || null;
   if (creating) {
     out.matchedName ??= null;
     out.category ??= input.matchedName ? findSuggestion(input.matchedName)?.category ?? null : null;
     out.reaction ??= null;
     out.severity ??= null;
+    out.kind ??= 'NOT_SURE';
+    out.certainty ??= 'SUSPECTED';
+    out.certaintySet ??= false;
+    out.notes ??= null;
+    out.source = input.sourceRecordId ? 'DOCUMENT' : 'ADDED_BY_YOU';
+    out.sourceRecordId = input.sourceRecordId ?? null;
   }
   return { ok: true, value: out };
 }
 
-function allergyView(a: AllergyRow) {
+const reactionView = (r: ReactionRow) => ({
+  id: r.id,
+  whatHappened: r.whatHappened,
+  severity: r.severity,
+  when: r.whenYear ? { year: r.whenYear, month: r.whenMonth } : null,
+  whatWasDone: r.whatWasDone,
+  whatWasDoneNote: r.whatWasDoneNote,
+  createdAt: r.createdAt.toISOString(),
+});
+
+export function allergyView(a: AllergyRow) {
+  const reactions = a.reactions ?? [];
   return {
     id: a.id,
     allergenAsTyped: a.allergenAsTyped,
@@ -180,6 +335,19 @@ function allergyView(a: AllergyRow) {
     category: a.category,
     reaction: a.reaction,
     severity: a.severity,
+    /** Allergy, side effect or not sure. Never merged with certainty. */
+    kind: a.kind,
+    /** Suspected or Confirmed, as the person said. Never merged with kind. */
+    certainty: a.certainty,
+    /** False until the person says how sure: the list shows "Add how sure" (never assumed Confirmed). */
+    howSureAnswered: a.certaintySet,
+    notes: a.notes,
+    source: a.source,
+    sourceRecordId: a.sourceRecordId,
+    editedFromDocument: a.editedFromDocument,
+    /** The most severe known reaction, for the list row. */
+    mostSevere: mostSevere({ severity: a.severity, reactions: reactions.map((r) => ({ severity: r.severity, whatHappened: r.whatHappened, whenYear: r.whenYear, whenMonth: r.whenMonth, whatWasDone: r.whatWasDone, whatWasDoneNote: r.whatWasDoneNote })) }),
+    reactions: reactions.map(reactionView),
     createdAt: a.createdAt.toISOString(),
     updatedAt: a.updatedAt.toISOString(),
   };

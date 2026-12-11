@@ -209,6 +209,10 @@ model PatientProfile {
   courseDetailHistory CourseDetailHistory[]
   scheduleVersions    ScheduleVersion[]
   intakeEntries       IntakeEntry[]
+  allergyReactions    AllergyReaction[]
+  reconcileDecisions  ReconcileDecision[]
+  reconcileRequests   ReconcileRequest[]
+  recordTasks         RecordTask[]
 
   @@map("patient_profiles")
 }
@@ -379,6 +383,7 @@ model Course {
   detailHistory  CourseDetailHistory[]
   schedules      ScheduleVersion[]
   intakes        IntakeEntry[]
+  decisions      ReconcileDecision[]
 
   @@index([patientProfileId, status])
   @@map("courses")
@@ -432,6 +437,8 @@ model ScheduleVersion {
   effectiveFrom    DateTime? @map("effective_from")
   /// Set once, when a pause, stop or completion closes this version (the version stops governing doses from then).
   effectiveUntil   DateTime? @map("effective_until")
+  /// Phase 7 D6: the person's reminder switch, stored only (off unless they turn it on). Delivery is Phase 8.
+  remindersOn      Boolean   @default(false) @map("reminders_on")
   createdAt        DateTime  @default(now()) @map("created_at")
 
   course         Course         @relation(fields: [courseId], references: [id], onDelete: Cascade)
@@ -685,14 +692,50 @@ model Allergy {
   category         AllergyCategory?
   reaction         String?
   severity         AllergySeverity?
+  /// Phase 7 (PR-02): ALLERGY | SIDE_EFFECT | NOT_SURE. An entry saved before this existed, or with no kind given, is NOT_SURE.
+  kind             String           @default("NOT_SURE")
+  /// SUSPECTED | CONFIRMED, never merged. certaintySet is false until the person says how sure (never assumed Confirmed).
+  certainty        String           @default("SUSPECTED")
+  certaintySet     Boolean          @default(false) @map("certainty_set")
+  notes            String?
+  /// ADDED_BY_YOU | DOCUMENT (offered by a record and added by the person's explicit Add).
+  source           String           @default("ADDED_BY_YOU")
+  sourceRecordId   String?          @map("source_record_id") @db.Uuid
+  editedFromDocument Boolean        @default(false) @map("edited_from_document")
+  /// ADDED_BY_MISTAKE | RULED_OUT | OTHER, set with deletedAt.
+  removalReason    String?          @map("removal_reason")
   createdAt        DateTime         @default(now()) @map("created_at")
   updatedAt        DateTime         @updatedAt @map("updated_at")
   deletedAt        DateTime?        @map("deleted_at")
 
-  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  patientProfile PatientProfile    @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  sourceRecord   HealthRecord?     @relation(fields: [sourceRecordId], references: [id], onDelete: SetNull)
+  reactions      AllergyReaction[]
 
   @@index([patientProfileId, deletedAt])
   @@map("allergies")
+}
+
+/// One reaction under an allergy entry (PR-02 v1.1): what happened, how bad, when (month and year, each empty
+/// when "Not sure": never guessed) and what was done.
+model AllergyReaction {
+  id               String           @id @default(uuid()) @db.Uuid
+  allergyId        String           @map("allergy_id") @db.Uuid
+  patientProfileId String           @map("patient_profile_id") @db.Uuid
+  whatHappened     String?          @map("what_happened")
+  severity         AllergySeverity?
+  whenYear         Int?             @map("when_year")
+  whenMonth        Int?             @map("when_month")
+  /// STOPPED_IT | TREATED_BY_DOCTOR | HOSPITAL_VISIT | NOTHING | OTHER
+  whatWasDone      String?          @map("what_was_done")
+  whatWasDoneNote  String?          @map("what_was_done_note")
+  createdAt        DateTime         @default(now()) @map("created_at")
+
+  allergy        Allergy        @relation(fields: [allergyId], references: [id], onDelete: Cascade)
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+
+  @@index([allergyId, createdAt])
+  @@map("allergy_reactions")
 }
 
 /// One implant or device (PR-03 v1.2). Stored only: never in logs or audit values, never acted on.
@@ -773,6 +816,10 @@ model HealthRecord {
   readings        RecordReading[]
   readingItems    RecordReadingItem[]
   readingFields   RecordReadingField[]
+  allergies          Allergy[]
+  reconcileDecisions ReconcileDecision[]
+  reconcileRequests  ReconcileRequest[]
+  recordTasks        RecordTask[]
 
   @@index([patientProfileId, deletedAt, createdAt])
   @@map("health_records")
@@ -861,6 +908,8 @@ model RecordReadingItem {
   record         HealthRecord         @relation(fields: [recordId], references: [id], onDelete: Cascade)
   patientProfile PatientProfile       @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
   fields         RecordReadingField[]
+  decisions      ReconcileDecision[]
+  tasks          RecordTask[]
 
   @@index([readingId, groupKey, position])
   @@index([recordId])
@@ -890,4 +939,83 @@ model RecordReadingField {
 
   @@unique([itemId, key])
   @@map("record_reading_fields")
+}
+
+/// Phase 7 (S-RX-04): what the person decided for one line of a saved record. One row per line; a later decision
+/// replaces it (only while nothing was applied). courseId is the course the line was linked to or made. A decision
+/// never creates an intake entry (rules 14, 15). currentUse is the Sheet U answer with the time it was given.
+model ReconcileDecision {
+  id                String    @id @default(uuid()) @db.Uuid
+  patientProfileId  String    @map("patient_profile_id") @db.Uuid
+  recordId          String    @map("record_id") @db.Uuid
+  itemId            String    @map("item_id") @db.Uuid
+  /// link | keep_existing | track | change | restart | new_course | record_only | decide_later | stop | pause | add_to_plan
+  decision          String
+  courseId          String?   @map("course_id") @db.Uuid
+  taskId            String?   @map("task_id") @db.Uuid
+  /// yes | no | not_sure
+  currentUse        String?   @map("current_use")
+  currentUseAt      DateTime? @map("current_use_at")
+  checkedWithDoctor Boolean   @default(false) @map("checked_with_doctor")
+  decidedAt         DateTime  @default(now()) @map("decided_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+
+  patientProfile PatientProfile    @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  record         HealthRecord      @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  item           RecordReadingItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  course         Course?           @relation(fields: [courseId], references: [id], onDelete: SetNull)
+  task           RecordTask?       @relation(fields: [taskId], references: [id], onDelete: SetNull)
+
+  @@unique([recordId, itemId])
+  @@index([courseId])
+  @@map("reconcile_decisions")
+}
+
+/// The answer to one confirm request, kept so a retry with the same key returns the same result and never applies twice.
+model ReconcileRequest {
+  id               String    @id @default(uuid()) @db.Uuid
+  patientProfileId String    @map("patient_profile_id") @db.Uuid
+  recordId         String    @map("record_id") @db.Uuid
+  idempotencyKey   String    @map("idempotency_key")
+  requestHash      String    @map("request_hash")
+  /// processing | done
+  status           String    @default("processing")
+  response         Json?
+  createdAt        DateTime  @default(now()) @map("created_at")
+  completedAt      DateTime? @map("completed_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  record         HealthRecord   @relation(fields: [recordId], references: [id], onDelete: Cascade)
+
+  @@unique([patientProfileId, recordId, idempotencyKey])
+  @@map("reconcile_requests")
+}
+
+/// A test or follow-up the person chose to add to their plan (D7). It is only ever "planned": nothing here is
+/// booked or done. title is the wording on the document. dedupeKey is the kind and the folded title, so the
+/// same recommendation from another record links to the same task instead of making a second.
+model RecordTask {
+  id                String    @id @default(uuid()) @db.Uuid
+  patientProfileId  String    @map("patient_profile_id") @db.Uuid
+  recordId          String    @map("record_id") @db.Uuid
+  itemId            String?   @map("item_id") @db.Uuid
+  /// test | followup | referral | injection
+  kind              String
+  title             String
+  aroundDate        DateTime? @map("around_date") @db.Date
+  reminderRequested Boolean   @default(false) @map("reminder_requested")
+  /// planned | cancelled
+  status            String    @default("planned")
+  dedupeKey         String    @map("dedupe_key")
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+
+  patientProfile PatientProfile      @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  record         HealthRecord        @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  item           RecordReadingItem?  @relation(fields: [itemId], references: [id], onDelete: SetNull)
+  decisions      ReconcileDecision[]
+
+  @@index([patientProfileId, status])
+  @@index([recordId])
+  @@map("record_tasks")
 }

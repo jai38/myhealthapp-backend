@@ -18,6 +18,7 @@ import {
   dueNowEnd,
   doseDay,
 } from './engine.js';
+import { loadAllergyFacts, matchAllergies, nameMatchesAllergen, type AllergyFacts } from '../health-profile/allergy-matcher.js';
 import { DEFAULT_TIME_ZONE, addDays, dateToIso, isoToDate, lastDayOfMonth, localDate, localTime, zonedToInstant } from './time.js';
 
 /** Phone clocks drift: a time up to this far ahead of the server clock still counts as now. */
@@ -65,6 +66,8 @@ export interface ScheduleInput {
   startDate?: string;
   endDate?: string | null;
   timeZone?: string;
+  /** The reminder switch, stored on the version and off unless the person turns it on (Phase 7 D6). Delivery is Phase 8. */
+  remindersOn?: boolean;
 }
 
 export type ApproxLabel = 'today' | 'yesterday' | 'this_week' | 'about_2_weeks_ago' | 'this_month' | 'earlier';
@@ -120,6 +123,7 @@ const toFacts = (v: ScheduleVersion): VersionFacts => ({
   timeZone: v.timeZone,
   effectiveFrom: v.effectiveFrom,
   effectiveUntil: v.effectiveUntil,
+  remindersOn: v.remindersOn,
 });
 
 const entryFacts = (e: IntakeEntry): EntryFacts => ({ id: e.id, status: e.status as EntryFacts['status'], actualAt: e.actualAt, skipReason: e.skipReason });
@@ -127,20 +131,9 @@ const entryFacts = (e: IntakeEntry): EntryFacts => ({ id: e.id, status: e.status
 const iso = (d: Date | null): string | null => (d ? d.toISOString() : null);
 const isoDay = (d: Date | null): string | null => (d ? dateToIso(d) : null);
 
-/** Lower-case, accents-insensitive words, for the plain text match against recorded allergies (D10). */
-function words(text: string): string {
-  return text.normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-}
-
-/** Information only: the allergen's words appear in the medicine name, or the name's words in the allergen. */
+/** Information only: the allergen's words appear in the medicine name, or the name's words in the allergen (D10). */
 export function reactionOnRecord(nameAsWritten: string, allergens: readonly string[]): boolean {
-  const name = ` ${words(nameAsWritten)} `;
-  if (name.trim() === '') return false;
-  return allergens.some((a) => {
-    const w = words(a);
-    if (w.length < 3) return false;
-    return name.includes(` ${w} `) || ` ${w} `.includes(name);
-  });
+  return allergens.some((a) => nameMatchesAllergen(nameAsWritten, a));
 }
 
 export interface DoseView {
@@ -176,18 +169,19 @@ export class MedicineService {
     return course;
   }
 
-  private async allergens(pid: string): Promise<string[]> {
-    const rows = await this.prisma.allergy.findMany({ where: { patientProfileId: pid, deletedAt: null }, select: { allergenAsTyped: true, matchedName: true } });
-    return rows.flatMap((r) => [r.allergenAsTyped, ...(r.matchedName ? [r.matchedName] : [])]);
+  /** The one shared matcher's entries (Phase 7 D8): this and reconcile can never disagree. */
+  private async allergens(pid: string): Promise<AllergyFacts[]> {
+    return loadAllergyFacts(this.prisma, pid);
   }
 
   private statusOf(course: CourseWithVersions, now: Date): CourseStatus {
     return effectiveStatus(course.status as CourseStatus, course.schedules.map(toFacts), now);
   }
 
-  private view(course: CourseWithVersions, now: Date, allergens: readonly string[], stats?: { takenCount: number; lastTakenAt: Date | null }) {
+  private view(course: CourseWithVersions, now: Date, allergens: readonly AllergyFacts[], stats?: { takenCount: number; lastTakenAt: Date | null }) {
     const versions = course.schedules.map(toFacts);
     const latest = latestVersion(versions);
+    const reactionMatches = matchAllergies(course.nameAsWritten, allergens);
     const status = effectiveStatus(course.status as CourseStatus, versions, now);
     const next = status === 'ACTIVE' ? nextDoseAfter(versions, now) : null;
     return {
@@ -215,7 +209,9 @@ export class MedicineService {
       completedOn: isoDay(course.completedOn),
       /** True when the course ended on the end date the person set (Completed the day after it). */
       endedAsPlanned: course.status === 'ACTIVE' && status === 'COMPLETED',
-      reactionOnRecord: reactionOnRecord(course.nameAsWritten, allergens),
+      reactionOnRecord: reactionMatches.length > 0,
+      /** What is on record, kind and how sure kept apart (Suspected and Confirmed are never merged). */
+      reactionDetails: reactionMatches.map((m) => ({ allergyId: m.id, kind: m.kind, certainty: m.certainty })),
       previousCourseId: course.previousCourseId,
       takenFor: course.takenFor,
       suggestedBy: course.suggestedBy,
@@ -405,13 +401,13 @@ export class MedicineService {
 
   // ---------------------------------------------------------------- courses: create and edit
 
-  private normalizeSchedule(input: ScheduleInput, now: Date, opts: { onEditFrom?: ScheduleVersion }): NormalizedSchedule {
+  normalizeSchedule(input: ScheduleInput, now: Date, opts: { onEditFrom?: ScheduleVersion }): NormalizedSchedule {
     const timeZone = input.timeZone ?? opts.onEditFrom?.timeZone ?? DEFAULT_TIME_ZONE;
     const today = localDate(now, timeZone);
     const none = { intervalDays: null, intervalHours: null, intervalFrom: null, intervalTo: null };
     if (input.asNeeded) {
       if (input.times.length > 0 || input.days.length > 0 || input.endDate || input.intervalDays || input.everyHours) throw invalid('schedule', 'A when-needed medicine has no times, days or end date');
-      return { timesOfDay: [], daysOfWeek: [], startDate: input.startDate ?? today, endDate: null, asNeeded: true, timeZone, ...none };
+      return { timesOfDay: [], daysOfWeek: [], startDate: input.startDate ?? today, endDate: null, asNeeded: true, timeZone, remindersOn: input.remindersOn === true, ...none };
     }
     if (input.intervalDays && input.everyHours) throw invalid('schedule', 'Choose either every few days or every few hours');
     if (input.intervalDays && input.days.length > 0) throw invalid('schedule.days', 'Every few days has no weekdays');
@@ -447,6 +443,7 @@ export class MedicineService {
       endDate,
       asNeeded: false,
       timeZone,
+      remindersOn: input.remindersOn === true,
       intervalDays: input.intervalDays ?? null,
       intervalHours,
       intervalFrom,
@@ -457,46 +454,64 @@ export class MedicineService {
   async createCourse(userId: string, pid: string, details: DetailsInput, schedule: ScheduleInput, previousCourseId?: string) {
     const now = this.clock();
     const s = this.normalizeSchedule(schedule, now, {});
-    const id = await runTransaction(this.prisma, async (tx) => {
-      const course = await tx.course.create({
-        data: {
-          patientProfileId: pid,
-          kind: details.kind,
-          nameAsWritten: details.nameAsWritten,
-          // Never guessed: there is no medicine catalogue yet (rule 12, D6).
-          normalizedMedicineName: null,
-          strength: details.strength ?? null,
-          form: details.form ?? null,
-          amountPerDose: details.amountPerDose ?? null,
-          foodTiming: details.foodTiming ?? null,
-          instructions: details.instructions ?? null,
-          notes: details.notes ?? null,
-          status: 'ACTIVE',
-          source: 'ADDED_BY_YOU',
-          previousCourseId: previousCourseId ?? null,
-          schedules: {
-            create: {
-              patientProfileId: pid,
-              version: 1,
-              timesOfDay: s.timesOfDay,
-              daysOfWeek: s.daysOfWeek,
-              startDate: isoToDate(s.startDate),
-              endDate: s.endDate ? isoToDate(s.endDate) : null,
-              asNeeded: s.asNeeded,
-              intervalDays: s.intervalDays,
-              intervalHours: s.intervalHours,
-              intervalFrom: s.intervalFrom,
-              intervalTo: s.intervalTo,
-              timeZone: s.timeZone,
-              effectiveFrom: null,
-            },
-          },
-        },
-      });
-      await recordMedicineAudit(tx, { userId, kind: previousCourseId ? 'COURSE_RESTARTED' : 'COURSE_CREATED', resourceId: course.id });
-      return course.id;
-    });
+    const id = await runTransaction(this.prisma, (tx) => this.createCourseIn(tx, userId, pid, details, s, { previousCourseId }));
     return this.getCourse(pid, id, s.timeZone);
+  }
+
+  /**
+   * Makes a course inside the caller's transaction. With a schedule it is ACTIVE with a first version; with none it is
+   * INACTIVE, "Prescribed, not started" (Phase 7 D5): no version, so no doses, no reminders, nothing on Today.
+   */
+  async createCourseIn(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    pid: string,
+    details: DetailsInput,
+    s: NormalizedSchedule | null,
+    extra: { previousCourseId?: string; source?: 'ADDED_BY_YOU' | 'PRESCRIBED'; suggestedBy?: 'DOCTOR' | null; route?: string | null } = {},
+  ): Promise<string> {
+    const course = await tx.course.create({
+      data: {
+        patientProfileId: pid,
+        kind: details.kind,
+        nameAsWritten: details.nameAsWritten,
+        // Never guessed: there is no medicine catalogue yet (rule 12, D6).
+        normalizedMedicineName: null,
+        strength: details.strength ?? null,
+        form: details.form ?? null,
+        amountPerDose: details.amountPerDose ?? null,
+        foodTiming: details.foodTiming ?? null,
+        instructions: details.instructions ?? null,
+        notes: details.notes ?? null,
+        status: s ? 'ACTIVE' : 'INACTIVE',
+        source: extra.source ?? 'ADDED_BY_YOU',
+        suggestedBy: extra.suggestedBy ?? null,
+        route: extra.route ?? null,
+        previousCourseId: extra.previousCourseId ?? null,
+        ...(s ? { schedules: { create: this.versionDataFor(pid, 1, s, null) } } : {}),
+      },
+    });
+    await recordMedicineAudit(tx, { userId, kind: extra.previousCourseId ? 'COURSE_RESTARTED' : 'COURSE_CREATED', resourceId: course.id });
+    return course.id;
+  }
+
+  versionDataFor(pid: string, version: number, s: NormalizedSchedule, effectiveFrom: Date | null) {
+    return {
+      patientProfileId: pid,
+      version,
+      timesOfDay: s.timesOfDay,
+      daysOfWeek: s.daysOfWeek,
+      startDate: isoToDate(s.startDate),
+      endDate: s.endDate ? isoToDate(s.endDate) : null,
+      asNeeded: s.asNeeded,
+      intervalDays: s.intervalDays,
+      intervalHours: s.intervalHours,
+      intervalFrom: s.intervalFrom,
+      intervalTo: s.intervalTo,
+      timeZone: s.timeZone,
+      remindersOn: s.remindersOn,
+      effectiveFrom,
+    };
   }
 
   /** Start a new course from a stopped or completed one (M02 section 6). The earlier course and its history stay. */
@@ -578,28 +593,7 @@ export class MedicineService {
     courseData: Prisma.CourseUpdateInput = {},
   ): Promise<void> {
     try {
-      await runTransaction(this.prisma, async (tx) => {
-        await tx.scheduleVersion.create({
-          data: {
-            courseId: id,
-            patientProfileId: pid,
-            version: after + 1,
-            timesOfDay: s.timesOfDay,
-            daysOfWeek: s.daysOfWeek,
-            startDate: isoToDate(s.startDate),
-            endDate: s.endDate ? isoToDate(s.endDate) : null,
-            asNeeded: s.asNeeded,
-            intervalDays: s.intervalDays,
-            intervalHours: s.intervalHours,
-            intervalFrom: s.intervalFrom,
-            intervalTo: s.intervalTo,
-            timeZone: s.timeZone,
-            effectiveFrom: now,
-          },
-        });
-        if (Object.keys(courseData).length > 0) await tx.course.update({ where: { id }, data: courseData });
-        await recordMedicineAudit(tx, { userId, kind: audit, resourceId: id });
-      });
+      await runTransaction(this.prisma, (tx) => this.addVersionIn(tx, userId, id, pid, after, s, now, audit, courseData));
     } catch (err) {
       // Two edits at once both wanted the same version number: the second one asks again.
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') throw conflict('SCHEDULE_CHANGED', 'The schedule changed at the same time. Try again');
@@ -607,10 +601,27 @@ export class MedicineService {
     }
   }
 
+  /** Adds the next schedule version inside the caller's transaction. A clash on the version number is a P2002. */
+  async addVersionIn(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    id: string,
+    pid: string,
+    after: number,
+    s: NormalizedSchedule,
+    now: Date,
+    audit: 'COURSE_SCHEDULE_CHANGED' | 'COURSE_RESUMED' | 'COURSE_EXTENDED' | 'COURSE_CREATED',
+    courseData: Prisma.CourseUpdateInput = {},
+  ): Promise<void> {
+    await tx.scheduleVersion.create({ data: { courseId: id, ...this.versionDataFor(pid, after + 1, s, now) } });
+    if (Object.keys(courseData).length > 0) await tx.course.update({ where: { id }, data: courseData });
+    await recordMedicineAudit(tx, { userId, kind: audit, resourceId: id });
+  }
+
   // ---------------------------------------------------------------- course status
 
   /** Closes the version now in force, so no dose is made from `until` on. Resuming adds a fresh version. */
-  private async closeLatest(tx: Prisma.TransactionClient, courseId: string, until: Date): Promise<void> {
+  async closeLatest(tx: Prisma.TransactionClient, courseId: string, until: Date): Promise<void> {
     const latest = await tx.scheduleVersion.findFirst({ where: { courseId }, orderBy: { version: 'desc' } });
     if (latest && (!latest.effectiveUntil || latest.effectiveUntil > until)) {
       await tx.scheduleVersion.update({ where: { id: latest.id }, data: { effectiveUntil: until } });
@@ -622,12 +633,14 @@ export class MedicineService {
     const course = await this.loadCourse(pid, id);
     if (this.statusOf(course, now) !== 'ACTIVE') throw conflict('COURSE_NOT_ACTIVE', 'Only an active medicine can be paused');
     const tz = latestVersion(course.schedules.map(toFacts))?.timeZone ?? DEFAULT_TIME_ZONE;
-    await runTransaction(this.prisma, async (tx) => {
-      await this.closeLatest(tx, id, now);
-      await tx.course.update({ where: { id }, data: { status: 'PAUSED', pausedOn: isoToDate(localDate(now, tz)), pauseReason: reason } });
-      await recordMedicineAudit(tx, { userId, kind: 'COURSE_PAUSED', resourceId: id });
-    });
+    await runTransaction(this.prisma, (tx) => this.pauseIn(tx, userId, id, tz, now, reason));
     return this.getCourse(pid, id, tz);
+  }
+
+  async pauseIn(tx: Prisma.TransactionClient, userId: string, id: string, tz: string, now: Date, reason: string | null): Promise<void> {
+    await this.closeLatest(tx, id, now);
+    await tx.course.update({ where: { id }, data: { status: 'PAUSED', pausedOn: isoToDate(localDate(now, tz)), pauseReason: reason } });
+    await recordMedicineAudit(tx, { userId, kind: 'COURSE_PAUSED', resourceId: id });
   }
 
   /** Only the person resumes. Nothing ever resumes a pause by itself (D4). */
@@ -658,13 +671,15 @@ export class MedicineService {
     const today = localDate(now, tz);
     const stoppedOn = input.stoppedOn ?? today;
     if (stoppedOn > today) throw invalid('stoppedOn', 'The stop date cannot be in the future');
-    await runTransaction(this.prisma, async (tx) => {
-      // From the start of the stop date: later doses are gone, earlier ones and their history stay.
-      await this.closeLatest(tx, id, zonedToInstant(stoppedOn, '00:00', tz));
-      await tx.course.update({ where: { id }, data: { status: 'DISCONTINUED', stoppedOn: isoToDate(stoppedOn), stopReason: input.reason, pausedOn: null, pauseReason: null } });
-      await recordMedicineAudit(tx, { userId, kind: 'COURSE_STOPPED', resourceId: id });
-    });
+    await runTransaction(this.prisma, (tx) => this.stopIn(tx, userId, id, tz, stoppedOn, input.reason));
     return this.getCourse(pid, id, tz);
+  }
+
+  async stopIn(tx: Prisma.TransactionClient, userId: string, id: string, tz: string, stoppedOn: string, reason: string | null): Promise<void> {
+    // From the start of the stop date: later doses are gone, earlier ones and their history stay.
+    await this.closeLatest(tx, id, zonedToInstant(stoppedOn, '00:00', tz));
+    await tx.course.update({ where: { id }, data: { status: 'DISCONTINUED', stoppedOn: isoToDate(stoppedOn), stopReason: reason, pausedOn: null, pauseReason: null } });
+    await recordMedicineAudit(tx, { userId, kind: 'COURSE_STOPPED', resourceId: id });
   }
 
   async complete(userId: string, pid: string, id: string) {
@@ -945,13 +960,14 @@ export class MedicineService {
 
 const HISTORY_PAGE = 20;
 
-interface NormalizedSchedule {
+export interface NormalizedSchedule {
   timesOfDay: string[];
   daysOfWeek: number[];
   startDate: string;
   endDate: string | null;
   asNeeded: boolean;
   timeZone: string;
+  remindersOn: boolean;
   intervalDays: number | null;
   intervalHours: number | null;
   intervalFrom: string | null;
@@ -967,6 +983,7 @@ function copyOfVersion(v: ScheduleVersion, over: { endDate?: string }): Normaliz
     endDate: over.endDate ?? isoDay(v.endDate),
     asNeeded: v.asNeeded,
     timeZone: v.timeZone,
+    remindersOn: v.remindersOn,
     intervalDays: v.intervalDays,
     intervalHours: v.intervalHours,
     intervalFrom: v.intervalFrom,
@@ -985,6 +1002,7 @@ function scheduleView(v: VersionFacts) {
     startDate: v.startDate,
     endDate: v.endDate,
     timeZone: v.timeZone,
+    remindersOn: v.remindersOn === true,
   };
 }
 

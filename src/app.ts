@@ -60,6 +60,8 @@ import type { PdfPageRenderer } from './modules/records/page-render.js';
 import { ReadingService } from './modules/records/reading-service.js';
 import { ReviewService } from './modules/records/review-service.js';
 import { createRecordRouter } from './modules/records/routes.js';
+import { ReconcileService } from './modules/reconcile/service.js';
+import { createReconcileRouter, createTaskRouter } from './modules/reconcile/routes.js';
 import { createPrescriptionRouter } from './modules/prescriptions/routes.js';
 import { TimelineService } from './modules/timeline/timeline-service.js';
 import { createTimelineRouter } from './modules/timeline/routes.js';
@@ -92,6 +94,8 @@ export interface AppOptions {
   timelineService?: TimelineService;
   /** The medicine engine (Plan v2 Phase 6). Tests pass `now` to fix the clock the dose statuses are worked out against. */
   medicineService?: MedicineService;
+  /** Reconcile (Plan v2 Phase 7). Tests pass a subclass to make matching fail. */
+  reconcileService?: ReconcileService;
   now?: () => Date;
   docRepo?: DocumentRepository;
   prescriptionRepo?: PrescriptionRepository;
@@ -291,8 +295,6 @@ export const createApp = (options?: AppOptions): Express => {
   const timelineService =
     options?.timelineService ?? new TimelineService(timelineRepo, documentService);
 
-  const medicineService = options?.medicineService ?? new MedicineService(getPrismaClient(), options?.now);
-
   app.use(`${env.API_PREFIX}/auth`, createPhoneAuthRouter(phoneAuth));
   app.use(`${env.API_PREFIX}/auth`, createPhoneAccountRouter(phoneAuth, authMiddleware));
   app.use(
@@ -313,11 +315,16 @@ export const createApp = (options?: AppOptions): Express => {
   );
 
   // Plan v2 Phase 4 T1: health records (one PDF or up to 20 photos as pages).
-  app.use(
-    `${env.API_PREFIX}/records`,
-    ...patientGuard,
-    createRecordRouter(new RecordService(getPrismaClient(), storageProvider, readingService, options?.pageRenderer), new ReviewService(getPrismaClient(), readingService))
+  const medicineService = options?.medicineService ?? new MedicineService(getPrismaClient(), options?.now);
+  // Plan v2 Phase 7 T1: reconcile a saved record with the person's courses, and the tasks it makes.
+  const reconcileService = options?.reconcileService ?? new ReconcileService(getPrismaClient(), medicineService, options?.now);
+  const recordsRouter = express.Router();
+  recordsRouter.use(
+    createRecordRouter(new RecordService(getPrismaClient(), storageProvider, readingService, options?.pageRenderer), new ReviewService(getPrismaClient(), readingService)),
+    createReconcileRouter(reconcileService),
   );
+  app.use(`${env.API_PREFIX}/records`, ...patientGuard, recordsRouter);
+  app.use(`${env.API_PREFIX}/tasks`, ...patientGuard, createTaskRouter(reconcileService));
 
   app.use(
     `${env.API_PREFIX}/prescriptions`,
@@ -355,7 +362,9 @@ export const createApp = (options?: AppOptions): Express => {
   // (Plan v2 Phase 3 T1) sit beside the profile and allergies.
   const patientRouter = express.Router();
   patientRouter.use(
-    createHealthProfileRouter(healthProfileService),
+    createHealthProfileRouter(healthProfileService, async (pid) =>
+      (await getPrismaClient().course.findMany({ where: { patientProfileId: pid }, select: { id: true, nameAsWritten: true, status: true } })).map((c) => ({ courseId: c.id, nameAsWritten: c.nameAsWritten, status: c.status })),
+    ),
     createImplantRouter(new ImplantService(new PrismaImplantStore(getPrismaClient()))),
     createEmergencyContactRouter(new EmergencyContactService(new PrismaEmergencyContactStore(getPrismaClient()))),
   );

@@ -67,6 +67,13 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`POST ${API}/patient/allergies`]: { kind: 'collection', body: () => ({ allergenAsTyped: 'Testallergen B' }) },
   [`PATCH ${API}/patient/allergies/:id`]: { kind: 'owned', params: { id: 'allergyId' }, body: () => ({ reaction: 'changed by B' }) },
   [`DELETE ${API}/patient/allergies/:id`]: { kind: 'owned', params: { id: 'allergyId' } },
+  // Plan v2 Phase 7 (PR-02): allergy detail, reactions, the Removed list and Restore.
+  [`GET ${API}/patient/allergies/removed`]: { kind: 'collection' },
+  [`GET ${API}/patient/allergies/:id`]: { kind: 'owned', params: { id: 'allergyId' } },
+  [`POST ${API}/patient/allergies/:id/restore`]: { kind: 'owned', params: { id: 'allergyId' } },
+  [`POST ${API}/patient/allergies/:id/reactions`]: { kind: 'owned', params: { id: 'allergyId' }, body: () => ({ whatHappened: 'changed by B' }) },
+  [`PATCH ${API}/patient/allergies/:id/reactions/:reactionId`]: { kind: 'owned', params: { id: 'allergyId', reactionId: 'allergyId' }, body: () => ({ whatHappened: 'changed by B' }) },
+  [`DELETE ${API}/patient/allergies/:id/reactions/:reactionId`]: { kind: 'owned', params: { id: 'allergyId', reactionId: 'allergyId' } },
   // Plan v2 Phase 3 T1: implants and the emergency contact.
   [`GET ${API}/patient/implants`]: { kind: 'collection' },
   [`POST ${API}/patient/implants`]: { kind: 'collection', body: () => ({ name: 'Testmed stent B' }) },
@@ -128,6 +135,17 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`POST ${API}/records/:id/reading/groups/:group/confirm`]: { kind: 'owned', params: { id: 'readRecordId', group: 'readGroup' } },
   [`POST ${API}/records/:id/save`]: { kind: 'owned', params: { id: 'readRecordId' }, body: () => ({}) },
   [`POST ${API}/records/:id/not-mine`]: { kind: 'owned', params: { id: 'readRecordId' } },
+
+  // ---- reconcile and tasks (Plan v2 Phase 7 T1) ----
+  [`GET ${API}/records/:id/reconcile`]: { kind: 'owned', params: { id: 'readRecordId' } },
+  [`GET ${API}/records/:id/reconcile/compare`]: { kind: 'owned', params: { id: 'readRecordId' }, query: '?lineId=00000000-0000-4000-8000-000000000001&courseId=00000000-0000-4000-8000-000000000002' },
+  [`POST ${API}/records/:id/reconcile/confirm`]: {
+    kind: 'owned', params: { id: 'readRecordId' },
+    body: () => ({ idempotencyKey: 'key-from-b-0001', decisions: [{ lineId: '00000000-0000-4000-8000-000000000001', decision: 'decide_later' }] }),
+  },
+  [`GET ${API}/records/:id/tasks`]: { kind: 'owned', params: { id: 'readRecordId' } },
+  [`GET ${API}/tasks/`]: { kind: 'collection' },
+  [`DELETE ${API}/tasks/:id`]: { kind: 'owned', params: { id: 'taskId' } },
 
   // ---- prescriptions (read-only since Phase 5) ----
   [`GET ${API}/prescriptions/timeline`]: { kind: 'collection' },
@@ -253,7 +271,8 @@ describe('Invariant: every registered route is isolated per patient', () => {
       if (policy.kind !== 'owned' || method !== 'GET') continue;
       const res = await send(w.app, method, fill(path, policy, a, w.A.patientProfileId), w.A.token);
       // document-url routes may report 404 when no source document exists; every other GET must succeed.
-      if (res.status >= 400 && !path.endsWith('/document-url')) failures.push(`${key} -> ${res.status}`);
+      // Compare needs a real line and course of A's saved record; the 404 for B is what this suite checks.
+      if (res.status >= 400 && !path.endsWith('/document-url') && !path.endsWith('/reconcile/compare')) failures.push(`${key} -> ${res.status}`);
     }
     expect(failures).toEqual([]);
   });
@@ -300,7 +319,7 @@ describe('Invariant: every registered route is isolated per patient', () => {
    * every patient-data route answers 404 to User A's valid token, so no route skips the guard.
    */
   it('every patient-data route goes through the access guard (revoked access is 404 everywhere)', async () => {
-    const DATA = /^\/api\/v1\/(documents|records|prescriptions|timeline|courses|intakes|today|medicine-records|patient)\b/;
+    const DATA = /^\/api\/v1\/(documents|records|prescriptions|timeline|courses|intakes|today|medicine-records|tasks|patient)\b/;
     const dataRoutes = entries().filter(([key]) => DATA.test(key.split(' ')[1]!));
     expect(dataRoutes.length).toBeGreaterThan(25);
     await w.revokeAccess(w.A);
