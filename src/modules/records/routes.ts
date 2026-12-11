@@ -21,6 +21,7 @@ function fail(res: Response, r: { status: number; code: string; message: string;
   });
 }
 
+const RenderQuerySchema = z.object({ page: z.coerce.number().int().min(1).max(1000) }).strict();
 const PendingQuerySchema = z.object({ pending: z.enum(['true', 'false']).optional() }).strict();
 const ConfirmTypeSchema = z.object({ type: z.enum(DOCUMENT_TYPES), removeRestriction: z.boolean().optional() }).strict();
 const RereadSchema = z.object({ discardChecked: z.boolean().optional() }).strict();
@@ -122,6 +123,29 @@ export function createRecordRouter(service: RecordService, review: ReviewService
   router.get('/:id/pages/:pageId/signed-url', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const r = await service.pageSignedUrl(who(req).pid, String(req.params.id), String(req.params.pageId));
+      if (!r.ok) return fail(res, r);
+      res.status(200).json({ data: r.value });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/:id/pages/:pageId/render', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const q = RenderQuerySchema.safeParse(req.query);
+      if (!q.success) return invalid(res, q.error);
+      const r = await service.renderPage(who(req).pid, String(req.params.id), String(req.params.pageId), q.data.page);
+      if (!r.ok) return fail(res, r);
+      res.status(200).json({ data: r.value });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/:id/restore', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const { userId, pid } = who(req);
+      const r = await service.restore(userId, pid, String(req.params.id));
       if (!r.ok) return fail(res, r);
       res.status(200).json({ data: r.value });
     } catch (err) {

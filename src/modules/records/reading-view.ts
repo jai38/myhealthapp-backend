@@ -5,6 +5,8 @@ import {
   effectiveValue,
   nameMatchesProfile,
   nameOnDocumentOf,
+  providerOf,
+  type FieldLike,
   type ItemLike,
   type Progress,
   type SectionsState,
@@ -97,6 +99,33 @@ export function sectionsOf(row: Pick<ReadingRow, 'sections'>): SectionsState {
     };
   }
   return out;
+}
+
+/** The parts of the current reading a list row needs (one query with the records, never one per record). */
+export interface ReadingLite {
+  extractedType: string | null;
+  sections: Prisma.JsonValue;
+  items: Array<{ groupKey: string; kind: string; state: string; fields: FieldLike[] }>;
+}
+
+/** The same verification the reading itself reports (computed on the server only, D3). */
+export function verificationOf(confirmedType: DocumentType | null, reading: ReadingLite | undefined) {
+  const extracted = reading ? typeOrNull(reading.extractedType) : null;
+  const verifyType = confirmedType ?? extracted;
+  if (!reading || !verifyType || extracted !== verifyType) {
+    return { status: 'unverified' as const, progress: { total: 0, checked: 0, needAttention: 0 } };
+  }
+  const items: ItemLike[] = reading.items.map((i) => ({ group: i.groupKey, kind: i.kind, state: i.state, fields: i.fields }));
+  return computeVerification(verifyType, items, sectionsOf(reading));
+}
+
+/** The confirmed provider of a record, from its current reading; null unless the type is confirmed and its details checked. */
+export function providerFor(confirmedType: DocumentType | null, reading: ReadingLite | undefined): string | null {
+  if (!confirmedType || !reading || typeOrNull(reading.extractedType) !== confirmedType) return null;
+  return providerOf(
+    confirmedType,
+    reading.items.map((i) => ({ group: i.groupKey, kind: i.kind, state: i.state, fields: i.fields })),
+  );
 }
 
 export function typeOrNull(value: string | null): DocumentType | null {

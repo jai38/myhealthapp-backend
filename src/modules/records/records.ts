@@ -5,7 +5,9 @@ import { recordAudit } from './audit.js';
 import type { StorageProvider } from '../storage/storage-provider.js';
 import { isDocumentType, type DocumentType } from '../ai-extraction/document-types.js';
 import { ReadingService } from './reading-service.js';
-import { readingStatusOf, type ReadingStatusApi } from './reading-view.js';
+import { providerFor, readingStatusOf, verificationOf, type ReadingStatusApi } from './reading-view.js';
+import type { Progress } from './review-rules.js';
+import { PopplerPageRenderer, renderStorageKey, RenderUnavailableError, type PdfPageRenderer } from './page-render.js';
 
 /**
  * Plan v2 Phase 4 T1: health records. A record is one PDF (up to 10 pages) or 1 to 10 images, as ordered
@@ -22,6 +24,9 @@ export const MAX_PDF_PAGES = 10;
 export const MAX_TITLE_LENGTH = 100;
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png']);
 const SIGNED_URL_SECONDS = 900;
+/** How long "Open Saved Record" can be undone (Plan v2 Phase 5 follow-up). */
+export const RESTORE_WINDOW_MS = 10 * 60_000;
+export const OPEN_SAVED_REASON = 'open_saved';
 
 export type RecordFileType = 'IMAGES' | 'PDF';
 
@@ -59,6 +64,10 @@ export interface RecordSummary {
   pageCount: number;
   /** Only from a value the person confirmed; null otherwise. Never the upload date (B3). */
   documentDate: string | null;
+  /** "N of M checked": the same counts as the reading's. Null on a restricted record in a list. */
+  progress: Progress | null;
+  /** The confirmed lab, centre, hospital, doctor or clinic, issuer or provider; null until the person confirmed it. Null on a restricted record in a list. */
+  provider: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -69,7 +78,7 @@ export interface RecordDetail extends RecordSummary {
 
 export type RecordResult<T> =
   | { ok: true; value: T }
-  | { ok: false; status: 400 | 404 | 409; code: string; message: string };
+  | { ok: false; status: 400 | 404 | 409 | 503; code: string; message: string };
 
 const NOT_FOUND = { ok: false, status: 404, code: 'NOT_FOUND', message: 'Record not found' } as const;
 const UPLOAD_NOT_FOUND = { ok: false, status: 404, code: 'NOT_FOUND', message: 'Upload not found' } as const;
@@ -84,7 +93,23 @@ export function defaultRecordTitle(createdAt: Date): string {
 
 export const recordInclude = {
   pages: { orderBy: { position: 'asc' as const }, include: { document: true } },
-  readings: { where: { supersededAt: null }, select: { status: true } },
+  // The current reading with just what a row needs for its counts and provider, in the same query (no N+1).
+  readings: {
+    where: { supersededAt: null },
+    select: {
+      status: true,
+      extractedType: true,
+      sections: true,
+      items: {
+        select: {
+          groupKey: true,
+          kind: true,
+          state: true,
+          fields: { select: { key: true, readValue: true, userValue: true, source: true, unclear: true, asWritten: true } },
+        },
+      },
+    },
+  },
 } satisfies Prisma.HealthRecordInclude;
 
 export type RecordRow = Prisma.HealthRecordGetPayload<{ include: typeof recordInclude }>;
@@ -98,6 +123,7 @@ export function summarize(row: RecordRow): RecordSummary {
   const splitPages = isPdf && page?.pdfPageFrom && page.pdfPageTo ? page.pdfPageTo - page.pdfPageFrom + 1 : null;
   const readingStatus = readingStatusOf(row.readings[0]?.status);
   const type = row.documentType && isDocumentType(row.documentType) ? row.documentType : null;
+  const reading = row.readings[0];
   return {
     id: row.id,
     title: row.title ?? defaultRecordTitle(row.createdAt),
@@ -114,6 +140,8 @@ export function summarize(row: RecordRow): RecordSummary {
     fileType: isPdf ? 'PDF' : 'IMAGES',
     pageCount: isPdf ? (splitPages ?? first?.pageCount ?? 1) : row.pages.length,
     documentDate: isoDate(row.documentDate),
+    progress: verificationOf(type, reading).progress,
+    provider: providerFor(type, reading),
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -140,6 +168,7 @@ export class RecordService {
     private readonly prisma: PrismaClient,
     private readonly storage: StorageProvider,
     private readonly readings: ReadingService,
+    private readonly renderer: PdfPageRenderer = new PopplerPageRenderer(),
   ) {}
 
   /** `documentIds` are confirmed uploads, in page order. */
@@ -222,7 +251,7 @@ export class RecordService {
     // A restricted record is never named in a list (CLR-08): the date and title stay behind the unlock.
     return rows.map((r) => {
       const s = summarize(r);
-      return r.isRestricted ? { ...s, title: 'Restricted record', titleIsDefault: false, documentDate: null } : s;
+      return r.isRestricted ? { ...s, title: 'Restricted record', titleIsDefault: false, documentDate: null, progress: null, provider: null } : s;
     });
   }
 
@@ -249,6 +278,70 @@ export class RecordService {
       await recordAudit(tx, { userId, kind: 'DELETED', resourceId: id });
       return true;
     });
+  }
+
+  /**
+   * Undo for "Open Saved Record" (D8): only a record hidden that way, only within RESTORE_WINDOW_MS, only the
+   * patient's own. Anything else, including a record that was deleted on purpose, is a plain 404.
+   */
+  async restore(userId: string, patientProfileId: string, id: string, now: Date = new Date()): Promise<RecordResult<RecordDetail>> {
+    return runTransaction(this.prisma, async (tx) => {
+      const changed = await tx.healthRecord.updateMany({
+        where: {
+          id,
+          patientProfileId,
+          deletedReason: OPEN_SAVED_REASON,
+          deletedAt: { not: null, gte: new Date(now.getTime() - RESTORE_WINDOW_MS) },
+        },
+        data: { deletedAt: null, deletedReason: null },
+      });
+      if (changed.count !== 1) return NOT_FOUND;
+      await recordAudit(tx, { userId, kind: 'RESTORED', resourceId: id });
+      const row = await tx.healthRecord.findFirstOrThrow({ where: { id, patientProfileId }, include: recordInclude });
+      return { ok: true as const, value: toDetail(row) };
+    });
+  }
+
+  /**
+   * A PDF page as a PNG for the crop view: `page` is the page of the PDF file (1-based). Fail closed: a page
+   * outside the file (or outside a split record's pages) is a 400, another patient's page is a 404, and a
+   * renderer that is missing or fails is a 503. The image is cached under documents/<patient>/<uuid>.
+   */
+  async renderPage(
+    patientProfileId: string,
+    recordId: string,
+    pageId: string,
+    pdfPage: number,
+  ): Promise<RecordResult<{ signedUrl: string; expiresInSeconds: number; mimeType: 'image/png'; page: number }>> {
+    const row = await this.prisma.healthRecordPage.findFirst({
+      where: { id: pageId, recordId, patientProfileId, record: { deletedAt: null } },
+      include: { document: true },
+    });
+    if (!row) return { ok: false, status: 404, code: 'NOT_FOUND', message: 'Page not found' };
+    const doc = row.document;
+    if (doc.mimeType !== 'application/pdf') return { ok: false, status: 400, code: 'NOT_A_PDF', message: 'Only a PDF page can be drawn' };
+    const total = doc.pageCount;
+    if (total == null || total < 1) return { ok: false, status: 400, code: 'INVALID_PAGE', message: 'This file has no page count' };
+    const from = row.pdfPageFrom ?? 1;
+    const to = Math.min(row.pdfPageTo ?? total, total);
+    if (!Number.isInteger(pdfPage) || pdfPage < from || pdfPage > to) {
+      return { ok: false, status: 400, code: 'INVALID_PAGE', message: `Page must be from ${from} to ${to}` };
+    }
+    const key = renderStorageKey(patientProfileId, doc.id, pdfPage);
+    try {
+      const cached = await this.storage.checkObjectExists(key, patientProfileId);
+      if (!cached.exists) {
+        const pdf = await this.storage.getObjectBuffer(doc.storageKey, patientProfileId);
+        const png = await this.renderer.render(pdf, pdfPage);
+        await this.storage.putObject(key, patientProfileId, png, 'image/png');
+      }
+      const signedUrl = await this.storage.getDownloadSignedUrl(key, patientProfileId);
+      return { ok: true, value: { signedUrl, expiresInSeconds: SIGNED_URL_SECONDS, mimeType: 'image/png', page: pdfPage } };
+    } catch (err) {
+      if (err instanceof RenderUnavailableError) return { ok: false, status: 503, code: 'RENDER_UNAVAILABLE', message: 'This page could not be drawn right now' };
+      if (err instanceof Error && /not found/i.test(err.message)) return { ok: false, status: 404, code: 'NOT_FOUND', message: 'Page not found' };
+      throw err;
+    }
   }
 
   async pageSignedUrl(

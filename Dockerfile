@@ -29,8 +29,9 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=4000
 
-# Install OpenSSL for Prisma engine compatibility on Alpine
-RUN apk add --no-cache openssl libc6-compat
+# Install OpenSSL for Prisma engine compatibility on Alpine, and poppler-utils (pdftoppm) to draw a PDF page
+# as an image for the crop view (records/page-render.ts).
+RUN apk add --no-cache openssl libc6-compat poppler-utils
 
 # Install only production dependencies + prisma CLI for migrations
 COPY package*.json ./

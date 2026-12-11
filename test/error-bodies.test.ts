@@ -41,6 +41,8 @@ const ROUTES_WITH_PARAMS = [
   'PATCH /api/v1/records/:id',
   'DELETE /api/v1/records/:id',
   'GET /api/v1/records/:id/pages/:pageId/signed-url',
+  'GET /api/v1/records/:id/pages/:pageId/render',
+  'POST /api/v1/records/:id/restore',
   'GET /api/v1/records/:id/reading',
   'POST /api/v1/records/:id/read',
   'POST /api/v1/records/:id/type',

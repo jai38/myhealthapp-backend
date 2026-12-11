@@ -56,6 +56,7 @@ import { TimelineRepository, PrismaTimelineRepository } from './modules/timeline
 import { PatientProfileRepository, PrismaPatientProfileRepository } from './modules/auth/patient-profile-repository.js';
 import { createDocumentRouter } from './modules/documents/routes.js';
 import { RecordService } from './modules/records/records.js';
+import type { PdfPageRenderer } from './modules/records/page-render.js';
 import { ReadingService } from './modules/records/reading-service.js';
 import { ReviewService } from './modules/records/review-service.js';
 import { createRecordRouter } from './modules/records/routes.js';
@@ -84,6 +85,8 @@ export interface AppOptions {
   readingDispatcher?: ReadingDispatcher;
   /** Tests that drive reading by hand turn the automatic start off. */
   readingAutoStart?: boolean;
+  /** Draws a PDF page as a PNG for the crop view. Tests pass a fake; the default is poppler's pdftoppm. */
+  pageRenderer?: PdfPageRenderer;
   documentService?: DocumentService;
   prescriptionService?: PrescriptionService;
   timelineService?: TimelineService;
@@ -313,7 +316,7 @@ export const createApp = (options?: AppOptions): Express => {
   app.use(
     `${env.API_PREFIX}/records`,
     ...patientGuard,
-    createRecordRouter(new RecordService(getPrismaClient(), storageProvider, readingService), new ReviewService(getPrismaClient(), readingService))
+    createRecordRouter(new RecordService(getPrismaClient(), storageProvider, readingService, options?.pageRenderer), new ReviewService(getPrismaClient(), readingService))
   );
 
   app.use(

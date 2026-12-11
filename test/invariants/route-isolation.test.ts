@@ -103,6 +103,8 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`PATCH ${API}/records/:id`]: { kind: 'owned', params: { id: 'recordId' }, body: () => ({ title: 'renamed by B' }) },
   [`DELETE ${API}/records/:id`]: { kind: 'owned', params: { id: 'recordId' } },
   [`GET ${API}/records/:id/pages/:pageId/signed-url`]: { kind: 'owned', params: { id: 'recordId', pageId: 'recordPageId' } },
+  [`GET ${API}/records/:id/pages/:pageId/render`]: { kind: 'owned', params: { id: 'recordId', pageId: 'recordPageId' }, query: '?page=1' },
+  [`POST ${API}/records/:id/restore`]: { kind: 'owned', params: { id: 'recordId' } },
 
   // ---- reading on records (Plan v2 Phase 5 T1) ----
   [`GET ${API}/records/:id/reading`]: { kind: 'owned', params: { id: 'readRecordId' } },

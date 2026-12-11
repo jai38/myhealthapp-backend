@@ -761,6 +761,8 @@ model HealthRecord {
   createdAt          DateTime  @default(now()) @map("created_at")
   updatedAt          DateTime  @updatedAt @map("updated_at")
   deletedAt          DateTime? @map("deleted_at")
+  /// Why the record is hidden, when that matters: "open_saved" is the only value, and only it can be restored.
+  deletedReason      String?   @map("deleted_reason")
 
   patientProfile  PatientProfile       @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
   previousVersion HealthRecord?        @relation("RecordVersions", fields: [previousVersionId], references: [id], onDelete: SetNull)
