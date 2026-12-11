@@ -210,7 +210,9 @@ describe('Phase 6: health profile and allergies (tasks 5 and 6)', () => {
       // Plan v2 Phase 6 D10 and Phase 7 D8: the medicine engine and reconcile read the allergen words only through the one
       // shared matcher (health-profile/allergy-matcher.ts), for information-only flags. They never block or change anything
       // of the allergy, and reconcile blocks only "Track" for a matching line (checked in test/reconcile.test.ts).
-      expect(offenders.filter((f) => !f.startsWith('modules/health-profile/')).sort()).toEqual(['app.ts', 'modules/medicines/service.ts', 'modules/reconcile/service.ts']);
+      expect(offenders.filter((f) => !f.startsWith('modules/health-profile/')).sort()).toEqual(['app.ts', 'modules/medical-timeline/service.ts', 'modules/medicines/service.ts', 'modules/reconcile/service.ts']);
+      // Plan v2 Phase 9 T3: the medical timeline lists the person's dated reactions through health-profile/dated-reactions.ts,
+      // which stays in this module; the timeline itself never touches the allergy table.
       // Neither of them touches the allergy table itself: one reader, in the matcher.
       for (const f of ['modules/medicines/service.ts', 'modules/reconcile/service.ts']) {
         expect(fs.readFileSync(path.join(root, f), 'utf8').match(/prisma\.allergy\.\w+|tx\.allergy\.\w+/g) ?? [], f).toEqual([]);

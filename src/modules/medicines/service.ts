@@ -1,6 +1,7 @@
 import { Prisma, type PrismaClient, type Course, type ScheduleVersion, type IntakeEntry } from '@prisma/client';
 import { runTransaction } from '../persistence/database.js';
 import { recordMedicineAudit } from './audit.js';
+import { writeCourseEvent } from './course-events.js';
 import {
   doseStatus,
   effectiveStatus,
@@ -542,6 +543,8 @@ export class MedicineService {
         ...(s ? { schedules: { create: this.versionDataFor(pid, 1, s, null) } } : {}),
       },
     });
+    // D5: a scheduled course Started on its first start date. A "Prescribed, not started" course (no schedule) has none (rule 11).
+    if (s) await writeCourseEvent(tx, { pid, courseId: course.id, type: 'STARTED', on: s.startDate });
     await recordMedicineAudit(tx, { userId, kind: extra.previousCourseId ? 'COURSE_RESTARTED' : 'COURSE_CREATED', resourceId: course.id });
     return course.id;
   }
@@ -704,6 +707,9 @@ export class MedicineService {
   ): Promise<void> {
     await tx.scheduleVersion.create({ data: { courseId: id, ...this.versionDataFor(pid, after + 1, s, now) } });
     if (Object.keys(courseData).length > 0) await tx.course.update({ where: { id }, data: courseData });
+    // D5: a resume and an extension are events; a schedule edit is not.
+    if (audit === 'COURSE_RESUMED') await writeCourseEvent(tx, { pid, courseId: id, type: 'RESUMED', on: localDate(now, s.timeZone) });
+    if (audit === 'COURSE_EXTENDED') await writeCourseEvent(tx, { pid, courseId: id, type: 'EXTENDED', on: localDate(now, s.timeZone), newEndDate: s.endDate });
     await recordMedicineAudit(tx, { userId, kind: audit, resourceId: id });
   }
 
@@ -728,7 +734,8 @@ export class MedicineService {
 
   async pauseIn(tx: Prisma.TransactionClient, userId: string, id: string, tz: string, now: Date, reason: string | null): Promise<void> {
     await this.closeLatest(tx, id, now);
-    await tx.course.update({ where: { id }, data: { status: 'PAUSED', pausedOn: isoToDate(localDate(now, tz)), pauseReason: reason } });
+    const paused = await tx.course.update({ where: { id }, data: { status: 'PAUSED', pausedOn: isoToDate(localDate(now, tz)), pauseReason: reason } });
+    await writeCourseEvent(tx, { pid: paused.patientProfileId, courseId: id, type: 'PAUSED', on: localDate(now, tz), reason });
     await recordMedicineAudit(tx, { userId, kind: 'COURSE_PAUSED', resourceId: id });
   }
 
@@ -767,7 +774,8 @@ export class MedicineService {
   async stopIn(tx: Prisma.TransactionClient, userId: string, id: string, tz: string, stoppedOn: string, reason: string | null): Promise<void> {
     // From the start of the stop date: later doses are gone, earlier ones and their history stay.
     await this.closeLatest(tx, id, zonedToInstant(stoppedOn, '00:00', tz));
-    await tx.course.update({ where: { id }, data: { status: 'DISCONTINUED', stoppedOn: isoToDate(stoppedOn), stopReason: reason, pausedOn: null, pauseReason: null } });
+    const stopped = await tx.course.update({ where: { id }, data: { status: 'DISCONTINUED', stoppedOn: isoToDate(stoppedOn), stopReason: reason, pausedOn: null, pauseReason: null } });
+    await writeCourseEvent(tx, { pid: stopped.patientProfileId, courseId: id, type: 'STOPPED', on: stoppedOn, reason });
     await recordMedicineAudit(tx, { userId, kind: 'COURSE_STOPPED', resourceId: id });
   }
 
@@ -780,6 +788,7 @@ export class MedicineService {
     await runTransaction(this.prisma, async (tx) => {
       await this.closeLatest(tx, id, now);
       await tx.course.update({ where: { id }, data: { status: 'COMPLETED', completedOn: isoToDate(localDate(now, tz)), pausedOn: null, pauseReason: null } });
+      await writeCourseEvent(tx, { pid, courseId: id, type: 'COMPLETED', on: localDate(now, tz) });
       await recordMedicineAudit(tx, { userId, kind: 'COURSE_COMPLETED', resourceId: id });
     });
     return this.getCourse(pid, id, tz);
@@ -799,7 +808,9 @@ export class MedicineService {
     if (status !== 'COMPLETED' || !latest) throw conflict('COURSE_NOT_ACTIVE', 'This medicine is already stopped or finished');
     if (course.status === 'ACTIVE') {
       await runTransaction(this.prisma, async (tx) => {
-        await tx.course.update({ where: { id }, data: { status: 'COMPLETED', completedOn: latest.endDate ?? isoToDate(localDate(now, latest.timeZone)) } });
+        const completedOn = latest.endDate ?? isoToDate(localDate(now, latest.timeZone));
+        await tx.course.update({ where: { id }, data: { status: 'COMPLETED', completedOn } });
+        await writeCourseEvent(tx, { pid, courseId: id, type: 'COMPLETED', on: dateToIso(completedOn) });
         await recordMedicineAudit(tx, { userId, kind: 'COURSE_COMPLETED', resourceId: id });
       });
     }
@@ -916,6 +927,23 @@ export class MedicineService {
         },
       });
       await tx.intakeEntry.createMany({ data: rows.map((r) => ({ courseId: course.id, patientProfileId: pid, status: 'taken', ...r })) });
+      // D5: one "Took" event for the timeline, dated as the person gave it (a day, a span, or a month). Never a confirmed dose.
+      const dayOf = (r: Row) => (r.rangeFrom ? dateToIso(r.rangeFrom) : localDate(r.actualAt!, tz));
+      const endOf = (r: Row) => (r.rangeTo ? dateToIso(r.rangeTo) : dayOf(r));
+      const firstDay = rows.map(dayOf).sort()[0]!;
+      const lastDay = rows.map(endOf).sort().reverse()[0]!;
+      const label = w.type === 'once' ? w.approximate?.label : undefined;
+      const monthly = w.type === 'period' || label === 'this_month' || label === 'earlier';
+      const approximate = w.type === 'period' ? w.approximate === true : label !== undefined && label !== 'today' && label !== 'yesterday';
+      await writeCourseEvent(tx, {
+        pid,
+        courseId: course.id,
+        type: 'RECORDED',
+        on: monthly ? `${firstDay.slice(0, 7)}-01` : firstDay,
+        to: monthly ? `${lastDay.slice(0, 7)}-01` : lastDay,
+        precision: monthly ? 'MONTH' : 'DAY',
+        approximate,
+      });
       await recordMedicineAudit(tx, { userId, kind: 'MEDICINE_RECORDED', resourceId: course.id });
       return course.id;
     });

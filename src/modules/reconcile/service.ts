@@ -8,6 +8,7 @@ import { effectiveStatus, latestVersion, readTimeAmounts, type CourseStatus, typ
 import { MedicineError, type DetailsInput, type MedicineService, type ScheduleInput } from '../medicines/service.js';
 import { dateToIso, DEFAULT_TIME_ZONE, isoToDate, localDate, zonedToInstant } from '../medicines/time.js';
 import { recordMedicineAudit } from '../medicines/audit.js';
+import { writeCourseEvent } from '../medicines/course-events.js';
 import { recordReconcileAudit, type ReconcileAuditKind } from './audit.js';
 import {
   allowedDecisions,
@@ -898,6 +899,8 @@ export class ReconcileService {
             if (!c || c.status !== 'INACTIVE') return conflict('ALREADY_APPLIED', 'This line was already decided');
             await tx.scheduleVersion.create({ data: { courseId: c.id, ...this.medicines.versionDataFor(pid, 1, s, null) } });
             await tx.course.update({ where: { id: c.id }, data: { status: 'ACTIVE' } });
+            // D5: the earlier "Prescribed, not started" course is Started now, on its first start date.
+            await writeCourseEvent(tx, { pid, courseId: c.id, type: 'STARTED', on: s.startDate });
             await recordMedicineAudit(tx, { userId, kind: 'COURSE_CREATED', resourceId: c.id });
             await save({ courseId: c.id });
             return ok({ courseId: c.id });

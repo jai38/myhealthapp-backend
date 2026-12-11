@@ -85,6 +85,8 @@ import { NotificationService } from './modules/notifications/service.js';
 import { createCheckReminderRouter, createDeviceSettingsRouter, createNotificationRouter } from './modules/notifications/routes.js';
 import { ConditionService } from './modules/conditions/service.js';
 import { createConditionRouter, createRecordsSummaryRouter } from './modules/conditions/routes.js';
+import { MedicalTimelineService } from './modules/medical-timeline/service.js';
+import { createMedicalTimelineRouter } from './modules/medical-timeline/routes.js';
 import { pushSenderFromToken, type PushSender } from './modules/notifications/push.js';
 
 export interface AppOptions {
@@ -342,13 +344,14 @@ export const createApp = (options?: AppOptions): Express => {
   const recordsRouter = express.Router();
   recordsRouter.use(
     // Plan v2 Phase 9: /records/summary sits before /records/:id.
-    createRecordsSummaryRouter(getPrismaClient()),
+    createRecordsSummaryRouter(getPrismaClient(), options?.now),
     createRecordRouter(new RecordService(getPrismaClient(), storageProvider, readingService, options?.pageRenderer), new ReviewService(getPrismaClient(), readingService)),
     createReconcileRouter(reconcileService),
     createCheckReminderRouter(notificationService),
   );
   app.use(`${env.API_PREFIX}/records`, ...patientGuard, recordsRouter);
   app.use(`${env.API_PREFIX}/conditions`, ...patientGuard, createConditionRouter(new ConditionService(getPrismaClient(), options?.now)));
+  app.use(`${env.API_PREFIX}/medical-timeline`, ...patientGuard, createMedicalTimelineRouter(new MedicalTimelineService(getPrismaClient())));
   app.use(`${env.API_PREFIX}/tasks`, ...patientGuard, createTaskRouter(reconcileService));
   app.use(`${env.API_PREFIX}/notifications`, ...patientGuard, createNotificationRouter(notificationService, medicineService));
 
