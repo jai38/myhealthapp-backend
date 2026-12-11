@@ -46,9 +46,17 @@ export const ScheduleSchema = z
     remindersOn: z.boolean().optional(),
     /** Phase 8 D6: only for every few hours. */
     everyHoursReminder: z.enum(['every_dose', 'first_dose']).optional(),
+    /** Phase 8 D14 (RX-MAT-13): an amount as typed for some of `times`, keyed by time. Stored exactly as typed. */
+    amounts: z.record(z.string().max(5), z.string().max(200).trim().max(100)).optional(),
   })
   .strict()
   .superRefine((v, ctx) => {
+    if (v.amounts) {
+      const keys = Object.keys(v.amounts);
+      if (keys.length > 12) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['amounts'], message: 'Too many amounts' });
+      if ((v.asNeeded || v.everyHours) && keys.length > 0) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['amounts'], message: 'Amounts for each time are not available for as-needed or every-few-hours medicines' });
+      else for (const k of keys) if (!v.times.includes(k)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['amounts', k], message: 'An amount must be for one of the times' });
+    }
     if (v.asNeeded) {
       if (v.times.length > 0 || v.days.length > 0 || v.endDate || v.intervalDays || v.everyHours) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [], message: 'A when-needed medicine has no times, days or end date' });
     } else if (v.everyHours) {

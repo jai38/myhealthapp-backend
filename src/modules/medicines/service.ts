@@ -15,6 +15,7 @@ import {
   type EntryFacts,
   type Slot,
   type VersionFacts,
+  readTimeAmounts,
   dueNowEnd,
   doseDay,
 } from './engine.js';
@@ -78,6 +79,8 @@ export interface ScheduleInput {
   remindersOn?: boolean;
   /** Phase 8 D6: for every few hours, remind at every dose (default) or only the first of the day. */
   everyHoursReminder?: 'every_dose' | 'first_dose';
+  /** Phase 8 D14: an amount as typed for some of `times`, keyed by time. Never parsed or converted. Not with as-needed or every-few-hours. */
+  amounts?: Record<string, string>;
 }
 
 export type ApproxLabel = 'today' | 'yesterday' | 'this_week' | 'about_2_weeks_ago' | 'this_month' | 'earlier';
@@ -135,6 +138,7 @@ const toFacts = (v: ScheduleVersion): VersionFacts => ({
   effectiveUntil: v.effectiveUntil,
   remindersOn: v.remindersOn,
   everyHoursReminder: v.everyHoursReminder === 'first_dose' ? 'first_dose' : 'every_dose',
+  timeAmounts: readTimeAmounts(v.timeAmounts),
 });
 
 const entryFacts = (e: IntakeEntry): EntryFacts => ({ id: e.id, status: e.status as EntryFacts['status'], actualAt: e.actualAt, skipReason: e.skipReason });
@@ -153,7 +157,10 @@ export interface DoseView {
   kind: CourseKind;
   strength: string | null;
   form: string | null;
+  /** The course's amount (unchanged). */
   amountPerDose: string | null;
+  /** The effective amount for this time: the one typed for it, else amountPerDose, else null. Never worked out. */
+  amount: string | null;
   scheduledDate: string;
   scheduledTime: string;
   scheduledAt: string;
@@ -437,9 +444,16 @@ export class MedicineService {
     const today = localDate(now, timeZone);
     const none = { intervalDays: null, intervalHours: null, intervalFrom: null, intervalTo: null };
     if (input.everyHoursReminder === 'first_dose' && !input.everyHours) throw invalid('schedule.everyHoursReminder', 'Only for every few hours');
+    const given = Object.entries(input.amounts ?? {}).map(([k, v]) => [k, v.trim()] as const).filter(([, v]) => v !== '');
+    if ((input.asNeeded || input.everyHours) && given.length > 0) throw invalid('schedule.amounts', 'Amounts for each time are not available for as-needed or every-few-hours medicines');
+    for (const [k, v] of given) {
+      if (!input.times.includes(k)) throw invalid(`schedule.amounts.${k}`, 'An amount must be for one of the times');
+      if (v.length > 100) throw invalid(`schedule.amounts.${k}`, 'At most 100 characters');
+    }
+    const timeAmounts = given.length > 0 ? Object.fromEntries(given.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : null;
     if (input.asNeeded) {
       if (input.times.length > 0 || input.days.length > 0 || input.endDate || input.intervalDays || input.everyHours) throw invalid('schedule', 'A when-needed medicine has no times, days or end date');
-      return { timesOfDay: [], daysOfWeek: [], startDate: input.startDate ?? today, endDate: null, asNeeded: true, timeZone, remindersOn: input.remindersOn === true, everyHoursReminder: 'every_dose' as const, ...none };
+      return { timesOfDay: [], daysOfWeek: [], startDate: input.startDate ?? today, endDate: null, asNeeded: true, timeZone, remindersOn: input.remindersOn === true, everyHoursReminder: 'every_dose' as const, timeAmounts: null, ...none };
     }
     if (input.intervalDays && input.everyHours) throw invalid('schedule', 'Choose either every few days or every few hours');
     if (input.intervalDays && input.days.length > 0) throw invalid('schedule.days', 'Every few days has no weekdays');
@@ -477,6 +491,7 @@ export class MedicineService {
       timeZone,
       remindersOn: input.remindersOn === true,
       everyHoursReminder: input.everyHoursReminder ?? 'every_dose',
+      timeAmounts,
       intervalDays: input.intervalDays ?? null,
       intervalHours,
       intervalFrom,
@@ -546,6 +561,8 @@ export class MedicineService {
       timeZone: s.timeZone,
       remindersOn: s.remindersOn,
       everyHoursReminder: s.everyHoursReminder,
+      // Json column: no amounts is a database NULL, never an empty object.
+      timeAmounts: s.timeAmounts ?? Prisma.DbNull,
       effectiveFrom,
     };
   }
@@ -1034,6 +1051,8 @@ export interface NormalizedSchedule {
   timeZone: string;
   remindersOn: boolean;
   everyHoursReminder: 'every_dose' | 'first_dose';
+  /** Phase 8 D14: amounts as typed, keyed by time; null when none. */
+  timeAmounts: Record<string, string> | null;
   intervalDays: number | null;
   intervalHours: number | null;
   intervalFrom: string | null;
@@ -1051,6 +1070,8 @@ function copyOfVersion(v: ScheduleVersion, over: { endDate?: string }): Normaliz
     timeZone: v.timeZone,
     remindersOn: v.remindersOn,
     everyHoursReminder: v.everyHoursReminder === 'first_dose' ? 'first_dose' : 'every_dose',
+    // Pause, resume and extend keep the amounts the version had.
+    timeAmounts: Object.keys(readTimeAmounts(v.timeAmounts)).length > 0 ? readTimeAmounts(v.timeAmounts) : null,
     intervalDays: v.intervalDays,
     intervalHours: v.intervalHours,
     intervalFrom: v.intervalFrom,
@@ -1071,6 +1092,8 @@ function scheduleView(v: VersionFacts) {
     timeZone: v.timeZone,
     remindersOn: v.remindersOn === true,
     everyHoursReminder: v.everyHoursReminder === 'first_dose' ? ('first_dose' as const) : ('every_dose' as const),
+    /** Phase 8 D14: amounts as typed, keyed by time. An empty object when none (the course's amountPerDose applies). */
+    amounts: v.timeAmounts ?? {},
   };
 }
 
@@ -1130,6 +1153,7 @@ function buildDose(course: Course, slot: Slot, next: Slot | undefined, entry: In
     strength: course.strength,
     form: course.form,
     amountPerDose: course.amountPerDose,
+    amount: slot.amount ?? course.amountPerDose,
     scheduledDate: slot.date,
     scheduledTime: slot.time,
     scheduledAt: slot.at.toISOString(),

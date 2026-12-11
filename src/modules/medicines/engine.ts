@@ -37,6 +37,16 @@ export interface VersionFacts {
   remindersOn?: boolean;
   /** Phase 8 D6: every few hours, remind at every dose or only the first of the day. */
   everyHoursReminder?: 'every_dose' | 'first_dose';
+  /** Phase 8 D14: an amount as typed for some of the times, keyed by time. Absent or empty means the course's amountPerDose applies. */
+  timeAmounts?: Record<string, string>;
+}
+
+/** Reads the stored per-time amounts defensively: only string values are kept, exactly as stored (never parsed or converted). */
+export function readTimeAmounts(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) if (typeof v === 'string') out[k] = v;
+  return out;
 }
 
 export interface Slot {
@@ -46,6 +56,8 @@ export interface Slot {
   time: string;
   at: Date;
   versionId: string;
+  /** The amount typed for this time on its schedule version, or null (then the course's amountPerDose applies). */
+  amount: string | null;
 }
 
 export interface EntryFacts {
@@ -75,7 +87,7 @@ export function slotsBetween(versions: readonly VersionFacts[], fromDate: string
         if (v.effectiveUntil && at >= v.effectiveUntil) continue;
         // A later version takes over from its own start; earlier doses keep the times they had.
         if (next?.effectiveFrom && at >= next.effectiveFrom) continue;
-        out.push({ date, time, at, versionId: v.id });
+        out.push({ date, time, at, versionId: v.id, amount: v.timeAmounts?.[time] ?? null });
       }
     }
   });
