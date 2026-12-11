@@ -57,6 +57,7 @@ export const ScheduleSchema = z
       if ((v.asNeeded || v.everyHours) && keys.length > 0) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['amounts'], message: 'Amounts for each time are not available for as-needed or every-few-hours medicines' });
       else for (const k of keys) if (!v.times.includes(k)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['amounts', k], message: 'An amount must be for one of the times' });
     }
+    if (v.asNeeded && v.remindersOn === true) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['remindersOn'], message: 'A when-needed medicine has no reminders' });
     if (v.asNeeded) {
       if (v.times.length > 0 || v.days.length > 0 || v.endDate || v.intervalDays || v.everyHours) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [], message: 'A when-needed medicine has no times, days or end date' });
     } else if (v.everyHours) {

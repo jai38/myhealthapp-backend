@@ -451,6 +451,7 @@ export class MedicineService {
       if (v.length > 100) throw invalid(`schedule.amounts.${k}`, 'At most 100 characters');
     }
     const timeAmounts = given.length > 0 ? Object.fromEntries(given.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : null;
+    if (input.asNeeded && input.remindersOn === true) throw invalid('schedule.remindersOn', 'A when-needed medicine has no reminders');
     if (input.asNeeded) {
       if (input.times.length > 0 || input.days.length > 0 || input.endDate || input.intervalDays || input.everyHours) throw invalid('schedule', 'A when-needed medicine has no times, days or end date');
       return { timesOfDay: [], daysOfWeek: [], startDate: input.startDate ?? today, endDate: null, asNeeded: true, timeZone, remindersOn: input.remindersOn === true, everyHoursReminder: 'every_dose' as const, timeAmounts: null, ...none };

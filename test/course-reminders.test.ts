@@ -107,13 +107,35 @@ describe('PATCH /courses/:id/reminders', () => {
     });
 
     it('turning reminders on for a when-needed medicine is 400; turning them off is fine', async () => {
-      const c = await create({ asNeeded: true, remindersOn: true });
+      const c = await create({ asNeeded: true });
       const on = await as(a).patch(`/courses/${c.id}/reminders`, { remindersOn: true });
       expect(on.status).toBe(400);
       expect(JSON.stringify(on.body.error.fields)).toContain('remindersOn');
       const off = await as(a).patch(`/courses/${c.id}/reminders`, { remindersOn: false });
       expect(off.status).toBe(200);
       expect(off.body.data.schedule.remindersOn).toBe(false);
+    });
+
+    it('a when-needed schedule with reminders on is 400 at remindersOn on every route; remindersOn false still works', async () => {
+      const body = { kind: 'medicine', nameAsWritten: 'Testmed A 500 mg', amountPerDose: '1 tablet' };
+      const bad = await as(a).post('/courses', { ...body, schedule: { asNeeded: true, remindersOn: true } });
+      expect(bad.status).toBe(400);
+      expect(bad.body.error.code).toBe('VALIDATION_ERROR');
+      expect(JSON.stringify(bad.body.error.fields)).toContain('schedule.remindersOn');
+      const ok = await as(a).post('/courses', { ...body, schedule: { asNeeded: true, remindersOn: false } });
+      expect(ok.status, JSON.stringify(ok.body)).toBe(201);
+      expect(ok.body.data.schedule.remindersOn).toBe(false);
+
+      const put = await request(app).put(`${API}/courses/${ok.body.data.id}/schedule`).set('Authorization', a.token).send({ asNeeded: true, remindersOn: true });
+      expect(put.status).toBe(400);
+      expect(JSON.stringify(put.body.error.fields)).toContain('remindersOn');
+      const putOk = await request(app).put(`${API}/courses/${ok.body.data.id}/schedule`).set('Authorization', a.token).send({ asNeeded: true, remindersOn: false });
+      expect(putOk.status, JSON.stringify(putOk.body)).toBe(200);
+
+      const fresh = await create({ times: ['08:00'] });
+      const nc = await as(a).post(`/courses/${fresh.id}/new-course`, { schedule: { asNeeded: true, remindersOn: true } });
+      expect(nc.status).toBe(400);
+      expect(JSON.stringify(nc.body.error.fields)).toContain('schedule.remindersOn');
     });
 
     it('a recorded course with no schedule is 409 COURSE_NOT_SCHEDULED', async () => {
