@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { fieldErrors } from '../../middleware/validation.js';
 import type { HealthProfileService } from './service.js';
 import { requireUuidParams } from '../../middleware/ids.js';
+import { matchAllergies, mostSevere, type AllergyFacts } from './allergy-matcher.js';
 
 const oneDecimal = (n: number) => Number.isFinite(n) && Math.round(n * 10) / 10 === n;
 const measuredValue = z.number().positive().refine(oneDecimal, 'At most one decimal place');
@@ -55,6 +56,8 @@ const NewAllergySchema = z
 const EditAllergySchema = z.object({ ...allergyFields, allergenAsTyped: allergyFields.allergenAsTyped.optional() }).strict();
 const RemoveSchema = z.object({ reason: z.enum(['ADDED_BY_MISTAKE', 'RULED_OUT', 'OTHER']).optional() }).strict();
 
+const MatchQuerySchema = z.object({ name: z.string().trim().min(1).max(200) }).strict();
+
 function invalid(res: Response, error: z.ZodError): void {
   res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid request', fields: fieldErrors(error) } });
 }
@@ -66,7 +69,11 @@ function send(res: Response, result: { ok: false; status: number; code: string; 
 /**
  * Mounted at /patient behind the access guard: the patient is always the token's, never a client id.
  */
-export function createHealthProfileRouter(service: HealthProfileService, courseNames: (pid: string) => Promise<Array<{ courseId: string; nameAsWritten: string; status: string }>> = async () => []): Router {
+export function createHealthProfileRouter(
+  service: HealthProfileService,
+  courseNames: (pid: string) => Promise<Array<{ courseId: string; nameAsWritten: string; status: string }>> = async () => [],
+  allergyFacts: (pid: string) => Promise<AllergyFacts[]> = async () => [],
+): Router {
   const router = Router();
   requireUuidParams(router, ['id', 'reactionId'], { code: 'NOT_FOUND', message: 'Allergy not found' });
   const ids = (req: Request) => ({ userId: req.authContext!.userId, pid: req.authContext!.patientProfileId });
@@ -96,6 +103,24 @@ export function createHealthProfileRouter(service: HealthProfileService, courseN
   router.get('/allergies/suggestions', (req: Request, res: Response) => {
     const q = typeof req.query.q === 'string' ? req.query.q.slice(0, 50) : '';
     res.status(200).json({ data: { suggestions: service.suggestions(q) } });
+  });
+
+  // Information only: the same matcher as courses and reconcile, over the caller's own active entries. Writes nothing, audits nothing, logs nothing.
+  router.get('/allergies/match', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = MatchQuerySchema.safeParse(req.query);
+      if (!parsed.success) return invalid(res, parsed.error);
+      const entries = matchAllergies(parsed.data.name, await allergyFacts(ids(req).pid));
+      res.status(200).json({
+        data: {
+          matches: entries.map((a) => ({
+            allergyId: a.id, allergenAsTyped: a.allergenAsTyped, kind: a.kind, certainty: a.certainty, howSureAnswered: a.certaintySet, mostSevere: mostSevere(a),
+          })),
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
   router.get('/allergies/removed', async (req: Request, res: Response, next: NextFunction) => {

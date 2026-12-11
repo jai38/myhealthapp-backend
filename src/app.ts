@@ -14,6 +14,7 @@ import {
   PrismaHealthProfileStore,
   type HealthProfileStore,
 } from './modules/health-profile/store.js';
+import { loadAllergyFacts } from './modules/health-profile/allergy-matcher.js';
 import { createHealthProfileRouter } from './modules/health-profile/routes.js';
 import { createImplantRouter, createEmergencyContactRouter } from './modules/health-profile/extra-routes.js';
 import { ImplantService, PrismaImplantStore } from './modules/health-profile/implants.js';
@@ -364,6 +365,7 @@ export const createApp = (options?: AppOptions): Express => {
   patientRouter.use(
     createHealthProfileRouter(healthProfileService, async (pid) =>
       (await getPrismaClient().course.findMany({ where: { patientProfileId: pid }, select: { id: true, nameAsWritten: true, status: true } })).map((c) => ({ courseId: c.id, nameAsWritten: c.nameAsWritten, status: c.status })),
+      (pid) => loadAllergyFacts(getPrismaClient(), pid),
     ),
     createImplantRouter(new ImplantService(new PrismaImplantStore(getPrismaClient()))),
     createEmergencyContactRouter(new EmergencyContactService(new PrismaEmergencyContactStore(getPrismaClient()))),
