@@ -164,6 +164,7 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`PATCH ${API}/courses/:id`]: { kind: 'owned', params: { id: 'courseId' }, body: () => ({ notes: 'x' }) },
   [`DELETE ${API}/courses/:id`]: { kind: 'owned', params: { id: 'courseId' } },
   [`PUT ${API}/courses/:id/schedule`]: { kind: 'owned', params: { id: 'courseId' }, body: () => ({ times: ['09:30'] }) },
+  [`PATCH ${API}/courses/:id/reminders`]: { kind: 'owned', params: { id: 'courseId' }, body: () => ({ remindersOn: true }) },
   [`POST ${API}/courses/:id/pause`]: { kind: 'owned', params: { id: 'courseId' }, body: () => ({}) },
   [`POST ${API}/courses/:id/resume`]: { kind: 'owned', params: { id: 'courseId' }, body: () => ({}) },
   [`POST ${API}/courses/:id/stop`]: { kind: 'owned', params: { id: 'courseId' }, body: () => ({}) },

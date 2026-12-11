@@ -86,6 +86,10 @@ const NewCourseSchema = z
   .strict();
 const PauseSchema = z.object({ reason: optText(500) }).strict();
 const StopSchema = z.object({ stoppedOn: DATE.optional(), reason: optText(500) }).strict();
+const RemindersSchema = z
+  .object({ remindersOn: z.boolean().optional(), everyHoursReminder: z.enum(['every_dose', 'first_dose']).optional() })
+  .strict()
+  .refine((b) => b.remindersOn !== undefined || b.everyHoursReminder !== undefined, 'Send remindersOn or everyHoursReminder');
 const ExtendSchema = z.object({ endDate: DATE }).strict();
 
 const when = z.string().datetime({ offset: true }).transform((s) => new Date(s));
@@ -226,6 +230,13 @@ export function createMedicineRouters(service: MedicineService): { courses: Rout
     if (!parsed.success) return invalid(res, parsed.error);
     const { userId, pid } = who(req);
     res.status(200).json({ data: await service.editSchedule(userId, pid, String(req.params.id), parsed.data) });
+  }));
+
+  courses.patch('/:id/reminders', handle(async (req, res) => {
+    const parsed = RemindersSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return invalid(res, parsed.error);
+    const { userId, pid } = who(req);
+    res.status(200).json({ data: await service.setReminders(userId, pid, String(req.params.id), stripUndefined(parsed.data)) });
   }));
 
   courses.post('/:id/pause', handle(async (req, res) => {

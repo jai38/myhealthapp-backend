@@ -32,6 +32,7 @@ const ROUTES_WITH_PARAMS = [
   'PATCH /api/v1/courses/:id',
   'DELETE /api/v1/courses/:id',
   'PUT /api/v1/courses/:id/schedule',
+  'PATCH /api/v1/courses/:id/reminders',
   'POST /api/v1/courses/:id/pause',
   'POST /api/v1/courses/:id/resume',
   'POST /api/v1/courses/:id/stop',
