@@ -317,6 +317,17 @@ describe('Plan v2 Phase 7 T1: reconcile, tasks and allergy detail', () => {
       expect(await counts()).toMatchObject({ courses: 0, versions: 0, decisions: 0 });
     });
 
+    it('a when-needed schedule with reminders on is refused 400 and creates nothing; reminders off is fine', async () => {
+      const { recordId } = await seed(a, 'prescription', [med('Testmed N', { frequency: 'as needed' })]);
+      const line = (await reconcileOf(a, recordId)).medicines[0];
+      const bad = await confirm(a, recordId, [track(line, { asNeeded: true, remindersOn: true })]);
+      expect(bad.status).toBe(400);
+      expect(JSON.stringify(bad.body.error.fields)).toContain('remindersOn');
+      expect(await counts()).toMatchObject({ courses: 0, versions: 0, decisions: 0 });
+      const ok = await confirm(a, recordId, [track(line, { asNeeded: true, remindersOn: false })]);
+      expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+    });
+
     it('a when-needed line is tracked as needed only: no times, no doses, never Missed', async () => {
       const { recordId } = await seed(a, 'prescription', [med('Testmed N', { frequency: 'as needed' })]);
       const line = (await reconcileOf(a, recordId)).medicines[0];
