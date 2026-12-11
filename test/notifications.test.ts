@@ -210,7 +210,9 @@ describe('Phase 8 T1: notifications', () => {
       expect(f.attention.find((i) => i.type === 'recovery_code_used')).toMatchObject({ title: 'Your recovery code was used', detail: 'Make a new one' });
       // The generic push went to the other phone only, with no name, model or health data.
       expect(c.push.sent).toHaveLength(1);
-      expect(c.push.sent[0]).toMatchObject({ to: TOKEN1, title: 'Signed in on a new phone', data: { type: 'new_phone' } });
+      expect(c.push.sent[0]).toMatchObject({ to: TOKEN1, title: 'Signed in on a new phone', data: { type: 'new_phone', notificationId: np.id } });
+      // The data holds the type and the item uuid, nothing else.
+      expect(Object.keys(c.push.sent[0]!.data ?? {}).sort()).toEqual(['notificationId', 'type']);
       expect(JSON.stringify(c.push.sent)).not.toMatch(/Pixel|Testmed|Asha/);
 
       // Making a new recovery code finishes that item.
@@ -682,7 +684,8 @@ async function createRecordItem(c: Ctx): Promise<void> {
 
 // ---------------------------------------------------------------------------------------------
 describe('Phase 8 D9: the Expo push sender', () => {
-  const msg: PushMessage = { to: TOKEN1, title: 'Signed in on a new phone', body: 'x', data: { type: 'new_phone' }, channelId: 'account_security' };
+  const ITEM = '0b6f6f0e-6d2a-4c53-9a43-7a5f2f1c9e11';
+  const msg: PushMessage = { to: TOKEN1, title: 'Signed in on a new phone', body: 'x', data: { type: 'new_phone', notificationId: ITEM }, channelId: 'account_security' };
 
   it('is off when no access token is set: it sends nothing, calls nothing and logs nothing', async () => {
     const fetchImpl = vi.fn();
@@ -708,7 +711,9 @@ describe('Phase 8 D9: the Expo push sender', () => {
     const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe('https://exp.host/--/api/v2/push/send');
     expect((init.headers as Record<string, string>).Authorization).toBe('Bearer secret-access-token');
-    expect(JSON.parse(String(init.body))[0]).toMatchObject({ to: TOKEN1, title: 'Signed in on a new phone', channelId: 'account_security', data: { type: 'new_phone' } });
+    expect(JSON.parse(String(init.body))[0]).toMatchObject({ to: TOKEN1, title: 'Signed in on a new phone', channelId: 'account_security', data: { type: 'new_phone', notificationId: ITEM } });
+    // Nothing else rides in the data (fetch mocked).
+    expect(Object.keys(JSON.parse(String(init.body))[0].data).sort()).toEqual(['notificationId', 'type']);
   });
 
   it('a failed call is a fixed log line with no token, no body and no response text', async () => {

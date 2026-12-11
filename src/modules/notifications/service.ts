@@ -425,20 +425,26 @@ export class NotificationService {
     }
     const pid = event.patientProfileId;
     if (event.type === 'new_phone') {
-      await runAsPatient(pid, () => createItem(p, { patientProfileId: pid, type: 'new_phone', dedupeKey: `new_phone:${event.deviceId}`, deviceId: event.deviceId }));
-      await this.pushNewPhone(event.userId, event.deviceId);
+      const dedupeKey = `new_phone:${event.deviceId}`;
+      const itemId = await runAsPatient(pid, async () => {
+        await createItem(p, { patientProfileId: pid, type: 'new_phone', dedupeKey, deviceId: event.deviceId });
+        const row = await p.notification.findFirst({ where: { patientProfileId: pid, dedupeKey }, select: { id: true } });
+        return row?.id ?? null;
+      });
+      await this.pushNewPhone(event.userId, event.deviceId, itemId);
       return;
     }
     await runAsPatient(pid, () => createItem(p, { patientProfileId: pid, type: event.type, dedupeKey: `${event.type}:${event.at.getTime()}` }));
   }
 
-  /** The generic alert to the account's other phones. Never any health data, never the new phone's name. */
-  private async pushNewPhone(userId: string, newDeviceId: string): Promise<void> {
+  /** The generic alert to the account's other phones. Never any health data, never the new phone's name. The data holds the type and the bell item's uuid (the same account's own item), so a tap can mark it read. */
+  private async pushNewPhone(userId: string, newDeviceId: string, itemId: string | null): Promise<void> {
     if (!this.push.enabled) return;
     const tokens = await this.prisma.devicePushToken.findMany({ where: { userId, deviceId: { not: newDeviceId }, device: { revokedAt: null } }, select: { token: true } });
     if (tokens.length === 0) return;
+    const data: Record<string, string> = itemId ? { type: 'new_phone', notificationId: itemId } : { type: 'new_phone' };
     const outcome = await this.push.send(
-      tokens.map((t) => ({ to: t.token, title: 'Signed in on a new phone', body: "If this wasn't you, open Ayoreni to sign it out.", data: { type: 'new_phone' }, channelId: 'account_security' })),
+      tokens.map((t) => ({ to: t.token, title: 'Signed in on a new phone', body: "If this wasn't you, open Ayoreni to sign it out.", data: { ...data }, channelId: 'account_security' })),
     );
     if (outcome.invalidTokens.length > 0) await this.prisma.devicePushToken.deleteMany({ where: { token: { in: outcome.invalidTokens } } });
   }
