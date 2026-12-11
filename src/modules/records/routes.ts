@@ -49,7 +49,7 @@ const AddItemSchema = z
     section: z.string().trim().min(1).max(200).optional(),
   })
   .strict();
-const GroupConfirmSchema = z.object({ decision: z.enum(['none', 'unable']).optional() }).strict();
+const GroupConfirmSchema = z.object({ decision: z.enum(['none', 'unable']).optional(), kind: z.string().min(1).max(50).optional() }).strict().refine((v) => v.kind === undefined || v.decision !== undefined, { message: 'A kind needs a decision', path: ['decision'] });
 const SaveSchema = z
   .object({
     duplicate: z.object({ choice: z.enum(['updated_copy', 'different', 'open_saved']), recordId: z.string().uuid().optional() }).strict().optional(),
@@ -271,7 +271,7 @@ export function createRecordRouter(service: RecordService, review: ReviewService
       const parsed = GroupConfirmSchema.safeParse(body(req));
       if (!parsed.success) return invalid(res, parsed.error);
       const { userId, pid } = who(req);
-      const r = await review.confirmGroup(userId, pid, String(req.params.id), String(req.params.group), parsed.data.decision);
+      const r = await review.confirmGroup(userId, pid, String(req.params.id), String(req.params.group), parsed.data.decision, parsed.data.kind);
       send(res, r as Out<Record<string, unknown>>, 200, (v) => {
         const { reading, ...data } = v as { reading: unknown };
         return { data, reading };

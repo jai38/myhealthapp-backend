@@ -3,6 +3,7 @@ import {
   DATE_FIELD_KEYS,
   DOCUMENT_TYPES,
   TYPE_DEFS,
+  canonicalSubtype,
   groupOrder,
   isDocumentType,
   kindDef,
@@ -160,6 +161,11 @@ function normalizeFields(type: DocumentType, group: string, kind: string, raw: u
       continue;
     }
     const literal = text ?? rawValue;
+    if (type === 'other_document' && key === 'subtype') {
+      // The tag is one of the seven subtypes when the reading names one; any other wording stays as printed.
+      out.push({ key, asWritten: literal, readValue: canonicalSubtype(literal) ?? literal, unclear: flaggedUnclear });
+      continue;
+    }
     if (DATE_FIELD_KEYS.has(key)) {
       // The printed wording stays; the reading is an ISO date only when it really is one. Never guessed, never today.
       const iso = validIsoDate(rawValue ?? literal ?? '');

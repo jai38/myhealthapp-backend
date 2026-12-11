@@ -707,7 +707,9 @@ describe('Plan v2 Phase 6 T1: medicine engine', () => {
         'COURSE_SCHEDULE_CHANGED', 'COURSE_PAUSED', 'COURSE_RESUMED', 'COURSE_STOPPED', 'COURSE_DELETED',
       ]);
       expect(medicine.every((r) => /^[0-9a-f-]{36}$/.test(r.resourceId ?? ''))).toBe(true);
-      expect(JSON.stringify(medicine)).not.toMatch(/Testmed|Secret|private|FELT_UNWELL|08:|09:/);
+      // The row's own timestamp is when it was written; leave it out so the clock's hour can't match the dose times.
+      const withoutRowTime = medicine.map(({ createdAt: _rowTime, ...rest }) => rest);
+      expect(JSON.stringify(withoutRowTime)).not.toMatch(/Testmed|Secret|private|FELT_UNWELL|08:|09:/);
     });
 
     it('a body that names a patient is refused on every write route, and creates or changes nothing', async () => {

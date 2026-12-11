@@ -58,13 +58,21 @@ export const ScheduleSchema = z
     }
   });
 
-const CreateSchema = z.object({ ...detailFields, schedule: ScheduleSchema }).strict();
+/** M03 Additional details: only on a new course (create and start-new), as on `POST /medicine-records`. */
+const extraFields = {
+  takenFor: optText(200),
+  suggestedBy: z.enum(['MYSELF', 'DOCTOR', 'PHARMACIST', 'FAMILY_FRIEND']).nullable().optional(),
+  route: optText(50),
+  systemOfMedicine: optText(50),
+};
+
+const CreateSchema = z.object({ ...detailFields, ...extraFields, schedule: ScheduleSchema }).strict();
 const EditDetailsSchema = z
   .object({ ...detailFields, kind: detailFields.kind.optional(), nameAsWritten: detailFields.nameAsWritten.optional() })
   .strict()
   .refine((v) => Object.keys(v).length > 0, 'Nothing to change');
 const NewCourseSchema = z
-  .object({ ...Object.fromEntries(Object.entries(detailFields).map(([k, v]) => [k, v.optional()])), schedule: ScheduleSchema })
+  .object({ ...Object.fromEntries(Object.entries(detailFields).map(([k, v]) => [k, v.optional()])), ...extraFields, schedule: ScheduleSchema })
   .strict();
 const PauseSchema = z.object({ reason: optText(500) }).strict();
 const StopSchema = z.object({ stoppedOn: DATE.optional(), reason: optText(500) }).strict();
@@ -179,9 +187,9 @@ export function createMedicineRouters(service: MedicineService): { courses: Rout
   courses.post('/', handle(async (req, res) => {
     const parsed = CreateSchema.safeParse(req.body);
     if (!parsed.success) return invalid(res, parsed.error);
-    const { schedule, ...details } = parsed.data;
+    const { schedule, takenFor, suggestedBy, route, systemOfMedicine, ...details } = parsed.data;
     const { userId, pid } = who(req);
-    res.status(201).json({ data: await service.createCourse(userId, pid, details, schedule) });
+    res.status(201).json({ data: await service.createCourse(userId, pid, details, schedule, undefined, { takenFor, suggestedBy, route, systemOfMedicine }) });
   }));
 
   courses.get('/', handle(async (req, res) => {

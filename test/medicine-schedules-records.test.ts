@@ -228,6 +228,70 @@ describe('Plan v2 Phase 6: interval schedules (M03) and recorded medicines (M04)
     });
   });
 
+  describe('M03 additional details and M01 recorded range (ui-needs, Phase 6 T2)', () => {
+    const extras = { takenFor: 'Allergy', route: 'Oral', systemOfMedicine: 'Ayurveda', suggestedBy: 'PHARMACIST' };
+    const sched = { times: ['08:00'] };
+    const rec = (when: Record<string, unknown>) => as(a).post('/medicine-records', { kind: 'medicine', nameAsWritten: 'Testmed A 500 mg', when });
+
+    it('POST /courses accepts and returns purpose, route, system of medicine and suggested by; missing stay null', async () => {
+      const res = await as(a).post('/courses', { kind: 'medicine', nameAsWritten: 'Testmed A 500 mg', ...extras, schedule: sched });
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      expect(res.body.data).toMatchObject({ ...extras, normalizedMedicineName: null, recordedRange: null });
+      const got = (await as(a).get(`/courses/${res.body.data.id}`)).body.data;
+      expect(got).toMatchObject(extras);
+      const bare = (await as(a).post('/courses', { kind: 'medicine', nameAsWritten: 'Testmed B', schedule: sched })).body.data;
+      expect(bare).toMatchObject({ takenFor: null, route: null, systemOfMedicine: null, suggestedBy: null });
+      const list = (await as(a).get('/courses?tab=scheduled')).body.data.courses;
+      expect(list.find((c: { id: string }) => c.id === res.body.data.id)).toMatchObject(extras);
+      // A blank value is "not given"; a bad suggestedBy or an unknown key is refused.
+      const blank = await as(a).post('/courses', { kind: 'medicine', nameAsWritten: 'Testmed C', takenFor: '  ', schedule: sched });
+      expect(blank.body.data.takenFor).toBeNull();
+      expect((await as(a).post('/courses', { kind: 'medicine', nameAsWritten: 'Testmed D', suggestedBy: 'NEIGHBOUR', schedule: sched })).status).toBe(400);
+      expect((await as(a).post('/courses', { kind: 'medicine', nameAsWritten: 'Testmed D', takenFor: 'x'.repeat(201), schedule: sched })).status).toBe(400);
+    });
+
+    it('creating a course makes no reminder and no audit row carries the typed words', async () => {
+      await as(a).post('/courses', { kind: 'medicine', nameAsWritten: 'Testmed A 500 mg', ...extras, schedule: sched });
+      const rows = await sys(() => prisma().auditEvent.findMany());
+      expect(JSON.stringify(rows)).not.toContain('Ayurveda');
+      expect(JSON.stringify(rows)).not.toContain('Allergy');
+    });
+
+    it('POST /courses/:id/new-course accepts the extras, and carries the earlier ones over unless changed or cleared', async () => {
+      const first = (await as(a).post('/courses', { kind: 'medicine', nameAsWritten: 'Testmed A 500 mg', ...extras, schedule: sched })).body.data;
+      await as(a).post(`/courses/${first.id}/stop`, {});
+      const carried = await as(a).post(`/courses/${first.id}/new-course`, { schedule: sched });
+      expect(carried.status, JSON.stringify(carried.body)).toBe(201);
+      expect(carried.body.data).toMatchObject(extras);
+      await as(a).post(`/courses/${carried.body.data.id}/stop`, {});
+      const changed = await as(a).post(`/courses/${carried.body.data.id}/new-course`, { schedule: sched, takenFor: 'Cold', route: null, suggestedBy: 'DOCTOR' });
+      expect(changed.body.data).toMatchObject({ takenFor: 'Cold', route: null, suggestedBy: 'DOCTOR', systemOfMedicine: 'Ayurveda' });
+    });
+
+    it("another patient's course is still 404 on new-course with extras", async () => {
+      const first = (await as(a).post('/courses', { kind: 'medicine', nameAsWritten: 'Testmed A 500 mg', schedule: sched })).body.data;
+      const r = await as(b).post(`/courses/${first.id}/new-course`, { schedule: sched, takenFor: 'x' });
+      expect(r.status, JSON.stringify(r.body)).toBe(404);
+    });
+
+    it('a recorded medicine carries recordedRange: months for a period, days otherwise, approximate kept', async () => {
+      const period = (await rec({ type: 'period', fromMonth: '2025-01', toMonth: '2025-03', approximate: true })).body.data;
+      expect(period.recordedRange).toEqual({ from: '2025-01', to: '2025-03', approximate: true });
+      const exactPeriod = (await rec({ type: 'period', fromMonth: '2025-01', toMonth: '2025-03' })).body.data;
+      expect(exactPeriod.recordedRange).toEqual({ from: '2025-01', to: '2025-03', approximate: false });
+      const days = (await rec({ type: 'few_days', from: '2026-12-01', to: '2026-12-03', timesPerDay: 2 })).body.data;
+      expect(days.recordedRange).toEqual({ from: '2026-12-01', to: '2026-12-03', approximate: false });
+      const once = (await rec({ type: 'once', date: '2026-12-09', time: '22:30' })).body.data;
+      expect(once.recordedRange).toEqual({ from: '2026-12-09', to: '2026-12-09', approximate: false });
+      const approx = (await rec({ type: 'once', approximate: { label: 'yesterday' } })).body.data;
+      expect(approx.recordedRange).toEqual({ from: '2026-12-09', to: '2026-12-09', approximate: true });
+      const list = (await as(a).get('/courses?tab=history')).body.data.courses;
+      expect(list.find((c: { id: string }) => c.id === period.id).recordedRange).toEqual({ from: '2025-01', to: '2025-03', approximate: true });
+      const scheduled = (await as(a).post('/courses', { kind: 'medicine', nameAsWritten: 'Testmed Z', schedule: sched })).body.data;
+      expect(scheduled.recordedRange).toBeNull();
+    });
+  });
+
   describe('M04 Record a Medicine Taken', () => {
     const rec = (over: Record<string, unknown> = {}, p: TestPatient = a) => as(p).post('/medicine-records', { kind: 'medicine', nameAsWritten: 'Testmed A 500 mg', ...over });
     const history = async (id: string) => (await as(a).get(`/courses/${id}`)).body.data;

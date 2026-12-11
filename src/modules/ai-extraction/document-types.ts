@@ -50,6 +50,11 @@ export interface GroupDef {
   bulkKinds?: readonly string[];
   /** One item only (the details card). */
   single?: boolean;
+  /**
+   * Kinds that must be there for the record to be Verified: when none is on the record, the person decides that
+   * it is not on the document ("That's Right") or adds it, and until then it counts as one unresolved check.
+   */
+  requiredKinds?: readonly string[];
 }
 
 export interface TypeDef {
@@ -165,6 +170,9 @@ export const TYPE_DEFS: Record<DocumentType, TypeDef> = {
       ]),
       {
         group: 'content',
+        // IMG-C04: the Impression is review-required. A report with none printed (a plain ECG printout) is
+        // settled by the person ("No impression on this report: That's Right") or by adding one.
+        requiredKinds: ['impression'],
         kinds: [
           text('clinicalHistory', false),
           text('technique', false),
@@ -292,6 +300,27 @@ export const TYPE_DEFS: Record<DocumentType, TypeDef> = {
     ],
   },
 };
+
+/** DOC-09 subtypes (APPROVED DOC09-OD-02): a small tag on an Other document, suggested and changeable by the person. */
+export const OTHER_SUBTYPES = [
+  { key: 'medical_certificate', label: 'Medical certificate' },
+  { key: 'insurance_document', label: 'Insurance document' },
+  { key: 'disability_certificate', label: 'Disability certificate' },
+  { key: 'id_or_blood_group_card', label: 'ID or blood group card' },
+  { key: 'care_instructions', label: 'Care instructions' },
+  { key: 'consent_or_referral', label: 'Consent or referral' },
+  { key: 'unclassified', label: 'Unclassified' },
+] as const;
+
+export type OtherSubtypeKey = (typeof OTHER_SUBTYPES)[number]['key'];
+
+/** The subtype key for a key or label (any case, spaces or underscores); null when it is neither. Nothing is guessed. */
+export function canonicalSubtype(value: string | null | undefined): OtherSubtypeKey | null {
+  const v = (value ?? '').trim().toLowerCase().replace(/[\s_-]+/g, ' ');
+  if (!v) return null;
+  const hit = OTHER_SUBTYPES.find((s) => s.key.replace(/_/g, ' ') === v || s.label.toLowerCase() === v);
+  return hit ? hit.key : null;
+}
 
 /** Field keys that hold a date. Values are kept as YYYY-MM-DD (or YYYY-MM / YYYY for a partial printed date). */
 export const DATE_FIELD_KEYS: ReadonlySet<string> = new Set([
