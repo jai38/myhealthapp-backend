@@ -6,14 +6,14 @@ describe('Auth Middleware', () => {
   const app = createApp();
 
   it('rejects unauthenticated requests to protected endpoints with 401', async () => {
-    const res = await request(app).get('/api/v1/medications');
+    const res = await request(app).get('/api/v1/courses');
     expect(res.status).toBe(401);
     expect(res.body.error).toHaveProperty('code', 'UNAUTHORIZED');
   });
 
   it('rejects invalid or forged bearer tokens with 401', async () => {
     const res = await request(app)
-      .get('/api/v1/medications')
+      .get('/api/v1/courses')
       .set('Authorization', 'Bearer invalid-forged-token');
     expect(res.status).toBe(401);
     expect(res.body.error).toHaveProperty('code', 'UNAUTHORIZED');

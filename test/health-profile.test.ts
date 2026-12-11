@@ -203,7 +203,11 @@ describe('Phase 6: health profile and allergies (tasks 5 and 6)', () => {
       };
       walk(root);
       // app.ts only wires the module's router to /patient, behind the access guard.
-      expect(offenders.filter((f) => !f.startsWith('modules/health-profile/')).sort()).toEqual(['app.ts']);
+      // Plan v2 Phase 6 D10: the medicine engine reads the allergen words once, for the information-only
+      // "Reaction on record" flag. It never blocks, warns or changes anything (checked below).
+      expect(offenders.filter((f) => !f.startsWith('modules/health-profile/')).sort()).toEqual(['app.ts', 'modules/medicines/service.ts']);
+      const medicineReads = fs.readFileSync(path.join(root, 'modules/medicines/service.ts'), 'utf8').match(/prisma\.allergy\.\w+/g) ?? [];
+      expect(medicineReads).toEqual(['prisma.allergy.findMany']);
       const wiring = fs.readFileSync(path.join(root, 'app.ts'), 'utf8').split('\n').filter((l) => READS.test(l));
       expect(wiring.every((l) => /import|} from '|HealthProfileService\(|HealthProfileStore|healthProfileStore/.test(l))).toBe(true);
     });

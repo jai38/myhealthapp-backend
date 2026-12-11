@@ -1,7 +1,7 @@
 /**
  * Test fixture: a saved prescription with its items, inactive medicines and a verified timeline event, written
  * straight to the database. Plan v2 Phase 5 (D12) removed the old extract-job + confirm API that used to make
- * these rows; the medications and timeline routes still read them (and the dev seed still writes them), so the
+ * these rows; the timeline routes still read them (and the dev seed still writes them), so the
  * suites for those routes build their data here. Nothing here is reachable from the app.
  */
 import crypto from 'node:crypto';
@@ -70,23 +70,6 @@ export async function createConfirmedPrescription(input: LegacyRxInput) {
       sourceDocumentId: input.documentId,
     }));
     await tx.prescriptionItem.createMany({ data: rows });
-    await tx.medication.createMany({
-      data: rows.map((item) => ({
-        id: crypto.randomUUID(),
-        patientProfileId: input.patientProfileId,
-        prescriptionItemId: item.id,
-        prescriptionId,
-        sourceDocumentId: input.documentId,
-        nameAsWritten: item.nameAsWritten,
-        normalizedMedicineName: item.normalizedMedicineName,
-        strength: item.strength,
-        dosageForm: item.dosageForm,
-        route: item.route,
-        prescribedInstructions: item.instructions || item.frequencyText,
-        status: item.isActiveMedication ? ('ACTIVE' as const) : ('INACTIVE' as const),
-        startDate: parseDate(input.prescription.prescriptionDate),
-      })),
-    });
     const event = await tx.timelineEvent.create({
       data: {
         id: crypto.randomUUID(),

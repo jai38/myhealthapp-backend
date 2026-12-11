@@ -113,52 +113,37 @@ describe('Phase 6 End-to-End Validation: Complete Patient Workflow & Release Rea
     // -------------------------------------------------------------
     const timelineRes = await request(app).get('/api/v1/timeline').set('Authorization', tokenA);
     expect(timelineRes.body.data.length).toBe(0);
-    expect((await request(app).get('/api/v1/medications').set('Authorization', tokenA)).body.data.length).toBe(0);
+    expect((await request(app).get('/api/v1/courses?tab=scheduled').set('Authorization', tokenA)).body.data.counts).toEqual({ scheduled: 0, paused: 0, history: 0 });
 
     // -------------------------------------------------------------
     // WORKFLOW C: Medication Lifecycle & Dose Tracking (the patient adds the medicine)
     // -------------------------------------------------------------
     const created = await request(app)
-      .post('/api/v1/medications')
+      .post('/api/v1/courses')
       .set('Authorization', tokenA)
-      .send({ nameAsWritten: 'Tab Testmed A 500 mg', prescribedInstructions: 'Take after meals', reminderTimes: ['08:00', '20:00'] });
+      .send({ kind: 'medicine', nameAsWritten: 'Tab Testmed A 500 mg', instructions: 'Take after meals', schedule: { times: ['08:00', '20:00'] } });
     expect(created.status).toBe(201);
     const med = created.body.data;
     expect(med.status).toBe('ACTIVE');
-    expect(med.prescribedInstructions).toBe('Take after meals');
-    {
-    }
+    expect(med.instructions).toBe('Take after meals');
+    expect(med.schedule.times).toEqual(['08:00', '20:00']);
 
-    // 10. Record dose taken
-    const dosesSchedule = await request(app)
-      .get('/api/v1/medications/doses')
-      .set('Authorization', tokenA);
-    expect(dosesSchedule.status).toBe(200);
-    expect(dosesSchedule.body.data.length).toBeGreaterThanOrEqual(1);
-
-    const firstDose = dosesSchedule.body.data[0];
+    // 10. The person marks a dose taken (the only way it becomes Taken)
+    const today = await request(app).get('/api/v1/today').set('Authorization', tokenA);
+    expect(today.status).toBe(200);
+    expect(today.body.data.hero.total).toBe(2);
+    expect(today.body.data.hero.taken).toBe(0);
+    const firstDose = today.body.data.groups[0].doses[0];
+    expect(firstDose.status).not.toBe('TAKEN');
     const actionRes = await request(app)
-      .post(`/api/v1/medications/doses/${firstDose.id}/action`)
+      .post(`/api/v1/courses/${med.id}/intakes`)
       .set('Authorization', tokenA)
-      .send({
-        action: 'TAKEN',
-        notes: 'Taken on time with water',
-      });
-    expect(actionRes.status).toBe(200);
-    expect(actionRes.body.data.status).toBe('TAKEN');
-    expect(actionRes.body.data.notes).toBe('Taken on time with water');
+      .send({ status: 'taken', scheduledDate: firstDose.scheduledDate, scheduledTime: firstDose.scheduledTime });
+    expect(actionRes.status).toBe(201);
+    expect(actionRes.body.data.dose.status).toBe('TAKEN');
 
-    // Verify updated doses history
-    const dosesList = await request(app)
-      .get('/api/v1/medications/doses')
-      .set('Authorization', tokenA);
-    expect(dosesList.status).toBe(200);
-    const updatedDose = dosesList.body.data.find((d: any) => d.id === firstDose.id);
-    expect(updatedDose).toBeDefined();
-    expect(updatedDose.status).toBe('TAKEN');
-
-
-
+    const after = await request(app).get('/api/v1/today').set('Authorization', tokenA);
+    expect(after.body.data.hero.taken).toBe(1);
   });
 
   it('strictly enforces cross-patient IDOR boundaries across all endpoints', async () => {
@@ -206,10 +191,10 @@ describe('Phase 6 End-to-End Validation: Complete Patient Workflow & Release Rea
 
     // 4. Patient B views medications -> empty (isolated)
     const idorMeds = await request(app)
-      .get('/api/v1/medications')
+      .get('/api/v1/courses?tab=scheduled')
       .set('Authorization', tokenB);
     expect(idorMeds.status).toBe(200);
-    expect(idorMeds.body.data.length).toBe(0);
+    expect(idorMeds.body.data.courses).toEqual([]);
 
   });
 });

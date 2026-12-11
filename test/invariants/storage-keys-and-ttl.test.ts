@@ -230,7 +230,6 @@ describe('Invariant: signed URL lifetime is at most 15 minutes', () => {
   it.each([
     ['documents/:id/signed-url', (r: PatientAResources) => `${API}/documents/${r.documentId}/signed-url`],
     ['timeline/:id/document-url', (r: PatientAResources) => `${API}/timeline/${r.eventId}/document-url`],
-    ['medications/:id/document-url', (r: PatientAResources) => `${API}/medications/${r.medicationId}/document-url`],
   ])('%s', async (_label, url) => {
     const res = await request(w.app).get(url(a)).set('Authorization', w.A.token);
     expect(res.status).toBe(200);

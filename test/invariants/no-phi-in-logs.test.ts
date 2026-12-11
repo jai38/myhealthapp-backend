@@ -61,13 +61,11 @@ describe('Invariant: no health data in logs', () => {
       const w = await buildWorld();
       const a = await seedPatientA(w); // planted drug, doctor, diagnosis, clinic, instructions, filename
 
-      // Dose notes and manual medication with planted text
-      await request(w.app).post(`${API}/medications/doses/${a.doseId}/action`).set('Authorization', w.A.token)
-        .send({ action: 'TAKEN', notes: PLANTED.note });
-      await request(w.app).post(`${API}/medications`).set('Authorization', w.A.token)
-        .send({ nameAsWritten: 'Manual-Planted-Med', notes: PLANTED.note, prescribedInstructions: PLANTED.instructions });
-      await request(w.app).post(`${API}/medications/${a.manualMedicationId}/discontinue`).set('Authorization', w.A.token)
-        .send({ reason: PLANTED.note });
+      // A course and its intake with planted text
+      await request(w.app).post(`${API}/courses`).set('Authorization', w.A.token)
+        .send({ kind: 'medicine', nameAsWritten: 'Manual-Planted-Med', notes: PLANTED.note, instructions: PLANTED.instructions, schedule: { times: ['09:00'] } });
+      await request(w.app).patch(`${API}/courses/${a.courseId}`).set('Authorization', w.A.token).send({ notes: PLANTED.note });
+      await request(w.app).post(`${API}/courses/${a.courseId}/stop`).set('Authorization', w.A.token).send({ reason: PLANTED.note });
 
       // Failure paths with planted text in the payload
       await request(w.app).patch(`${API}/records/${a.readRecordId}/reading/items/${a.readItemId}`).set('Authorization', w.A.token)
@@ -78,8 +76,8 @@ describe('Invariant: no health data in logs', () => {
         .send({ group: 'medicines', kind: 'medicine', fields: { medicineName: PLANTED.drug, strength: PLANTED.note } });
       await request(w.app).post(`${API}/records/${a.readRecordId}/save`).set('Authorization', w.A.token).send({});
       await request(w.app).post(`${API}/records/${a.readRecordId}/type`).set('Authorization', w.A.token).send({ type: PLANTED.drug });
-      await request(w.app).post(`${API}/medications/doses/${a.doseId}/action`).set('Authorization', w.A.token)
-        .send({ action: 'BOGUS', notes: PLANTED.note });
+      await request(w.app).post(`${API}/courses/${a.courseId}/intakes`).set('Authorization', w.A.token)
+        .send({ status: 'BOGUS', notes: PLANTED.note, nameAsWritten: PLANTED.drug });
       await request(w.app).post(`${API}/documents/confirm-upload`).set('Authorization', w.B.token)
         .send({ storageKey: `documents/${w.A.patientProfileId}/${PLANTED.filename}` });
       await request(w.app).get(`${API}/timeline?search=${encodeURIComponent(PLANTED.drug)}&limit=9999`).set('Authorization', w.A.token);

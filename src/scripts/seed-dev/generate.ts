@@ -20,8 +20,9 @@ export function worldCounts(w: World): Record<string, number> {
     uploadIntents: w.uploadIntents.length,
     prescriptions: w.prescriptions.length,
     prescriptionItems: w.items.length,
-    medications: w.medications.length,
-    doseLogs: w.doses.length,
+    courses: w.courses.length,
+    scheduleVersions: w.schedules.length,
+    intakeEntries: w.intakes.length,
     timelineEvents: w.timeline.length,
     auditEvents: w.audits.length,
   };

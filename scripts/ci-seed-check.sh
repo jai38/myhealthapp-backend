@@ -40,7 +40,7 @@ done
 # Counts as the superuser (a superuser sees every row despite FORCE RLS), so a policy gap that
 # silently dropped writes still shows up as an empty table.
 FAIL=0
-for t in users patient_profiles patient_access documents prescriptions prescription_items medications dose_logs timeline_events; do
+for t in users patient_profiles patient_access documents prescriptions prescription_items courses schedule_versions intake_entries timeline_events; do
   n="$(psql "$ADMIN_URL" -Atc "SELECT count(*) FROM \"$t\"")"
   echo "rows in $t: $n"
   if [ "$n" -le 0 ]; then echo "No rows in $t after the seed" >&2; FAIL=1; fi

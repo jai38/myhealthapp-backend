@@ -38,8 +38,6 @@ interface Policy {
   query?: string;
 }
 
-const TIMES = { reminderTimes: ['09:00'] };
-
 const ROUTE_POLICY: Record<string, Policy> = {
   // ---- public by design ----
   'GET /healthz': { kind: 'public' },
@@ -138,28 +136,25 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`GET ${API}/timeline/:id`]: { kind: 'owned', params: { id: 'eventId' } },
   [`GET ${API}/timeline/:id/document-url`]: { kind: 'owned', params: { id: 'eventId' } },
 
-  // ---- medications ----
-  [`POST ${API}/medications/`]: { kind: 'collection', body: () => ({ nameAsWritten: 'B-own-med' }) },
-  [`GET ${API}/medications/`]: { kind: 'collection' },
-  [`GET ${API}/medications/doses`]: { kind: 'collection' },
-  [`POST ${API}/medications/doses/:doseId/action`]: {
-    kind: 'owned',
-    params: { doseId: 'doseId' },
-    body: () => ({ action: 'TAKEN' }),
-  },
-  [`PATCH ${API}/medications/doses/:doseId/action`]: {
-    kind: 'owned',
-    params: { doseId: 'doseId' },
-    body: () => ({ action: 'TAKEN' }),
-  },
-  [`GET ${API}/medications/:id`]: { kind: 'owned', params: { id: 'medicationId' } },
-  [`GET ${API}/medications/:id/document-url`]: { kind: 'owned', params: { id: 'medicationId' } },
-  [`POST ${API}/medications/:id/activate`]: { kind: 'owned', params: { id: 'medicationId' }, body: () => TIMES },
-  [`PATCH ${API}/medications/:id/schedule`]: { kind: 'owned', params: { id: 'manualMedicationId' }, body: () => TIMES },
-  [`POST ${API}/medications/:id/pause`]: { kind: 'owned', params: { id: 'manualMedicationId' }, body: () => ({}) },
-  [`POST ${API}/medications/:id/resume`]: { kind: 'owned', params: { id: 'manualMedicationId' }, body: () => ({}) },
-  [`POST ${API}/medications/:id/complete`]: { kind: 'owned', params: { id: 'manualMedicationId' }, body: () => ({}) },
-  [`POST ${API}/medications/:id/discontinue`]: { kind: 'owned', params: { id: 'manualMedicationId' }, body: () => ({}) },
+  // ---- medicines (Plan v2 Phase 6) ----
+  [`POST ${API}/courses/`]: { kind: 'collection', body: () => ({ kind: 'medicine', nameAsWritten: 'B-own-med', schedule: { times: ['09:00'] } }) },
+  [`GET ${API}/courses/`]: { kind: 'collection' },
+  [`GET ${API}/courses/:id`]: { kind: 'owned', params: { id: 'courseId' } },
+  [`PATCH ${API}/courses/:id`]: { kind: 'owned', params: { id: 'courseId' }, body: () => ({ notes: 'x' }) },
+  [`DELETE ${API}/courses/:id`]: { kind: 'owned', params: { id: 'courseId' } },
+  [`PUT ${API}/courses/:id/schedule`]: { kind: 'owned', params: { id: 'courseId' }, body: () => ({ times: ['09:30'] }) },
+  [`POST ${API}/courses/:id/pause`]: { kind: 'owned', params: { id: 'courseId' }, body: () => ({}) },
+  [`POST ${API}/courses/:id/resume`]: { kind: 'owned', params: { id: 'courseId' }, body: () => ({}) },
+  [`POST ${API}/courses/:id/stop`]: { kind: 'owned', params: { id: 'courseId' }, body: () => ({}) },
+  [`POST ${API}/courses/:id/complete`]: { kind: 'owned', params: { id: 'courseId' }, body: () => ({}) },
+  [`POST ${API}/courses/:id/extend`]: { kind: 'owned', params: { id: 'courseId' }, body: () => ({ endDate: '2090-01-01' }) },
+  [`POST ${API}/courses/:id/new-course`]: { kind: 'owned', params: { id: 'courseId' }, body: () => ({ schedule: { times: ['09:00'] } }) },
+  [`GET ${API}/courses/:id/intakes`]: { kind: 'owned', params: { id: 'courseId' } },
+  [`POST ${API}/courses/:id/intakes`]: { kind: 'owned', params: { id: 'courseId' }, body: () => ({ status: 'taken' }) },
+  [`PATCH ${API}/intakes/:id`]: { kind: 'owned', params: { id: 'intakeId' }, body: () => ({ status: 'taken' }) },
+  [`DELETE ${API}/intakes/:id`]: { kind: 'owned', params: { id: 'intakeId' } },
+  [`GET ${API}/today/`]: { kind: 'collection' },
+  [`POST ${API}/medicine-records/`]: { kind: 'collection' },
 
 };
 
@@ -303,7 +298,7 @@ describe('Invariant: every registered route is isolated per patient', () => {
    * every patient-data route answers 404 to User A's valid token, so no route skips the guard.
    */
   it('every patient-data route goes through the access guard (revoked access is 404 everywhere)', async () => {
-    const DATA = /^\/api\/v1\/(documents|records|prescriptions|timeline|medications|patient)\b/;
+    const DATA = /^\/api\/v1\/(documents|records|prescriptions|timeline|courses|intakes|today|medicine-records|patient)\b/;
     const dataRoutes = entries().filter(([key]) => DATA.test(key.split(' ')[1]!));
     expect(dataRoutes.length).toBeGreaterThan(25);
     await w.revokeAccess(w.A);
@@ -320,18 +315,19 @@ describe('Invariant: every registered route is isolated per patient', () => {
     }
     expect(failures).toEqual([]);
     // Access back: A reads their own medicine again.
-    expect((await request(w.app).get(`${API}/medications/${a.manualMedicationId}`).set('Authorization', w.A.token)).status).toBe(200);
+    expect((await request(w.app).get(`${API}/courses/${a.courseId}`).set('Authorization', w.A.token)).status).toBe(200);
   });
 
   it("User B's failed attempts leave User A's resources untouched", async () => {
-    const med = await request(w.app).get(`${API}/medications/${a.manualMedicationId}`).set('Authorization', w.A.token);
+    const med = await request(w.app).get(`${API}/courses/${a.courseId}`).set('Authorization', w.A.token);
     expect(med.status).toBe(200);
     expect(med.body.data.status).toBe('ACTIVE');
+    expect(med.body.data.schedule.version).toBe(1);
+    expect(med.body.data.nameAsWritten).toBe('Manual-A-Med');
+    expect(med.body.data.history.map((e: any) => e.id)).toEqual([a.intakeId]);
     const reading = await request(w.app).get(`${API}/records/${a.readRecordId}/reading`).set('Authorization', w.A.token);
     expect(reading.status).toBe(200);
     expect(reading.body.data.items.find((i: any) => i.id === a.readItemId).state).toBe('needs_check');
-    const dose = await request(w.app).get(`${API}/medications/doses`).set('Authorization', w.A.token);
-    expect(dose.body.data.find((d: any) => d.id === a.doseId).status).not.toBe('TAKEN');
   });
 
   /**

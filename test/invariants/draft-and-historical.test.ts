@@ -27,8 +27,8 @@ describe('Invariant: AI output is a draft until the patient confirms', () => {
   });
 
   const nothingCreated = async () => {
-    expect((await request(w.app).get(`${API}/medications`).set(auth())).body.data).toEqual([]);
-    expect((await request(w.app).get(`${API}/medications/doses`).set(auth())).body.data).toEqual([]);
+    expect((await request(w.app).get(`${API}/courses?tab=scheduled`).set(auth())).body.data.counts).toEqual({ scheduled: 0, paused: 0, history: 0 });
+    expect((await request(w.app).get(`${API}/today`).set(auth())).body.data.hero).toMatchObject({ total: 0, taken: 0, needsConfirming: 0 });
     expect((await request(w.app).get(`${API}/timeline`).set(auth())).body.data).toEqual([]);
     expect((await request(w.app).get(`${API}/prescriptions/timeline`).set(auth())).body.data).toEqual([]);
   };

@@ -53,7 +53,6 @@ import { DocumentRepository, PrismaDocumentRepository } from './modules/document
 import { UploadIntentRepository, PrismaUploadIntentRepository } from './modules/documents/upload-intent-repository.js';
 import { PrescriptionRepository, PrismaPrescriptionRepository } from './modules/prescriptions/prescription-repository.js';
 import { TimelineRepository, PrismaTimelineRepository } from './modules/timeline/timeline-repository.js';
-import { MedicationRepository, PrismaMedicationRepository } from './modules/medications/medication-repository.js';
 import { PatientProfileRepository, PrismaPatientProfileRepository } from './modules/auth/patient-profile-repository.js';
 import { createDocumentRouter } from './modules/documents/routes.js';
 import { RecordService } from './modules/records/records.js';
@@ -63,8 +62,8 @@ import { createRecordRouter } from './modules/records/routes.js';
 import { createPrescriptionRouter } from './modules/prescriptions/routes.js';
 import { TimelineService } from './modules/timeline/timeline-service.js';
 import { createTimelineRouter } from './modules/timeline/routes.js';
-import { MedicationService } from './modules/medications/medication-service.js';
-import { createMedicationRouter } from './modules/medications/routes.js';
+import { MedicineService } from './modules/medicines/service.js';
+import { createMedicineRouters } from './modules/medicines/routes.js';
 import {
   AuthProviderAdapter,
   MockAuthProviderAdapter,
@@ -88,12 +87,13 @@ export interface AppOptions {
   documentService?: DocumentService;
   prescriptionService?: PrescriptionService;
   timelineService?: TimelineService;
-  medicationService?: MedicationService;
+  /** The medicine engine (Plan v2 Phase 6). Tests pass `now` to fix the clock the dose statuses are worked out against. */
+  medicineService?: MedicineService;
+  now?: () => Date;
   docRepo?: DocumentRepository;
   prescriptionRepo?: PrescriptionRepository;
   uploadIntentRepo?: UploadIntentRepository;
   timelineRepo?: TimelineRepository;
-  medicationRepo?: MedicationRepository;
   patientProfileRepo?: PatientProfileRepository;
   /** Phone sign-in (Phase 5). Tests pass a sender or a whole service; the store is always Postgres. */
   phoneAuthService?: PhoneAuthService;
@@ -288,12 +288,7 @@ export const createApp = (options?: AppOptions): Express => {
   const timelineService =
     options?.timelineService ?? new TimelineService(timelineRepo, documentService);
 
-  const medicationRepo =
-    options?.medicationRepo ??
-    new PrismaMedicationRepository();
-
-  const medicationService =
-    options?.medicationService ?? new MedicationService(medicationRepo, documentService);
+  const medicineService = options?.medicineService ?? new MedicineService(getPrismaClient(), options?.now);
 
   app.use(`${env.API_PREFIX}/auth`, createPhoneAuthRouter(phoneAuth));
   app.use(`${env.API_PREFIX}/auth`, createPhoneAccountRouter(phoneAuth, authMiddleware));
@@ -333,11 +328,12 @@ export const createApp = (options?: AppOptions): Express => {
     createTimelineRouter(timelineService)
   );
 
-  app.use(
-    `${env.API_PREFIX}/medications`,
-    ...patientGuard,
-    createMedicationRouter(medicationService)
-  );
+  // Plan v2 Phase 6: the medicine engine replaces the old /medications API.
+  const medicine = createMedicineRouters(medicineService);
+  app.use(`${env.API_PREFIX}/courses`, ...patientGuard, medicine.courses);
+  app.use(`${env.API_PREFIX}/intakes`, ...patientGuard, medicine.intakes);
+  app.use(`${env.API_PREFIX}/today`, ...patientGuard, medicine.today);
+  app.use(`${env.API_PREFIX}/medicine-records`, ...patientGuard, medicine.records);
 
   // S04 health profile and allergies (Phase 6 tasks 5 and 6), behind the access guard.
   const healthProfileService = new HealthProfileService(

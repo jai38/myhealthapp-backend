@@ -94,7 +94,7 @@ export async function removeSeedUsers(prisma: PrismaClient, storage: SeedStorage
   }
   const ids = users.map((u) => u.id);
   await prisma.auditEvent.deleteMany({ where: { userId: { in: ids } } });
-  // Profiles first: deleting them cascades documents, prescriptions, medications and doses. Deleting
+  // Profiles first: deleting them cascades documents, prescriptions, courses and intake entries. Deleting
   // the users first fails once any prescription exists, because prescriptions.confirmed_by_user_id
   // is ON DELETE RESTRICT and Postgres checks it before the cascade through the profile removes the
   // row. That broke every re-seed (--reset) on a database that already held seed data.
@@ -163,8 +163,9 @@ export async function writeWorld(prisma: PrismaClient, world: World, opts: Write
     ['upload intents', () => inChunks(world.uploadIntents, (data) => prisma.uploadIntent.createMany({ data }))],
     ['prescriptions', () => inChunks(world.prescriptions, (data) => prisma.prescription.createMany({ data }))],
     ['prescription items', () => inChunks(world.items, (data) => prisma.prescriptionItem.createMany({ data }))],
-    ['medications', () => inChunks(world.medications, (data) => prisma.medication.createMany({ data }))],
-    ['dose logs', () => inChunks(world.doses, (data) => prisma.doseLog.createMany({ data }))],
+    ['courses', () => inChunks(world.courses, (data) => prisma.course.createMany({ data }))],
+    ['schedule versions', () => inChunks(world.schedules, (data) => prisma.scheduleVersion.createMany({ data }))],
+    ['intake entries', () => inChunks(world.intakes, (data) => prisma.intakeEntry.createMany({ data }))],
     ['timeline events', () => inChunks(world.timeline, (data) => prisma.timelineEvent.createMany({ data }))],
     ['audit events', () => inChunks(world.audits, (data) => prisma.auditEvent.createMany({ data }))],
   ];

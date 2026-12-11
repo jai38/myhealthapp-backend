@@ -39,11 +39,20 @@ describe('Invariant: a client-supplied patientProfileId is ignored', () => {
   };
 
   it('reads: query string, header and a spoofed id never widen the result set', async () => {
-    const reads = ['documents', 'timeline', 'medications', 'medications/doses', 'prescriptions/timeline'];
+    const reads = ['documents', 'timeline', 'prescriptions/timeline'];
     for (const path of reads) {
       const res = await asB('get', `${API}/${path}?patientProfileId=${w.A.patientProfileId}&patient_profile_id=${w.A.patientProfileId}`);
       expect(res.status, path).toBe(200);
       expect(res.body.data, path).toEqual([]);
+    }
+    // The medicine engine's reads are lists inside an object: nothing of A's shows for B.
+    for (const path of ['courses', 'today']) {
+      const res = await asB('get', `${API}/${path}?patientProfileId=${w.A.patientProfileId}`);
+      // An unknown query key is refused, not read as a patient.
+      expect(res.status, path).toBe(400);
+      const plain = await asB('get', `${API}/${path}`);
+      expect(plain.status, path).toBe(200);
+      expect(JSON.stringify(plain.body), path).not.toContain('Manual-A-Med');
     }
   });
 
@@ -59,16 +68,17 @@ describe('Invariant: a client-supplied patientProfileId is ignored', () => {
     expect(res.body.data.storageKey).not.toContain(w.A.patientProfileId);
   });
 
-  it('manual medication: created under User B even when the body names User A', async () => {
-    const res = await asB('post', `${API}/medications`).send({
-      nameAsWritten: 'Spoof-Med-B',
-      patientProfileId: w.A.patientProfileId,
-    });
+  it('courses: a body naming User A is refused (400) and creates nothing; without it, the course is User B\'s', async () => {
+    const body = { kind: 'medicine', nameAsWritten: 'Spoof-Med-B', schedule: { times: ['09:00'] } };
+    const spoof = await asB('post', `${API}/courses`).send({ ...body, patientProfileId: w.A.patientProfileId });
+    expect(spoof.status).toBe(400);
+    expect(JSON.stringify((await request(w.app).get(`${API}/courses?tab=scheduled`).set('Authorization', w.B.token)).body)).not.toContain('Spoof-Med-B');
+    const res = await asB('post', `${API}/courses`).send(body);
     expect(res.status).toBe(201);
     const id = res.body.data.id;
-    expect((await request(w.app).get(`${API}/medications/${id}`).set('Authorization', w.B.token)).status).toBe(200);
-    expect((await request(w.app).get(`${API}/medications/${id}`).set('Authorization', w.A.token)).status).toBe(404);
-    const aList = await request(w.app).get(`${API}/medications`).set('Authorization', w.A.token);
+    expect((await request(w.app).get(`${API}/courses/${id}`).set('Authorization', w.B.token)).status).toBe(200);
+    expect((await request(w.app).get(`${API}/courses/${id}`).set('Authorization', w.A.token)).status).toBe(404);
+    const aList = await request(w.app).get(`${API}/courses?tab=scheduled`).set('Authorization', w.A.token);
     expect(JSON.stringify(aList.body)).not.toContain('Spoof-Med-B');
   });
 

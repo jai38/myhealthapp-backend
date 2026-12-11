@@ -300,10 +300,10 @@ describe('Plan v2 Phase 3 T1: implants and the emergency contact', () => {
       const after = await counts();
       const changed = Object.keys(after).filter((t) => after[t] !== before[t]);
       expect(changed.filter((t) => !TABLES_ALLOWED_TO_CHANGE.has(t))).toEqual([]);
-      for (const t of ['medications', 'dose_logs', 'timeline_events', 'prescriptions']) expect(after[t]).toBe(before[t]);
+      for (const t of ['courses', 'schedule_versions', 'intake_entries', 'timeline_events', 'prescriptions']) expect(after[t]).toBe(before[t]);
 
       // The medication views carry no allergy fields at all.
-      for (const url of [`${API}/medications`, `${API}/medications/doses`, `${API}/timeline`]) {
+      for (const url of [`${API}/courses`, `${API}/today`, `${API}/timeline`]) {
         const res = await request(app).get(url).set('Authorization', a.token);
         expect(JSON.stringify(res.body).toLowerCase()).not.toMatch(/allerg|warning|interaction/);
       }
