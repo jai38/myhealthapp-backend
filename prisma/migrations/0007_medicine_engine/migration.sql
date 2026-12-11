@@ -29,6 +29,10 @@ CREATE TABLE "courses" (
     "stopped_on" DATE,
     "stop_reason" TEXT,
     "completed_on" DATE,
+    "taken_for" TEXT,
+    "suggested_by" TEXT,
+    "route" TEXT,
+    "system_of_medicine" TEXT,
     "source" TEXT NOT NULL DEFAULT 'ADDED_BY_YOU',
     "previous_course_id" UUID,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -37,7 +41,8 @@ CREATE TABLE "courses" (
     CONSTRAINT "courses_pkey" PRIMARY KEY ("id"),
     CONSTRAINT "courses_kind_check" CHECK ("kind" IN ('medicine', 'supplement')),
     CONSTRAINT "courses_status_check" CHECK ("status" IN ('ACTIVE', 'PAUSED', 'DISCONTINUED', 'COMPLETED', 'INACTIVE')),
-    CONSTRAINT "courses_source_check" CHECK ("source" IN ('ADDED_BY_YOU', 'PRESCRIBED')),
+    CONSTRAINT "courses_source_check" CHECK ("source" IN ('ADDED_BY_YOU', 'RECORDED', 'PRESCRIBED')),
+    CONSTRAINT "courses_suggested_by_check" CHECK ("suggested_by" IS NULL OR "suggested_by" IN ('MYSELF', 'DOCTOR', 'PHARMACIST', 'FAMILY_FRIEND')),
     CONSTRAINT "courses_food_timing_check" CHECK ("food_timing" IS NULL OR "food_timing" IN ('BEFORE_FOOD', 'WITH_FOOD', 'AFTER_FOOD', 'ANY_TIME'))
 );
 CREATE INDEX "courses_patient_profile_id_status_idx" ON "courses"("patient_profile_id", "status");
@@ -72,6 +77,10 @@ CREATE TABLE "schedule_versions" (
     "start_date" DATE NOT NULL,
     "end_date" DATE,
     "as_needed" BOOLEAN NOT NULL DEFAULT false,
+    "interval_days" INTEGER,
+    "interval_hours" INTEGER,
+    "interval_from" TEXT,
+    "interval_to" TEXT,
     "time_zone" TEXT NOT NULL DEFAULT 'Asia/Kolkata',
     "effective_from" TIMESTAMP(3),
     "effective_until" TIMESTAMP(3),
@@ -80,6 +89,9 @@ CREATE TABLE "schedule_versions" (
     CONSTRAINT "schedule_versions_pkey" PRIMARY KEY ("id"),
     -- B1: a version either is as-needed with no times, or has at least one explicit time. Never a default.
     CONSTRAINT "schedule_versions_times_check" CHECK (("as_needed" AND cardinality("times_of_day") = 0) OR (NOT "as_needed" AND cardinality("times_of_day") >= 1)),
+    CONSTRAINT "schedule_versions_interval_check" CHECK (
+      ("interval_days" IS NULL OR ("interval_days" BETWEEN 2 AND 30 AND NOT "as_needed" AND "interval_hours" IS NULL))
+      AND ("interval_hours" IS NULL OR ("interval_hours" BETWEEN 1 AND 12 AND NOT "as_needed" AND "interval_from" IS NOT NULL AND "interval_to" IS NOT NULL))),
     CONSTRAINT "schedule_versions_end_after_start_check" CHECK ("end_date" IS NULL OR "end_date" >= "start_date")
 );
 CREATE UNIQUE INDEX "schedule_versions_course_id_version_key" ON "schedule_versions"("course_id", "version");
@@ -95,13 +107,24 @@ CREATE TABLE "intake_entries" (
     "actual_at" TIMESTAMP(3),
     "occurred_at" TIMESTAMP(3) NOT NULL,
     "skip_reason" TEXT,
+    "precision" TEXT NOT NULL DEFAULT 'exact',
+    "approximate" BOOLEAN NOT NULL DEFAULT false,
+    "approx_label" TEXT,
+    "range_from" DATE,
+    "range_to" DATE,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updated_at" TIMESTAMP(3) NOT NULL,
 
     CONSTRAINT "intake_entries_pkey" PRIMARY KEY ("id"),
     CONSTRAINT "intake_entries_status_check" CHECK ("status" IN ('taken', 'skipped', 'missed')),
     CONSTRAINT "intake_entries_slot_check" CHECK (("scheduled_date" IS NULL) = ("scheduled_time" IS NULL)),
-    CONSTRAINT "intake_entries_taken_time_check" CHECK (("status" = 'taken') = ("actual_at" IS NOT NULL)),
+    CONSTRAINT "intake_entries_precision_check" CHECK ("precision" IN ('exact', 'day', 'approximate', 'period')),
+    -- Only an exact entry has a time; any other precision keeps the range the person gave, never an invented time.
+    CONSTRAINT "intake_entries_taken_time_check" CHECK (("status" = 'taken' AND "precision" = 'exact') = ("actual_at" IS NOT NULL)),
+    CONSTRAINT "intake_entries_range_check" CHECK (
+      ("precision" = 'exact' AND "range_from" IS NULL AND "range_to" IS NULL AND "approx_label" IS NULL AND NOT "approximate")
+      OR ("precision" <> 'exact' AND "status" = 'taken' AND "scheduled_date" IS NULL AND "range_from" IS NOT NULL AND "range_to" IS NOT NULL AND "range_to" >= "range_from"
+          AND ("precision" <> 'approximate' OR "approximate"))),
     CONSTRAINT "intake_entries_skip_reason_check" CHECK ("skip_reason" IS NULL OR ("status" = 'skipped' AND "skip_reason" IN ('FELT_UNWELL', 'DOCTOR_ADVISED', 'RAN_OUT', 'SIDE_EFFECTS', 'OTHER'))),
     -- Skipped and missed are about a scheduled dose, so they name one.
     CONSTRAINT "intake_entries_slot_required_check" CHECK ("status" = 'taken' OR "scheduled_date" IS NOT NULL)

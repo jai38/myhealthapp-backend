@@ -359,7 +359,14 @@ model Course {
   stoppedOn              DateTime? @map("stopped_on") @db.Date
   stopReason             String?   @map("stop_reason")
   completedOn            DateTime? @map("completed_on") @db.Date
-  /// ADDED_BY_YOU in this phase; PRESCRIBED arrives with Phase 7.
+  /// "Taken for", free text (Record a Medicine Taken).
+  takenFor               String?   @map("taken_for")
+  /// Myself | Doctor | Pharmacist | Family or friend, as MYSELF | DOCTOR | PHARMACIST | FAMILY_FRIEND.
+  suggestedBy            String?   @map("suggested_by")
+  route                  String?
+  /// As the person picked it; null is "Not specified".
+  systemOfMedicine       String?   @map("system_of_medicine")
+  /// ADDED_BY_YOU (scheduled by the person), RECORDED (a medicine taken, no schedule) or PRESCRIBED (Phase 7).
   source                 String    @default("ADDED_BY_YOU")
   /// The earlier course this one was started from ("Start a new course").
   previousCourseId       String?   @map("previous_course_id") @db.Uuid
@@ -414,6 +421,12 @@ model ScheduleVersion {
   startDate        DateTime  @map("start_date") @db.Date
   endDate          DateTime? @map("end_date") @db.Date
   asNeeded         Boolean   @default(false) @map("as_needed")
+  /// "Every few days": a dose day every N days counted from startDate (N 2-30). Null means every day (or weekdays).
+  intervalDays     Int?      @map("interval_days")
+  /// "Every few hours": every N hours from intervalFrom to intervalTo ("24:00" allowed). timesOfDay holds the expanded times.
+  intervalHours    Int?      @map("interval_hours")
+  intervalFrom     String?   @map("interval_from")
+  intervalTo       String?   @map("interval_to")
   timeZone         String    @default("Asia/Kolkata") @map("time_zone")
   /// Null for the first version (it governs from its start date); the moment of the change for later ones.
   effectiveFrom    DateTime? @map("effective_from")
@@ -444,6 +457,13 @@ model IntakeEntry {
   occurredAt       DateTime  @map("occurred_at")
   /// FELT_UNWELL | DOCTOR_ADVISED | RAN_OUT | SIDE_EFFECTS | OTHER; only with skipped.
   skipReason       String?   @map("skip_reason")
+  /// exact (actualAt is the time) | day (the date is known, the time is not) | approximate (a range from
+  /// what the person said, such as "yesterday") | period (a run of months). Only exact has actualAt.
+  precision        String    @default("exact")
+  approximate      Boolean   @default(false)
+  approxLabel      String?   @map("approx_label")
+  rangeFrom        DateTime? @map("range_from") @db.Date
+  rangeTo          DateTime? @map("range_to") @db.Date
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @updatedAt @map("updated_at")
 

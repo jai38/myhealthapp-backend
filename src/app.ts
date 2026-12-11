@@ -333,6 +333,7 @@ export const createApp = (options?: AppOptions): Express => {
   app.use(`${env.API_PREFIX}/courses`, ...patientGuard, medicine.courses);
   app.use(`${env.API_PREFIX}/intakes`, ...patientGuard, medicine.intakes);
   app.use(`${env.API_PREFIX}/today`, ...patientGuard, medicine.today);
+  app.use(`${env.API_PREFIX}/medicine-records`, ...patientGuard, medicine.records);
 
   // S04 health profile and allergies (Phase 6 tasks 5 and 6), behind the access guard.
   const healthProfileService = new HealthProfileService(

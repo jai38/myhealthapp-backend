@@ -1,4 +1,4 @@
-import { addDays, isoWeekday, localDate, localTime, zonedToInstant } from './time.js';
+import { addDays, daysBetween, isoWeekday, localDate, localTime, zonedToInstant } from './time.js';
 
 /**
  * The dose status engine (Plan v2 Phase 6, D2 to D4). Pure functions: no database, no clock of their own.
@@ -24,6 +24,12 @@ export interface VersionFacts {
   startDate: string;
   endDate: string | null;
   asNeeded: boolean;
+  /** "Every few days": a dose day every N days counted from startDate. Null means every day or the chosen weekdays. */
+  intervalDays?: number | null;
+  /** "Every few hours": N, with the first and last time. `timesOfDay` holds the expanded times; "24:00" is midnight ending the day. */
+  intervalHours?: number | null;
+  intervalFrom?: string | null;
+  intervalTo?: string | null;
   timeZone: string;
   effectiveFrom: Date | null;
   effectiveUntil: Date | null;
@@ -58,6 +64,7 @@ export function slotsBetween(versions: readonly VersionFacts[], fromDate: string
     const last = v.endDate !== null && v.endDate < toDate ? v.endDate : toDate;
     for (let date = first; date <= last; date = addDays(date, 1)) {
       if (v.daysOfWeek.length > 0 && !v.daysOfWeek.includes(isoWeekday(date))) continue;
+      if (v.intervalDays && daysBetween(v.startDate, date) % v.intervalDays !== 0) continue;
       for (const time of v.timesOfDay) {
         const at = zonedToInstant(date, time, v.timeZone);
         if (v.effectiveFrom && at < v.effectiveFrom) continue;
@@ -116,10 +123,16 @@ export function nextDoseAfter(versions: readonly VersionFacts[], now: Date): Slo
   return null;
 }
 
+/** The calendar day a dose belongs to in `timeZone`. A "24:00" dose ends the day it is scheduled on. */
+export function doseDay(slot: Slot, timeZone: string): string {
+  return localDate(slot.time === '24:00' ? new Date(slot.at.getTime() - 60_000) : slot.at, timeZone);
+}
+
 export type DayGroup = 'morning' | 'afternoon' | 'evening';
 
 /** Morning is before 12:00, afternoon 12:00 to 16:59, evening from 17:00, by the wall clock in the patient's zone. */
-export function groupOf(at: Date, timeZone: string): DayGroup {
+export function groupOf(at: Date, timeZone: string, time?: string): DayGroup {
+  if (time === '24:00') return 'evening';
   const hour = Number(localTime(at, timeZone).slice(0, 2));
   return hour < 12 ? 'morning' : hour < 17 ? 'afternoon' : 'evening';
 }

@@ -16,8 +16,9 @@ import {
   type Slot,
   type VersionFacts,
   dueNowEnd,
+  doseDay,
 } from './engine.js';
-import { DEFAULT_TIME_ZONE, addDays, dateToIso, isoToDate, localDate, localTime, zonedToInstant } from './time.js';
+import { DEFAULT_TIME_ZONE, addDays, dateToIso, isoToDate, lastDayOfMonth, localDate, localTime, zonedToInstant } from './time.js';
 
 /** Phone clocks drift: a time up to this far ahead of the server clock still counts as now. */
 export const FUTURE_SKEW_MS = 120_000;
@@ -57,10 +58,34 @@ export interface ScheduleInput {
   asNeeded: boolean;
   times: string[];
   days: number[];
+  /** Every few days: a dose day every N days from the start date, at `times`. */
+  intervalDays?: number;
+  /** Every few hours: every `hours` from `from` to `to` ("24:00" is midnight ending the day). Times are worked out, never defaulted. */
+  everyHours?: { hours: number; from: string; to: string };
   startDate?: string;
   endDate?: string | null;
   timeZone?: string;
 }
+
+export type ApproxLabel = 'today' | 'yesterday' | 'this_week' | 'about_2_weeks_ago' | 'this_month' | 'earlier';
+
+export type RecordWhen =
+  | { type: 'once'; date?: string; time?: string; approximate?: { label: ApproxLabel; month?: string } }
+  | { type: 'few_days'; from: string; to: string; timesPerDay: number }
+  | { type: 'period'; fromMonth: string; toMonth: string; approximate?: boolean };
+
+export interface RecordInput {
+  details: Pick<DetailsInput, 'kind' | 'nameAsWritten' | 'strength' | 'form' | 'amountPerDose' | 'notes'>;
+  takenFor?: string | null;
+  suggestedBy?: 'MYSELF' | 'DOCTOR' | 'PHARMACIST' | 'FAMILY_FRIEND' | null;
+  route?: string | null;
+  systemOfMedicine?: string | null;
+  timeZone?: string;
+  when: RecordWhen;
+}
+
+/** "A few days" is a handful of days; a longer stretch is a period. */
+export const FEW_DAYS_MAX = 31;
 
 export type ListTab = 'scheduled' | 'paused' | 'history';
 
@@ -88,6 +113,10 @@ const toFacts = (v: ScheduleVersion): VersionFacts => ({
   startDate: dateToIso(v.startDate),
   endDate: v.endDate ? dateToIso(v.endDate) : null,
   asNeeded: v.asNeeded,
+  intervalDays: v.intervalDays,
+  intervalHours: v.intervalHours,
+  intervalFrom: v.intervalFrom,
+  intervalTo: v.intervalTo,
   timeZone: v.timeZone,
   effectiveFrom: v.effectiveFrom,
   effectiveUntil: v.effectiveUntil,
@@ -176,7 +205,7 @@ export class MedicineService {
       source: course.source,
       whenNeeded: latest?.asNeeded ?? false,
       schedule: latest
-        ? { version: latest.version, asNeeded: latest.asNeeded, times: latest.timesOfDay, days: latest.daysOfWeek, startDate: latest.startDate, endDate: latest.endDate, timeZone: latest.timeZone }
+        ? scheduleView(latest)
         : null,
       nextDose: next ? { scheduledDate: next.date, scheduledTime: next.time, scheduledAt: next.at.toISOString() } : null,
       pausedSince: status === 'PAUSED' ? isoDay(course.pausedOn) : null,
@@ -188,6 +217,10 @@ export class MedicineService {
       endedAsPlanned: course.status === 'ACTIVE' && status === 'COMPLETED',
       reactionOnRecord: reactionOnRecord(course.nameAsWritten, allergens),
       previousCourseId: course.previousCourseId,
+      takenFor: course.takenFor,
+      suggestedBy: course.suggestedBy,
+      route: course.route,
+      systemOfMedicine: course.systemOfMedicine,
       takenCount: stats?.takenCount ?? 0,
       lastTakenAt: iso(stats?.lastTakenAt ?? null),
       createdAt: course.createdAt.toISOString(),
@@ -252,13 +285,7 @@ export class MedicineService {
     return {
       ...this.view(course, now, allergens, { takenCount: stats._count._all, lastTakenAt: stats._max.occurredAt }),
       scheduleVersions: course.schedules.map((v) => ({
-        version: v.version,
-        asNeeded: v.asNeeded,
-        times: v.timesOfDay,
-        days: v.daysOfWeek,
-        startDate: dateToIso(v.startDate),
-        endDate: isoDay(v.endDate),
-        timeZone: v.timeZone,
+        ...scheduleView(toFacts(v)),
         effectiveFrom: iso(v.effectiveFrom),
         effectiveUntil: iso(v.effectiveUntil),
       })),
@@ -310,7 +337,7 @@ export class MedicineService {
       const versions = c.schedules.map(toFacts);
       const slots = slotsBetween(versions, from, to);
       slots.forEach((slot, i) => {
-        if (localDate(slot.at, timeZone) !== day) return;
+        if (doseDay(slot, timeZone) !== day) return;
         const entry = byKey.get(`${c.id}|${slotKey(slot.date, slot.time)}`);
         doses.push(buildDose(c, slot, slots[i + 1], entry, now, timeZone));
       });
@@ -330,8 +357,35 @@ export class MedicineService {
     const upcoming = doses.find((d) => d.status === 'UPCOMING');
     const count = (s: DoseStatus) => doses.filter((d) => d.status === s).length;
     const pending = count('UPCOMING') + count('DUE_NOW') + count('NOT_CONFIRMED');
+    // Every-few-hours courses are one compact row each ("every 6 hours, 2 of 4 taken, Next: 6:00 PM"), not a row per dose.
+    const hourly = new Map<string, number>();
+    for (const c of courses) {
+      const latest = latestVersion(c.schedules.map(toFacts));
+      if (latest?.intervalHours) hourly.set(c.id, latest.intervalHours);
+    }
+    const compact = [...hourly.entries()].flatMap(([courseId, intervalHours]) => {
+      const own = doses.filter((d) => d.courseId === courseId);
+      if (own.length === 0) return [];
+      const next = own.find((d) => d.status === 'DUE_NOW') ?? own.find((d) => d.status === 'UPCOMING');
+      const first = own[0]!;
+      return [
+        {
+          courseId,
+          nameAsWritten: first.nameAsWritten,
+          kind: first.kind,
+          strength: first.strength,
+          intervalHours,
+          taken: own.filter((d) => d.status === 'TAKEN').length,
+          total: own.length,
+          dueNow: own.filter((d) => d.status === 'DUE_NOW').length,
+          needsConfirming: own.filter((d) => d.status === 'NOT_CONFIRMED').length,
+          nextDose: next ? { scheduledAt: next.scheduledAt, displayTime: next.displayTime, status: next.status } : null,
+          doses: own,
+        },
+      ];
+    });
     const groups = (['morning', 'afternoon', 'evening'] as const)
-      .map((group) => ({ group, doses: doses.filter((d) => d.group === group) }))
+      .map((group) => ({ group, doses: doses.filter((d) => d.group === group && !hourly.has(d.courseId)) }))
       .filter((g) => g.doses.length > 0);
     return {
       date: day,
@@ -345,31 +399,58 @@ export class MedicineService {
         allDone: doses.length > 0 && pending === 0,
       },
       groups,
+      compact,
     };
   }
 
   // ---------------------------------------------------------------- courses: create and edit
 
-  private normalizeSchedule(input: ScheduleInput, now: Date, opts: { onEditFrom?: ScheduleVersion }) {
+  private normalizeSchedule(input: ScheduleInput, now: Date, opts: { onEditFrom?: ScheduleVersion }): NormalizedSchedule {
     const timeZone = input.timeZone ?? opts.onEditFrom?.timeZone ?? DEFAULT_TIME_ZONE;
     const today = localDate(now, timeZone);
+    const none = { intervalDays: null, intervalHours: null, intervalFrom: null, intervalTo: null };
     if (input.asNeeded) {
-      if (input.times.length > 0 || input.days.length > 0 || input.endDate) throw invalid('schedule', 'A when-needed medicine has no times, days or end date');
-      return { timesOfDay: [] as string[], daysOfWeek: [] as number[], startDate: input.startDate ?? today, endDate: null, asNeeded: true, timeZone };
+      if (input.times.length > 0 || input.days.length > 0 || input.endDate || input.intervalDays || input.everyHours) throw invalid('schedule', 'A when-needed medicine has no times, days or end date');
+      return { timesOfDay: [], daysOfWeek: [], startDate: input.startDate ?? today, endDate: null, asNeeded: true, timeZone, ...none };
     }
-    if (input.times.length === 0) throw invalid('schedule.times', 'Choose at least one time, or mark it as needed');
-    const startDate = input.startDate ?? (opts.onEditFrom ? dateToIso(opts.onEditFrom.startDate) : today);
-    if (opts.onEditFrom && input.startDate && input.startDate < today) throw invalid('schedule.startDate', 'The start date cannot be in the past');
+    if (input.intervalDays && input.everyHours) throw invalid('schedule', 'Choose either every few days or every few hours');
+    if (input.intervalDays && input.days.length > 0) throw invalid('schedule.days', 'Every few days has no weekdays');
+    let times = input.times;
+    let intervalHours: number | null = null;
+    let intervalFrom: string | null = null;
+    let intervalTo: string | null = null;
+    if (input.everyHours) {
+      if (input.times.length > 0) throw invalid('schedule.times', 'Every few hours takes a from and a to time, not a list of times');
+      const { hours, from, to } = input.everyHours;
+      const mins = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3));
+      if (mins(to) <= mins(from)) throw invalid('schedule.everyHours.to', 'The last time must be after the first');
+      times = [];
+      for (let m = mins(from); m <= mins(to); m += hours * 60) times.push(`${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`);
+      if (times.length > 24) throw invalid('schedule.everyHours', 'That is more than 24 doses a day');
+      intervalHours = hours;
+      intervalFrom = from;
+      intervalTo = to;
+    }
+    if (times.length === 0) throw invalid('schedule.times', 'Choose at least one time, or mark it as needed');
+    const prev = opts.onEditFrom;
+    // The cadence of "every N days" counts from the start date; an edit keeps it when N is unchanged, else starts today.
+    const keepsCadence = prev && input.intervalDays !== undefined && prev.intervalDays === input.intervalDays;
+    const startDate = input.startDate ?? (prev && (!input.intervalDays || keepsCadence) ? dateToIso(prev.startDate) : today);
+    if (prev && input.startDate && input.startDate < today) throw invalid('schedule.startDate', 'The start date cannot be in the past');
     const endDate = input.endDate ?? null;
     if (endDate !== null && endDate < startDate) throw invalid('schedule.endDate', 'The end date cannot be before the start date');
-    if (opts.onEditFrom && endDate !== null && endDate < today) throw invalid('schedule.endDate', 'The end date cannot be in the past');
+    if (prev && endDate !== null && endDate < today) throw invalid('schedule.endDate', 'The end date cannot be in the past');
     return {
-      timesOfDay: [...new Set(input.times)].sort(),
-      daysOfWeek: [...new Set(input.days)].sort((a, b) => a - b),
+      timesOfDay: [...new Set(times)].sort(),
+      daysOfWeek: [...new Set(input.days)].sort((x, y) => x - y),
       startDate,
       endDate,
       asNeeded: false,
       timeZone,
+      intervalDays: input.intervalDays ?? null,
+      intervalHours,
+      intervalFrom,
+      intervalTo,
     };
   }
 
@@ -402,6 +483,10 @@ export class MedicineService {
               startDate: isoToDate(s.startDate),
               endDate: s.endDate ? isoToDate(s.endDate) : null,
               asNeeded: s.asNeeded,
+              intervalDays: s.intervalDays,
+              intervalHours: s.intervalHours,
+              intervalFrom: s.intervalFrom,
+              intervalTo: s.intervalTo,
               timeZone: s.timeZone,
               effectiveFrom: null,
             },
@@ -487,7 +572,7 @@ export class MedicineService {
     id: string,
     pid: string,
     after: number,
-    s: { timesOfDay: string[]; daysOfWeek: number[]; startDate: string; endDate: string | null; asNeeded: boolean; timeZone: string },
+    s: NormalizedSchedule,
     now: Date,
     audit: 'COURSE_SCHEDULE_CHANGED' | 'COURSE_RESUMED' | 'COURSE_EXTENDED',
     courseData: Prisma.CourseUpdateInput = {},
@@ -504,6 +589,10 @@ export class MedicineService {
             startDate: isoToDate(s.startDate),
             endDate: s.endDate ? isoToDate(s.endDate) : null,
             asNeeded: s.asNeeded,
+            intervalDays: s.intervalDays,
+            intervalHours: s.intervalHours,
+            intervalFrom: s.intervalFrom,
+            intervalTo: s.intervalTo,
             timeZone: s.timeZone,
             effectiveFrom: now,
           },
@@ -552,14 +641,7 @@ export class MedicineService {
       id,
       pid,
       latest.version,
-      {
-        timesOfDay: latest.timesOfDay,
-        daysOfWeek: latest.daysOfWeek,
-        startDate: dateToIso(latest.startDate),
-        endDate: isoDay(latest.endDate),
-        asNeeded: latest.asNeeded,
-        timeZone: latest.timeZone,
-      },
+      copyOfVersion(latest, {}),
       now,
       'COURSE_RESUMED',
       { status: 'ACTIVE', pausedOn: null, pauseReason: null },
@@ -605,7 +687,8 @@ export class MedicineService {
     const course = await this.loadCourse(pid, id);
     const status = this.statusOf(course, now);
     if (status !== 'ACTIVE' && status !== 'COMPLETED') throw conflict('COURSE_NOT_EXTENDABLE', status === 'PAUSED' ? 'Resume this medicine before extending it' : 'A stopped medicine cannot be extended. Start a new course');
-    const latest = course.schedules[course.schedules.length - 1]!;
+    const latest = course.schedules[course.schedules.length - 1];
+    if (!latest) throw conflict('COURSE_NOT_SCHEDULED', 'A recorded medicine has no schedule to extend');
     if (latest.asNeeded) throw conflict('COURSE_NOT_EXTENDABLE', 'A when-needed medicine has no end date');
     const today = localDate(now, latest.timeZone);
     if (endDate < today) throw invalid('endDate', 'The new end date cannot be in the past');
@@ -615,7 +698,7 @@ export class MedicineService {
       id,
       pid,
       latest.version,
-      { timesOfDay: latest.timesOfDay, daysOfWeek: latest.daysOfWeek, startDate: dateToIso(latest.startDate), endDate, asNeeded: false, timeZone: latest.timeZone },
+      copyOfVersion(latest, { endDate }),
       now,
       'COURSE_EXTENDED',
       { status: 'ACTIVE', completedOn: null },
@@ -630,6 +713,88 @@ export class MedicineService {
       await tx.course.delete({ where: { id } });
       await recordMedicineAudit(tx, { userId, kind: 'COURSE_DELETED', resourceId: id });
     });
+  }
+
+  // ---------------------------------------------------------------- record a medicine taken (M04)
+
+  /**
+   * Records a medicine already taken. It makes a course with source RECORDED and no schedule version, so it makes no
+   * doses, no reminders and nothing on Today. The words, strength and dates are kept as the person gave them: an
+   * approximate date stays a range and is never turned into an exact time.
+   */
+  async recordMedicine(userId: string, pid: string, input: RecordInput) {
+    const now = this.clock();
+    const tz = input.timeZone ?? DEFAULT_TIME_ZONE;
+    const today = localDate(now, tz);
+    const anchor = (date: string) => zonedToInstant(date, '00:00', tz);
+    type Row = { precision: string; approximate: boolean; approxLabel: string | null; rangeFrom: Date | null; rangeTo: Date | null; actualAt: Date | null; occurredAt: Date };
+    const rows: Row[] = [];
+    const w = input.when;
+    const notFuture = (date: string, path: string) => {
+      if (date > today) throw invalid(path, 'The date cannot be in the future');
+    };
+    if (w.type === 'once' && w.date !== undefined && w.time !== undefined) {
+      notFuture(w.date, 'when.date');
+      const at = this.checkNotFuture(zonedToInstant(w.date, w.time, tz), now, 'when.time');
+      rows.push({ precision: 'exact', approximate: false, approxLabel: null, rangeFrom: null, rangeTo: null, actualAt: at, occurredAt: at });
+    } else if (w.type === 'once' && w.approximate) {
+      const { label, month } = w.approximate;
+      let range: [string, string];
+      if (label === 'today') range = [today, today];
+      else if (label === 'yesterday') range = [addDays(today, -1), addDays(today, -1)];
+      else if (label === 'this_week') range = [addDays(today, -6), today];
+      else if (label === 'about_2_weeks_ago') range = [addDays(today, -17), addDays(today, -11)];
+      else if (label === 'this_month') range = [`${today.slice(0, 7)}-01`, today];
+      else {
+        if (!month) throw invalid('when.approximate.month', 'Give the month and year');
+        if (month > today.slice(0, 7)) throw invalid('when.approximate.month', 'The month cannot be in the future');
+        const last = lastDayOfMonth(month);
+        range = [`${month}-01`, last < today ? last : today];
+      }
+      rows.push({ precision: 'approximate', approximate: true, approxLabel: label, rangeFrom: isoToDate(range[0]), rangeTo: isoToDate(range[1]), actualAt: null, occurredAt: anchor(range[1]) });
+    } else if (w.type === 'few_days') {
+      notFuture(w.to, 'when.to');
+      if (w.to < w.from) throw invalid('when.to', 'The last day cannot be before the first');
+      if (addDays(w.from, FEW_DAYS_MAX - 1) < w.to) throw invalid('when.to', `A few days is at most ${FEW_DAYS_MAX} days. Use a longer period instead`);
+      for (let date = w.from; date <= w.to; date = addDays(date, 1)) {
+        for (let n = 0; n < w.timesPerDay; n++) {
+          rows.push({ precision: 'day', approximate: false, approxLabel: null, rangeFrom: isoToDate(date), rangeTo: isoToDate(date), actualAt: null, occurredAt: anchor(date) });
+        }
+      }
+    } else if (w.type === 'period') {
+      if (w.toMonth < w.fromMonth) throw invalid('when.toMonth', 'The last month cannot be before the first');
+      if (w.toMonth > today.slice(0, 7)) throw invalid('when.toMonth', 'The month cannot be in the future');
+      const last = lastDayOfMonth(w.toMonth);
+      const end = last < today ? last : today;
+      rows.push({ precision: 'period', approximate: w.approximate ?? false, approxLabel: null, rangeFrom: isoToDate(`${w.fromMonth}-01`), rangeTo: isoToDate(end), actualAt: null, occurredAt: anchor(end) });
+    } else {
+      throw invalid('when', 'Say when you took it');
+    }
+    const d = input.details;
+    const id = await runTransaction(this.prisma, async (tx) => {
+      const course = await tx.course.create({
+        data: {
+          patientProfileId: pid,
+          kind: d.kind,
+          nameAsWritten: d.nameAsWritten,
+          normalizedMedicineName: null,
+          strength: d.strength ?? null,
+          form: d.form ?? null,
+          amountPerDose: d.amountPerDose ?? null,
+          notes: d.notes ?? null,
+          takenFor: input.takenFor ?? null,
+          suggestedBy: input.suggestedBy ?? null,
+          route: input.route ?? null,
+          systemOfMedicine: input.systemOfMedicine ?? null,
+          status: 'COMPLETED',
+          source: 'RECORDED',
+        },
+      });
+      await tx.intakeEntry.createMany({ data: rows.map((r) => ({ courseId: course.id, patientProfileId: pid, status: 'taken', ...r })) });
+      await recordMedicineAudit(tx, { userId, kind: 'MEDICINE_RECORDED', resourceId: course.id });
+      return course.id;
+    });
+    return this.getCourse(pid, id, tz);
   }
 
   // ---------------------------------------------------------------- intake entries (rules 14, 15)
@@ -704,6 +869,22 @@ export class MedicineService {
     const course = await this.loadCourse(pid, old.courseId);
     const versions = course.schedules.map(toFacts);
     const status = patch.status ?? (old.status as 'taken' | 'skipped' | 'missed');
+    if (old.precision !== 'exact') {
+      // A recorded dose with an approximate or unknown time stays so. Only an explicit exact time changes that: no time is invented.
+      if (status !== 'taken') throw invalid('status', 'A recorded dose can only be taken');
+      if (patch.skipReason) throw invalid('skipReason', 'A reason is only for a skipped dose');
+      if (patch.actualAt === undefined) throw invalid('actualAt', 'Give the exact time to change this dose');
+      const at = this.checkNotFuture(patch.actualAt, now, 'actualAt');
+      const entry = await runTransaction(this.prisma, async (tx) => {
+        const updated = await tx.intakeEntry.update({
+          where: { id },
+          data: { actualAt: at, occurredAt: at, precision: 'exact', approximate: false, approxLabel: null, rangeFrom: null, rangeTo: null },
+        });
+        await recordMedicineAudit(tx, { userId, kind: 'INTAKE_EDITED', resourceId: id });
+        return updated;
+      });
+      return { entry: intakeView(entry), dose: null };
+    }
     const date = old.scheduledDate ? dateToIso(old.scheduledDate) : null;
     const slot = date && old.scheduledTime ? this.slotInstant(versions, date, old.scheduledTime) : null;
     if (status !== 'taken' && !slot) throw invalid('status', 'A dose with no scheduled time can only be taken');
@@ -738,6 +919,11 @@ export class MedicineService {
     await runTransaction(this.prisma, async (tx) => {
       await tx.intakeEntry.delete({ where: { id } });
       await recordMedicineAudit(tx, { userId, kind: 'INTAKE_DELETED', resourceId: id });
+      // Deleting every dose of a recorded medicine removes it from History (M04 section 6).
+      if (course.source === 'RECORDED' && (await tx.intakeEntry.count({ where: { courseId: course.id } })) === 0) {
+        await tx.course.delete({ where: { id: course.id } });
+        await recordMedicineAudit(tx, { userId, kind: 'COURSE_DELETED', resourceId: course.id });
+      }
     });
     const dose = old.scheduledDate && old.scheduledTime ? this.doseAt(course, course.schedules.map(toFacts), dateToIso(old.scheduledDate), old.scheduledTime, undefined, now) : null;
     return { dose };
@@ -759,6 +945,49 @@ export class MedicineService {
 
 const HISTORY_PAGE = 20;
 
+interface NormalizedSchedule {
+  timesOfDay: string[];
+  daysOfWeek: number[];
+  startDate: string;
+  endDate: string | null;
+  asNeeded: boolean;
+  timeZone: string;
+  intervalDays: number | null;
+  intervalHours: number | null;
+  intervalFrom: string | null;
+  intervalTo: string | null;
+}
+
+/** The same schedule again, for a resume or an extension. */
+function copyOfVersion(v: ScheduleVersion, over: { endDate?: string }): NormalizedSchedule {
+  return {
+    timesOfDay: v.timesOfDay,
+    daysOfWeek: v.daysOfWeek,
+    startDate: dateToIso(v.startDate),
+    endDate: over.endDate ?? isoDay(v.endDate),
+    asNeeded: v.asNeeded,
+    timeZone: v.timeZone,
+    intervalDays: v.intervalDays,
+    intervalHours: v.intervalHours,
+    intervalFrom: v.intervalFrom,
+    intervalTo: v.intervalTo,
+  };
+}
+
+function scheduleView(v: VersionFacts) {
+  return {
+    version: v.version,
+    asNeeded: v.asNeeded,
+    times: v.timesOfDay,
+    days: v.daysOfWeek,
+    intervalDays: v.intervalDays ?? null,
+    everyHours: v.intervalHours && v.intervalFrom && v.intervalTo ? { hours: v.intervalHours, from: v.intervalFrom, to: v.intervalTo } : null,
+    startDate: v.startDate,
+    endDate: v.endDate,
+    timeZone: v.timeZone,
+  };
+}
+
 function intakeView(e: IntakeEntry) {
   return {
     id: e.id,
@@ -769,6 +998,12 @@ function intakeView(e: IntakeEntry) {
     actualAt: iso(e.actualAt),
     occurredAt: e.occurredAt.toISOString(),
     skipReason: e.skipReason,
+    /** exact: actualAt is the time. day: the date is known, the time is not. approximate and period: a range the person gave. */
+    precision: e.precision,
+    approximate: e.approximate,
+    approxLabel: e.approxLabel,
+    rangeFrom: isoDay(e.rangeFrom),
+    rangeTo: isoDay(e.rangeTo),
   };
 }
 
@@ -786,7 +1021,7 @@ function buildDose(course: Course, slot: Slot, next: Slot | undefined, entry: In
     scheduledTime: slot.time,
     scheduledAt: slot.at.toISOString(),
     displayTime: localTime(slot.at, timeZone),
-    group: groupOf(slot.at, timeZone),
+    group: groupOf(slot.at, timeZone, slot.time),
     status: doseStatus(slot, next, facts, now),
     dueFrom: slot.at.toISOString(),
     dueUntil: until.toISOString(),

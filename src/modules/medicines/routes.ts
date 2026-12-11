@@ -10,6 +10,9 @@ const optText = (max: number) =>
   z.string().max(max * 2).trim().max(max).transform((s) => (s === '' ? null : s)).nullable().optional();
 
 const TIME = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Time must be HH:mm, 24-hour');
+/** A scheduled time may be "24:00": midnight at the end of the day (every few hours, until 12 AM). */
+const SLOT_TIME = z.union([TIME, z.literal('24:00')]);
+const MONTH = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Month must be YYYY-MM');
 const DATE = z.string().refine(isRealDate, 'Date must be a real date, YYYY-MM-DD');
 const ZONE = z.string().max(64).refine(isValidTimeZone, 'Not a known time zone');
 const SKIP_REASON = z.enum(['FELT_UNWELL', 'DOCTOR_ADVISED', 'RAN_OUT', 'SIDE_EFFECTS', 'OTHER']);
@@ -34,6 +37,8 @@ const ScheduleSchema = z
     asNeeded: z.boolean().optional().default(false),
     times: z.array(TIME).max(12).optional().default([]),
     days: z.array(z.number().int().min(1).max(7)).max(7).optional().default([]),
+    intervalDays: z.number().int().min(2).max(30).optional(),
+    everyHours: z.object({ hours: z.number().int().min(1).max(12), from: TIME, to: SLOT_TIME }).strict().optional(),
     startDate: DATE.optional(),
     endDate: DATE.nullable().optional(),
     timeZone: ZONE.optional(),
@@ -41,7 +46,11 @@ const ScheduleSchema = z
   .strict()
   .superRefine((v, ctx) => {
     if (v.asNeeded) {
-      if (v.times.length > 0 || v.days.length > 0 || v.endDate) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [], message: 'A when-needed medicine has no times, days or end date' });
+      if (v.times.length > 0 || v.days.length > 0 || v.endDate || v.intervalDays || v.everyHours) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [], message: 'A when-needed medicine has no times, days or end date' });
+    } else if (v.everyHours) {
+      if (v.times.length > 0 || v.intervalDays) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['everyHours'], message: 'Every few hours takes a from and a to time only' });
+    } else if (v.intervalDays && v.days.length > 0) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['days'], message: 'Every few days has no weekdays' });
     } else if (v.times.length === 0) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['times'], message: 'Choose at least one time, or mark it as needed' });
     }
@@ -65,7 +74,7 @@ const IntakeSchema = z
   .object({
     status: z.enum(['taken', 'skipped', 'missed']),
     scheduledDate: DATE.optional(),
-    scheduledTime: TIME.optional(),
+    scheduledTime: SLOT_TIME.optional(),
     actualAt: when.optional(),
     skipReason: SKIP_REASON.optional(),
   })
@@ -82,6 +91,48 @@ const IntakePatchSchema = z
   .object({ status: z.enum(['taken', 'skipped', 'missed']).optional(), actualAt: when.optional(), skipReason: SKIP_REASON.nullable().optional() })
   .strict()
   .refine((v) => Object.keys(v).length > 0, 'Nothing to change');
+
+const text = (max: number) => optText(max);
+const RecordSchema = z
+  .object({
+    kind: detailFields.kind,
+    nameAsWritten: detailFields.nameAsWritten,
+    strength: optText(100),
+    form: optText(50),
+    amountPerDose: optText(100),
+    takenFor: text(200),
+    suggestedBy: z.enum(['MYSELF', 'DOCTOR', 'PHARMACIST', 'FAMILY_FRIEND']).nullable().optional(),
+    route: text(50),
+    systemOfMedicine: text(50),
+    notes: optText(1000),
+    timeZone: ZONE.optional(),
+    when: z.discriminatedUnion('type', [
+      z
+        .object({
+          type: z.literal('once'),
+          date: DATE.optional(),
+          time: TIME.optional(),
+          approximate: z
+            .object({ label: z.enum(['today', 'yesterday', 'this_week', 'about_2_weeks_ago', 'this_month', 'earlier']), month: MONTH.optional() })
+            .strict()
+            .optional(),
+        })
+        .strict(),
+      z.object({ type: z.literal('few_days'), from: DATE, to: DATE, timesPerDay: z.number().int().min(1).max(4) }).strict(),
+      z.object({ type: z.literal('period'), fromMonth: MONTH, toMonth: MONTH, approximate: z.boolean().optional() }).strict(),
+    ]),
+  })
+  .strict()
+  .superRefine((v, ctx) => {
+    const w = v.when;
+    if (w.type !== 'once') return;
+    const exact = w.date !== undefined || w.time !== undefined;
+    if (exact && w.approximate) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['when'], message: 'Give the date and time, or an approximate time, not both' });
+    else if (exact && (w.date === undefined || w.time === undefined)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['when', w.date === undefined ? 'date' : 'time'], message: 'Give both the date and the time' });
+    else if (!exact && !w.approximate) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['when'], message: 'Say when you took it' });
+    if (w.approximate?.label === 'earlier' && !w.approximate.month) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['when', 'approximate', 'month'], message: 'Give the month and year' });
+    if (w.approximate && w.approximate.label !== 'earlier' && w.approximate.month) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['when', 'approximate', 'month'], message: 'A month is only for Earlier' });
+  });
 
 const ListQuery = z
   .object({ tab: z.enum(['scheduled', 'paused', 'history']).default('scheduled'), kind: z.enum(['all', 'medicine', 'supplement']).default('all') })
@@ -115,11 +166,11 @@ function handle(fn: (req: Request, res: Response) => Promise<void>) {
 const stripUndefined = <T extends object>(o: T): T => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as T;
 
 /**
- * The medicine engine's three mounts: /courses, /intakes and /today. All sit behind the access guard.
+ * The medicine engine's mounts: /courses, /intakes, /today and /medicine-records. All sit behind the access guard.
  * Identity is the token's: no body field names a patient (unknown keys are a 400). Another patient's course or
  * entry, and a malformed id, are a 404 (rule 4).
  */
-export function createMedicineRouters(service: MedicineService): { courses: Router; intakes: Router; today: Router } {
+export function createMedicineRouters(service: MedicineService): { courses: Router; intakes: Router; today: Router; records: Router } {
   const courses = Router();
   requireUuidParams(courses, ['id'], { code: 'NOT_FOUND', message: 'Medicine not found' });
 
@@ -240,5 +291,16 @@ export function createMedicineRouters(service: MedicineService): { courses: Rout
     res.status(200).json({ data: await service.today(who(req).pid, q.data.timeZone) });
   }));
 
-  return { courses, intakes, today };
+  // Record a Medicine Taken (M04): a record with no schedule, no reminders and nothing on Today.
+  const records = Router();
+  records.post('/', handle(async (req, res) => {
+    const parsed = RecordSchema.safeParse(req.body);
+    if (!parsed.success) return invalid(res, parsed.error);
+    const { when, kind, nameAsWritten, strength, form, amountPerDose, notes, takenFor, suggestedBy, route, systemOfMedicine, timeZone } = parsed.data;
+    const { userId, pid } = who(req);
+    const input = stripUndefined({ details: stripUndefined({ kind, nameAsWritten, strength, form, amountPerDose, notes }), takenFor, suggestedBy, route, systemOfMedicine, timeZone, when: stripUndefined(when) });
+    res.status(201).json({ data: await service.recordMedicine(userId, pid, input as Parameters<MedicineService['recordMedicine']>[2]) });
+  }));
+
+  return { courses, intakes, today, records };
 }

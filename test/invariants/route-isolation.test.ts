@@ -154,6 +154,7 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`PATCH ${API}/intakes/:id`]: { kind: 'owned', params: { id: 'intakeId' }, body: () => ({ status: 'taken' }) },
   [`DELETE ${API}/intakes/:id`]: { kind: 'owned', params: { id: 'intakeId' } },
   [`GET ${API}/today/`]: { kind: 'collection' },
+  [`POST ${API}/medicine-records/`]: { kind: 'collection' },
 
 };
 
@@ -297,7 +298,7 @@ describe('Invariant: every registered route is isolated per patient', () => {
    * every patient-data route answers 404 to User A's valid token, so no route skips the guard.
    */
   it('every patient-data route goes through the access guard (revoked access is 404 everywhere)', async () => {
-    const DATA = /^\/api\/v1\/(documents|records|prescriptions|timeline|courses|intakes|today|patient)\b/;
+    const DATA = /^\/api\/v1\/(documents|records|prescriptions|timeline|courses|intakes|today|medicine-records|patient)\b/;
     const dataRoutes = entries().filter(([key]) => DATA.test(key.split(' ')[1]!));
     expect(dataRoutes.length).toBeGreaterThan(25);
     await w.revokeAccess(w.A);

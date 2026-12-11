@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { DUE_NOW_WINDOW_MS, doseStatus, dueNowEnd, effectiveStatus, groupOf, nextDoseAfter, slotsBetween, type EntryFacts, type VersionFacts } from '../src/modules/medicines/engine.js';
-import { addDays, isoWeekday, localDate, localTime, zonedToInstant } from '../src/modules/medicines/time.js';
+import { DUE_NOW_WINDOW_MS, doseDay, doseStatus, dueNowEnd, effectiveStatus, groupOf, nextDoseAfter, slotsBetween, type EntryFacts, type VersionFacts } from '../src/modules/medicines/engine.js';
+import { addDays, daysBetween, isoWeekday, localDate, localTime, zonedToInstant } from '../src/modules/medicines/time.js';
 import { reactionOnRecord } from '../src/modules/medicines/service.js';
 
 /** The pure dose rules (D2 to D4), with no database. Synthetic medicines only. */
@@ -173,5 +173,36 @@ describe('Reaction on record is a plain text match, for information only (D10)',
     expect(reactionOnRecord('Testmed B', ['A'])).toBe(false);
     expect(reactionOnRecord('Testmed B', ['Testmed A'])).toBe(false);
     expect(reactionOnRecord('Testmed B', [])).toBe(false);
+  });
+});
+
+describe('Interval schedules (M03 every few days and every few hours)', () => {
+  it('every N days counts from the start date, across month and year ends', () => {
+    const v = version({ timesOfDay: ['08:00'], intervalDays: 4, startDate: '2026-12-29' });
+    expect(slotsBetween([v], '2026-12-29', '2027-01-20').map((s) => s.date)).toEqual(['2026-12-29', '2027-01-02', '2027-01-06', '2027-01-10', '2027-01-14', '2027-01-18']);
+    expect(daysBetween('2026-12-29', '2027-01-02')).toBe(4);
+  });
+
+  it('every N days at 00:00 and 23:59 falls on its own Kolkata day', () => {
+    const v = version({ timesOfDay: ['00:00', '23:59'], intervalDays: 2, startDate: '2026-12-10' });
+    const slots = slotsBetween([v], '2026-12-10', '2026-12-13');
+    expect(slots.map((s) => `${s.date} ${s.time}`)).toEqual(['2026-12-10 00:00', '2026-12-10 23:59', '2026-12-12 00:00', '2026-12-12 23:59']);
+    expect(localDate(slots[2]!.at, KOLKATA)).toBe('2026-12-12');
+  });
+
+  it('a 24:00 dose is midnight at the end of its date, and belongs to that date', () => {
+    const v = version({ timesOfDay: ['06:00', '12:00', '18:00', '24:00'], intervalHours: 6, intervalFrom: '06:00', intervalTo: '24:00' });
+    const slots = slotsBetween([v], '2026-12-10', '2026-12-10');
+    expect(slots).toHaveLength(4);
+    const last = slots[3]!;
+    expect(last.at.toISOString()).toBe(ist('2026-12-11', '00:00').toISOString());
+    expect(doseDay(last, KOLKATA)).toBe('2026-12-10');
+    expect(doseDay(slots[0]!, KOLKATA)).toBe('2026-12-10');
+    expect(groupOf(last.at, KOLKATA, '24:00')).toBe('evening');
+  });
+
+  it('the next dose of an every-N-days course skips the quiet days', () => {
+    const v = version({ timesOfDay: ['08:00'], intervalDays: 7, startDate: '2026-12-10' });
+    expect(nextDoseAfter([v], ist('2026-12-10', '09:00'))?.date).toBe('2026-12-17');
   });
 });
