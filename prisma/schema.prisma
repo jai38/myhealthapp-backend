@@ -214,6 +214,13 @@ model PatientProfile {
   reconcileRequests   ReconcileRequest[]
   recordTasks         RecordTask[]
   notifications       Notification[]
+  conditions          Condition[]
+  conditionWordings   ConditionWording[]
+  conditionRecordLinks ConditionRecordLink[]
+  conditionCourseLinks ConditionCourseLink[]
+  conditionHistory    ConditionHistory[]
+  conditionDismissals ConditionSuggestionDismissal[]
+  conditionMerges     ConditionMerge[]
 
   @@map("patient_profiles")
 }
@@ -386,6 +393,7 @@ model Course {
   intakes        IntakeEntry[]
   decisions      ReconcileDecision[]
   notifications  Notification[]
+  conditionLinks ConditionCourseLink[]
 
   @@index([patientProfileId, status])
   @@map("courses")
@@ -834,6 +842,10 @@ model HealthRecord {
   reconcileRequests  ReconcileRequest[]
   recordTasks        RecordTask[]
   notifications      Notification[]
+  conditionWordings  ConditionWording[]
+  conditionLinks     ConditionRecordLink[]
+  conditionDismissals ConditionSuggestionDismissal[]
+  conditionsFrom     Condition[]
 
   @@index([patientProfileId, deletedAt, createdAt])
   @@map("health_records")
@@ -924,6 +936,8 @@ model RecordReadingItem {
   fields         RecordReadingField[]
   decisions      ReconcileDecision[]
   tasks          RecordTask[]
+  conditionWordings ConditionWording[]
+  conditionDismissals ConditionSuggestionDismissal[]
 
   @@index([readingId, groupKey, position])
   @@index([recordId])
@@ -1085,4 +1099,152 @@ model Notification {
   @@index([courseId])
   @@index([deviceId])
   @@map("notifications")
+}
+
+/// Plan v2 Phase 9 (R-CON-01): one condition. nameAsTyped is what the person typed or picked and is never rewritten;
+/// matchedName is a hidden standard name (rule 12). since and until are a year with an optional month, or null for
+/// "Not sure": never prefilled from a record (rule 13). A condition exists only after the person's POST (rule 10).
+/// Removal is soft (deletedAt, removalReason); a merged-away condition keeps its row with mergedIntoId set.
+model Condition {
+  id                 String    @id @default(uuid()) @db.Uuid
+  patientProfileId   String    @map("patient_profile_id") @db.Uuid
+  nameAsTyped        String    @map("name_as_typed")
+  matchedName        String?   @map("matched_name")
+  /// CURRENT | PAST | NOT_SURE
+  status             String
+  /// CONFIRMED | SUSPECTED, never merged silently.
+  certainty          String
+  sinceYear          Int?      @map("since_year")
+  sinceMonth         Int?      @map("since_month")
+  untilYear          Int?      @map("until_year")
+  untilMonth         Int?      @map("until_month")
+  notes              String?
+  isPrivate          Boolean   @default(false) @map("is_private")
+  /// ADDED_BY_YOU | DOCUMENT
+  source             String    @default("ADDED_BY_YOU")
+  sourceRecordId     String?   @map("source_record_id") @db.Uuid
+  editedFromDocument Boolean   @default(false) @map("edited_from_document")
+  /// ADDED_BY_MISTAKE | RULED_OUT | OTHER, set with deletedAt.
+  removalReason      String?   @map("removal_reason")
+  mergedIntoId       String?   @map("merged_into_id") @db.Uuid
+  mergedAt           DateTime? @map("merged_at")
+  createdAt          DateTime  @default(now()) @map("created_at")
+  updatedAt          DateTime  @updatedAt @map("updated_at")
+  deletedAt          DateTime? @map("deleted_at")
+
+  patientProfile PatientProfile                 @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  sourceRecord   HealthRecord?                  @relation(fields: [sourceRecordId], references: [id], onDelete: SetNull)
+  mergedInto     Condition?                     @relation("ConditionMerged", fields: [mergedIntoId], references: [id], onDelete: SetNull)
+  mergedFrom     Condition[]                    @relation("ConditionMerged")
+  wordings       ConditionWording[]
+  recordLinks    ConditionRecordLink[]
+  courseLinks    ConditionCourseLink[]
+  history        ConditionHistory[]
+
+  @@index([patientProfileId, deletedAt])
+  @@map("conditions")
+}
+
+/// The exact diagnosis words of one checked record item, kept as written. One item belongs to at most one condition.
+model ConditionWording {
+  id               String    @id @default(uuid()) @db.Uuid
+  patientProfileId String    @map("patient_profile_id") @db.Uuid
+  conditionId      String    @map("condition_id") @db.Uuid
+  recordId         String    @map("record_id") @db.Uuid
+  itemId           String?   @unique @map("item_id") @db.Uuid
+  wording          String
+  createdAt        DateTime  @default(now()) @map("created_at")
+
+  patientProfile PatientProfile      @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  condition      Condition           @relation(fields: [conditionId], references: [id], onDelete: Cascade)
+  record         HealthRecord        @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  item           RecordReadingItem?  @relation(fields: [itemId], references: [id], onDelete: SetNull)
+
+  @@index([conditionId])
+  @@index([recordId])
+  @@map("condition_wordings")
+}
+
+model ConditionRecordLink {
+  id               String   @id @default(uuid()) @db.Uuid
+  patientProfileId String   @map("patient_profile_id") @db.Uuid
+  conditionId      String   @map("condition_id") @db.Uuid
+  recordId         String   @map("record_id") @db.Uuid
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  condition      Condition      @relation(fields: [conditionId], references: [id], onDelete: Cascade)
+  record         HealthRecord   @relation(fields: [recordId], references: [id], onDelete: Cascade)
+
+  @@unique([conditionId, recordId])
+  @@index([recordId])
+  @@map("condition_record_links")
+}
+
+/// A medicine the person linked to a condition. Information only: it never changes a course.
+model ConditionCourseLink {
+  id               String   @id @default(uuid()) @db.Uuid
+  patientProfileId String   @map("patient_profile_id") @db.Uuid
+  conditionId      String   @map("condition_id") @db.Uuid
+  courseId         String   @map("course_id") @db.Uuid
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  condition      Condition      @relation(fields: [conditionId], references: [id], onDelete: Cascade)
+  course         Course         @relation(fields: [courseId], references: [id], onDelete: Cascade)
+
+  @@unique([conditionId, courseId])
+  @@index([courseId])
+  @@map("condition_course_links")
+}
+
+/// "Everything added or changed, with dates". Holds a code, ids and small codes in details: never a name or a note.
+model ConditionHistory {
+  id                   String   @id @default(uuid()) @db.Uuid
+  patientProfileId     String   @map("patient_profile_id") @db.Uuid
+  conditionId          String   @map("condition_id") @db.Uuid
+  code                 String
+  relatedConditionId   String?  @map("related_condition_id") @db.Uuid
+  recordId             String?  @map("record_id") @db.Uuid
+  mergeId              String?  @map("merge_id") @db.Uuid
+  details              Json     @default("{}")
+  createdAt            DateTime @default(now()) @map("created_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  condition      Condition      @relation(fields: [conditionId], references: [id], onDelete: Cascade)
+
+  @@index([conditionId, createdAt])
+  @@map("condition_history")
+}
+
+/// "This isn't a condition": a suggestion the person dismissed. Restorable; the record keeps its wording.
+model ConditionSuggestionDismissal {
+  id               String   @id @default(uuid()) @db.Uuid
+  patientProfileId String   @map("patient_profile_id") @db.Uuid
+  itemId           String   @unique @map("item_id") @db.Uuid
+  recordId         String   @map("record_id") @db.Uuid
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  patientProfile PatientProfile    @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  item           RecordReadingItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  record         HealthRecord      @relation(fields: [recordId], references: [id], onDelete: Cascade)
+
+  @@index([patientProfileId])
+  @@map("condition_suggestion_dismissals")
+}
+
+/// One merge, with what moved, so Undo restores it exactly. snapshot holds ids and codes only.
+model ConditionMerge {
+  id               String    @id @default(uuid()) @db.Uuid
+  patientProfileId String    @map("patient_profile_id") @db.Uuid
+  keptId           String    @map("kept_id") @db.Uuid
+  mergedId         String    @map("merged_id") @db.Uuid
+  snapshot         Json      @default("{}")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  undoneAt         DateTime? @map("undone_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+
+  @@index([keptId])
+  @@map("condition_merges")
 }

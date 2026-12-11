@@ -194,6 +194,28 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`PUT ${API}/auth/devices/current/reminders`]: { kind: 'self', body: () => ({ enabled: true }) },
   [`POST ${API}/medicine-records/`]: { kind: 'collection' },
 
+  // ---- conditions and the records summary (Plan v2 Phase 9 T1) ----
+  [`GET ${API}/records/summary`]: { kind: 'collection' },
+  [`GET ${API}/conditions/`]: { kind: 'collection' },
+  [`POST ${API}/conditions/`]: { kind: 'collection', body: () => ({ nameAsTyped: 'Testmed condition B', status: 'CURRENT', certainty: 'CONFIRMED' }) },
+  [`GET ${API}/conditions/first-mentioned`]: { kind: 'collection', query: '?wording=Testmed' },
+  [`GET ${API}/conditions/suggestions`]: { kind: 'collection' },
+  [`POST ${API}/conditions/suggestions/dismiss-all`]: { kind: 'owned', body: (r) => ({ recordId: r.readRecordId }) },
+  [`POST ${API}/conditions/suggestions/:itemId/link`]: { kind: 'owned', params: { itemId: 'readItemId' }, body: (r) => ({ conditionId: r.conditionId }) },
+  [`POST ${API}/conditions/suggestions/:itemId/add`]: { kind: 'owned', params: { itemId: 'readItemId' }, body: () => ({ nameAsTyped: 'B attempt', status: 'CURRENT', certainty: 'CONFIRMED' }) },
+  [`POST ${API}/conditions/suggestions/:itemId/dismiss`]: { kind: 'owned', params: { itemId: 'readItemId' }, body: () => ({}) },
+  [`POST ${API}/conditions/suggestions/:itemId/restore`]: { kind: 'owned', params: { itemId: 'readItemId' }, body: () => ({}) },
+  [`GET ${API}/conditions/:id`]: { kind: 'owned', params: { id: 'conditionId' } },
+  [`PATCH ${API}/conditions/:id`]: { kind: 'owned', params: { id: 'conditionId' }, body: () => ({ notes: 'changed by B' }) },
+  [`POST ${API}/conditions/:id/remove`]: { kind: 'owned', params: { id: 'conditionId' }, body: () => ({}) },
+  [`POST ${API}/conditions/:id/restore`]: { kind: 'owned', params: { id: 'conditionId' }, body: () => ({}) },
+  [`POST ${API}/conditions/:id/records`]: { kind: 'owned', params: { id: 'conditionId' }, body: (r) => ({ recordId: r.recordId }) },
+  [`DELETE ${API}/conditions/:id/records/:recordId`]: { kind: 'owned', params: { id: 'conditionId', recordId: 'recordId' } },
+  [`POST ${API}/conditions/:id/courses`]: { kind: 'owned', params: { id: 'conditionId' }, body: (r) => ({ courseId: r.courseId }) },
+  [`DELETE ${API}/conditions/:id/courses/:courseId`]: { kind: 'owned', params: { id: 'conditionId', courseId: 'courseId' } },
+  [`POST ${API}/conditions/:id/merge`]: { kind: 'owned', params: { id: 'conditionId' }, body: (r) => ({ intoId: r.conditionId }) },
+  [`POST ${API}/conditions/:id/merges/:mergeId/undo`]: { kind: 'owned', params: { id: 'conditionId', mergeId: 'readItemId' }, body: () => ({}) },
+
 };
 
 // ---------------------------------------------------------------------------
@@ -337,7 +359,7 @@ describe('Invariant: every registered route is isolated per patient', () => {
    * every patient-data route answers 404 to User A's valid token, so no route skips the guard.
    */
   it('every patient-data route goes through the access guard (revoked access is 404 everywhere)', async () => {
-    const DATA = /^\/api\/v1\/(documents|records|prescriptions|timeline|courses|intakes|today|medicine-records|tasks|notifications|patient)\b/;
+    const DATA = /^\/api\/v1\/(documents|records|prescriptions|timeline|courses|intakes|today|medicine-records|tasks|notifications|conditions|patient)\b/;
     const dataRoutes = entries().filter(([key]) => DATA.test(key.split(' ')[1]!));
     expect(dataRoutes.length).toBeGreaterThan(25);
     await w.revokeAccess(w.A);
