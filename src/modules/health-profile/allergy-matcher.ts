@@ -42,6 +42,8 @@ export interface AllergyFacts {
   id: string;
   allergenAsTyped: string;
   matchedName: string | null;
+  /** MEDICINE, FOOD or ENVIRONMENT when the person picked a suggestion, else null (the emergency card lists medicines first). */
+  category: string | null;
   kind: AllergyKind;
   certainty: AllergyCertainty;
   certaintySet: boolean;
@@ -70,6 +72,7 @@ export async function loadAllergyFacts(db: Pick<PrismaClient, 'allergy'>, patien
     id: r.id,
     allergenAsTyped: r.allergenAsTyped,
     matchedName: r.matchedName,
+    category: r.category,
     kind: r.kind as AllergyKind,
     certainty: r.certainty as AllergyCertainty,
     certaintySet: r.certaintySet,
