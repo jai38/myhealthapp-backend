@@ -1,6 +1,7 @@
 import type { Prisma } from '@prisma/client';
-import { groupOrder, isDocumentType, type DocumentType } from '../ai-extraction/document-types.js';
+import { OTHER_SUBTYPES, groupOrder, isDocumentType, type DocumentType } from '../ai-extraction/document-types.js';
 import {
+  billFlags,
   computeVerification,
   effectiveValue,
   nameMatchesProfile,
@@ -9,6 +10,7 @@ import {
   type FieldLike,
   type ItemLike,
   type Progress,
+  type ReadingFlag,
   type SectionsState,
   type VerificationStatus,
 } from './review-rules.js';
@@ -92,10 +94,13 @@ export function sectionsOf(row: Pick<ReadingRow, 'sections'>): SectionsState {
   const raw = row.sections && typeof row.sections === 'object' && !Array.isArray(row.sections) ? (row.sections as Record<string, unknown>) : {};
   const out: SectionsState = {};
   for (const [g, v] of Object.entries(raw)) {
-    const o = v as { found?: string; decision?: string | null };
+    const o = v as { found?: string; decision?: string | null; kindDecisions?: Record<string, unknown> };
+    const kindDecisions: Record<string, 'none' | 'unable'> = {};
+    for (const [k, d] of Object.entries(o.kindDecisions ?? {})) if (d === 'none' || d === 'unable') kindDecisions[k] = d;
     out[g] = {
       found: o.found === 'found' || o.found === 'none' || o.found === 'unreadable' ? o.found : 'unreadable',
       decision: o.decision === 'none' || o.decision === 'unable' ? o.decision : null,
+      ...(Object.keys(kindDecisions).length > 0 ? { kindDecisions } : {}),
     };
   }
   return out;
@@ -157,6 +162,10 @@ export interface ReadingDto {
   nameMatchesProfile: boolean | null;
   progress: Progress;
   verificationStatus: VerificationStatus;
+  /** Server-worked checks the app shows as flags (a bill whose lines do not add up to its total). Never an amount. */
+  flags: ReadingFlag[];
+  /** Other documents only: the subtypes the person may pick for the tag (the details item's `subtype` holds a key). */
+  subtypes?: Array<{ key: string; label: string }>;
   items: ItemDto[];
   outOfDate: Array<{ id: string; extractedType: DocumentType | null; supersededAt: string }>;
   startedAt?: string;
@@ -208,6 +217,8 @@ export function toReadingDto(
     nameMatchesProfile: nameMatchesProfile(nameOnDoc, profileName),
     progress: verification.progress,
     verificationStatus: verification.status,
+    flags: extracted === 'medical_bill' ? billFlags(items.map((i) => ({ id: i.id, group: i.groupKey, kind: i.kind, state: i.state, fields: i.fields }))) : [],
+    ...(extracted === 'other_document' ? { subtypes: OTHER_SUBTYPES.map((s) => ({ key: s.key, label: s.label })) } : {}),
     items: items.map(toItemDto),
     outOfDate: outOfDate.map((o) => ({ id: o.id, extractedType: typeOrNull(o.extractedType), supersededAt: (o.supersededAt ?? new Date()).toISOString() })),
     ...(reading.startedAt ? { startedAt: reading.startedAt.toISOString() } : {}),

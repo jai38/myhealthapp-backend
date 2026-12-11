@@ -459,7 +459,9 @@ export class ReviewService {
       // A section that was empty or unread is not any more: its earlier decision no longer applies.
       const sections = sectionsOf(reading);
       if (sections[input.group]) {
-        sections[input.group] = { found: 'found', decision: null };
+        // A required kind that was settled as "not on the document" is no longer: this item is it.
+        const { [input.kind]: _settled, ...otherKinds } = sections[input.group]!.kindDecisions ?? {};
+        sections[input.group] = { found: 'found', decision: null, ...(Object.keys(otherKinds).length > 0 ? { kindDecisions: otherKinds } : {}) };
         await tx.recordReading.update({ where: { id: reading.id }, data: { sections: sections as unknown as Prisma.InputJsonValue } });
       }
       const fresh = await this.finish(tx, userId, recordId, 'ITEM_ADDED', id);
@@ -467,11 +469,27 @@ export class ReviewService {
     });
   }
 
-  async confirmGroup(userId: string, pid: string, recordId: string, group: string, decision: 'none' | 'unable' | undefined) {
+  async confirmGroup(userId: string, pid: string, recordId: string, group: string, decision: 'none' | 'unable' | undefined, kind?: string) {
     return this.inReview<Record<string, unknown>>(pid, recordId, async ({ tx, type, reading }) => {
       const gd = groupDef(type, group);
       if (!gd) return fail(400, 'INVALID_GROUP', 'Not a group of this document type');
       const active = reading.items.filter((i) => i.groupKey === group && i.state !== 'removed');
+
+      if (kind !== undefined && decision) {
+        // "No impression on this report": a decision for one required kind that is not on the record.
+        if (!gd.requiredKinds?.includes(kind)) return fail(400, 'INVALID_KIND', 'This kind has no decision of its own');
+        if (active.some((i) => i.kind === kind)) return fail(400, 'KIND_HAS_ITEMS', 'This kind has items; check them instead');
+        const sections = sectionsOf(reading);
+        const section = sections[group] ?? { found: 'none' as const, decision: null };
+        if (decision === 'none' && section.found === 'unreadable') {
+          // RX-MAT-17: a part that could not be read is never "none".
+          return fail(400, 'SECTION_UNREADABLE', 'This part could not be read, so it cannot be confirmed as empty');
+        }
+        sections[group] = { ...section, kindDecisions: { ...(section.kindDecisions ?? {}), [kind]: decision } };
+        await tx.recordReading.update({ where: { id: reading.id }, data: { sections: sections as unknown as Prisma.InputJsonValue } });
+        const fresh = await this.finish(tx, userId, recordId, 'GROUP_CONFIRMED', recordId);
+        return { ok: true as const, value: { group, kind, found: section.found, decision, reading: this.summaryOf(type, fresh) } };
+      }
 
       if (decision) {
         if (active.length > 0) return fail(400, 'SECTION_HAS_ITEMS', 'This group has items; check them instead');
@@ -481,7 +499,7 @@ export class ReviewService {
           // RX-MAT-17: a section that could not be read is never "none".
           return fail(400, 'SECTION_UNREADABLE', 'This part could not be read, so it cannot be confirmed as empty');
         }
-        sections[group] = { found: section.found, decision };
+        sections[group] = { ...section, found: section.found, decision };
         await tx.recordReading.update({ where: { id: reading.id }, data: { sections: sections as unknown as Prisma.InputJsonValue } });
         const fresh = await this.finish(tx, userId, recordId, 'GROUP_CONFIRMED', recordId);
         return { ok: true as const, value: { group, found: sections[group]!.found, decision, reading: this.summaryOf(type, fresh) } };

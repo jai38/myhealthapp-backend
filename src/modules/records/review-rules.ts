@@ -1,5 +1,6 @@
 import {
   DATE_FIELD_KEYS,
+  OTHER_SUBTYPES,
   allFieldKeys,
   isPersonField,
   TYPE_DEFS,
@@ -48,6 +49,8 @@ export interface ItemLike {
 export interface SectionState {
   found: 'found' | 'none' | 'unreadable';
   decision: 'none' | 'unable' | null;
+  /** The person's answer for one required kind that is not on the record, such as "No impression on this report". */
+  kindDecisions?: Record<string, 'none' | 'unable'>;
 }
 export type SectionsState = Record<string, SectionState>;
 
@@ -92,6 +95,12 @@ export function computeVerification(
   }
 
   for (const g of def.groups) {
+    for (const kind of g.requiredKinds ?? []) {
+      if (items.some((i) => i.group === g.group && i.kind === kind && i.state !== 'removed')) continue;
+      total += 1;
+      if (sections[g.group]?.kindDecisions?.[kind] === 'none') checked += 1;
+      else needAttention += 1;
+    }
     if (!g.requiredSection) continue;
     const hasItems = items.some((i) => i.group === g.group && i.state !== 'removed');
     if (hasItems) continue;
@@ -103,6 +112,66 @@ export function computeVerification(
 
   const status: VerificationStatus = total === 0 || checked === 0 ? 'unverified' : checked === total ? 'verified' : 'partially_verified';
   return { status, progress: { total, checked, needAttention } };
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Bill: "Check the total" (DOC-07 section 3.2, BIL-QA-03).
+
+export interface ReadingFlag {
+  code: 'CHECK_TOTAL';
+  /** The total's own item, so the app can open it. */
+  itemId: string;
+  /** True once the person has checked the total (Total Is Correct, or an edit): the flag stays as a record, not a prompt. */
+  acknowledged: boolean;
+}
+
+/** A printed amount as paise: ₹, Rs and INR dropped, Indian or Western grouping commas dropped, at most 2 decimals. */
+export function amountToPaise(value: string | null): number | null {
+  if (value === null) return null;
+  const v = value.replace(/₹|rs\.?|inr/gi, '').replace(/[\s,]/g, '');
+  const m = /^(\d+)(?:\.(\d{1,2}))?$/.exec(v);
+  if (!m) return null;
+  return Number(m[1]) * 100 + (m[2] ? Number(m[2].padEnd(2, '0')) : 0);
+}
+
+/** A difference of this much or less is a printed round-off, not a disagreement. */
+const ROUND_OFF_PAISE = 100;
+/** Printed amounts that legitimately move the total away from the sum of the lines; with one on the bill nothing is judged. */
+const TOTAL_MOVERS = /discount|gst|tax|cess|round|adjust|concession|waiver|surcharge|charge|fee/i;
+
+export interface BillItemLike extends ItemLike {
+  id: string;
+}
+
+/**
+ * Ayoreni never calculates or corrects an amount (rule 13); this only compares what is printed and says whether the
+ * lines visibly fail to add up. It judges nothing when it cannot be sure: no total or no lines, any amount that is
+ * unclear or not a plain number, a line named as a total or sub-total, or a printed discount, tax or other
+ * adjustment (the lines then need not add up). The sum is never returned.
+ */
+export function billFlags(items: readonly BillItemLike[]): ReadingFlag[] {
+  const active = items.filter((i) => i.state !== 'removed');
+  const total = active.find((i) => i.group === 'amounts' && i.kind === 'total');
+  const lines = active.filter((i) => i.group === 'lines' && i.kind === 'line');
+  if (!total || lines.length === 0) return [];
+  const field = (i: ItemLike, key: string) => i.fields.find((f) => f.key === key);
+  const amountOf = (i: ItemLike): number | null => {
+    const f = field(i, 'amount');
+    return !f || f.unclear || f.source === 'unable' ? null : amountToPaise(effectiveValue(f));
+  };
+  const printedTotal = amountOf(total);
+  if (printedTotal === null) return [];
+  if (active.some((i) => i.group === 'amounts' && i.kind === 'amount' && TOTAL_MOVERS.test(effectiveValue(field(i, 'label') ?? { readValue: null, userValue: null, source: 'read' }) ?? ''))) return [];
+  let sum = 0;
+  for (const line of lines) {
+    const description = field(line, 'description');
+    if (/total/i.test((description ? effectiveValue(description) : null) ?? '')) return [];
+    const amount = amountOf(line);
+    if (amount === null) return [];
+    sum += amount;
+  }
+  if (Math.abs(sum - printedTotal) <= ROUND_OFF_PAISE) return [];
+  return [{ code: 'CHECK_TOTAL', itemId: total.id, acknowledged: isChecked(total.state) }];
 }
 
 function detailsItem(items: readonly ItemLike[]): ItemLike | undefined {
@@ -276,7 +345,9 @@ export function validateFieldEdits(
     }
     if (edit.notOnDocument) continue;
     const v = (edit.value ?? '').trim();
-    if (!v) {
+    if (type === 'other_document' && key === 'subtype' && v && !OTHER_SUBTYPES.some((s) => s.key === v)) {
+      problems.push({ path: `fields.${key}`, message: 'Not one of the document subtypes' });
+    } else if (!v) {
       problems.push({ path: `fields.${key}`, message: 'A value is required' });
     } else if (DATE_FIELD_KEYS.has(key) && !validIsoDate(v)) {
       problems.push({ path: `fields.${key}`, message: 'Use YYYY-MM-DD (or YYYY-MM or YYYY for a partial date)' });
