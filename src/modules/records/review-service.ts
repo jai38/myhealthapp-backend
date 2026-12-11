@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import { runTransaction } from '../persistence/database.js';
-import { DOCUMENT_TYPES, groupDef, kindDef, typeDef, type DocumentType } from '../ai-extraction/document-types.js';
+import { DOCUMENT_TYPES, allFieldKeys, groupDef, isPersonField, kindDef, typeDef, type DocumentType } from '../ai-extraction/document-types.js';
 import { recordAudit, type RecordAuditKind } from './audit.js';
 import { ReadingService, syncRecord } from './reading-service.js';
 import {
@@ -26,7 +26,7 @@ import {
   type ReadingDto,
   type ReadingRow,
 } from './reading-view.js';
-import { recordInclude, toDetail, type RecordDetail, type RecordRow } from './records.js';
+import { OPEN_SAVED_REASON, recordInclude, toDetail, type RecordDetail, type RecordRow } from './records.js';
 
 type Tx = Prisma.TransactionClient;
 
@@ -327,7 +327,10 @@ export class ReviewService {
       const problems = validateFieldEdits(type, item.groupKey, item.kind, edits);
       if (problems.length) return fail(400, 'VALIDATION_ERROR', 'Invalid request', { fields: problems });
       const changed = await this.applyEdits(tx, item, edits);
-      if (changed && ['confirmed', 'edited', 'not_on_document'].includes(item.state)) {
+      // Notes are the person's own and never blocking: changing only them leaves the item as it is.
+      const kd = kindDef(type, item.groupKey, item.kind);
+      const readChanged = Object.keys(edits).some((k) => !isPersonField(kd, k));
+      if (changed && readChanged && ['confirmed', 'edited', 'not_on_document'].includes(item.state)) {
         // Editing a checked item reopens it (RX-VER-06); the earlier value is kept in the field's history.
         await tx.recordReadingItem.update({ where: { id: item.id }, data: { state: 'needs_check', checkedAt: null } });
       }
@@ -350,7 +353,8 @@ export class ReviewService {
       if (unresolved.length) {
         return fail(400, 'UNRESOLVED_FIELDS', 'Some values are unclear or unverified: give your value or mark them', { details: { fields: unresolved } });
       }
-      const edited = item.fields.some((f) => f.source === 'edited');
+      const personKd = kindDef(type, item.groupKey, item.kind);
+      const edited = item.fields.some((f) => f.source === 'edited' && !isPersonField(personKd, f.key));
       const state = item.state === 'added_by_you' ? 'added_by_you' : edited ? 'edited' : 'confirmed';
       await tx.recordReadingItem.update({ where: { id: item.id }, data: { state, checkedAt: new Date() } });
       const fresh = await this.finish(tx, userId, recordId, 'ITEM_CONFIRMED', itemId);
@@ -436,7 +440,7 @@ export class ReviewService {
           origin: 'you',
           checkedAt: new Date(),
           fields: {
-            create: kd.fields.map((key, i) => {
+            create: allFieldKeys(kd).map((key, i) => {
               const v = input.fields[key]?.trim();
               return {
                 patientProfileId: pid,
@@ -585,7 +589,7 @@ export class ReviewService {
             : null;
           if (!target || target.id === recordId) return fail(404, 'NOT_FOUND', 'Record not found');
           if (choice === 'open_saved') {
-            await tx.healthRecord.update({ where: { id: recordId }, data: { deletedAt: new Date() } });
+            await tx.healthRecord.update({ where: { id: recordId }, data: { deletedAt: new Date(), deletedReason: OPEN_SAVED_REASON } });
             await recordAudit(tx, { userId, kind: 'OPEN_SAVED', resourceId: recordId });
             return { ok: true, value: { saved: false, reason: 'opened_saved', openRecordId: target.id } };
           }

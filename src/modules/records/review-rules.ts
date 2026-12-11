@@ -1,5 +1,7 @@
 import {
   DATE_FIELD_KEYS,
+  allFieldKeys,
+  isPersonField,
   TYPE_DEFS,
   groupDef,
   kindDef,
@@ -129,6 +131,19 @@ export function documentDateOf(type: DocumentType, items: readonly ItemLike[], c
   return null;
 }
 
+/**
+ * The provider or issuer shown on a Documents row: the first of the type's provider fields (lab, centre,
+ * hospital, doctor or clinic, issuer, provider) that holds a value on a details card the person has checked.
+ * Unchecked readings never count; with none, null.
+ */
+export function providerOf(type: DocumentType, items: readonly ItemLike[]): string | null {
+  for (const key of TYPE_DEFS[type].providerKeys) {
+    const v = detailsValue(items, key, false)?.trim();
+    if (v) return v;
+  }
+  return null;
+}
+
 export function nameOnDocumentOf(items: readonly ItemLike[]): string | null {
   const v = detailsValue(items, 'nameOnDocument', true);
   return v && v.trim() ? v.trim() : null;
@@ -250,8 +265,13 @@ export function validateFieldEdits(
   const kd = kindDef(type, group, kind);
   const problems: EditProblem[] = [];
   for (const [key, edit] of Object.entries(edits)) {
-    if (!kd || !kd.fields.includes(key)) {
+    if (!kd || !allFieldKeys(kd).includes(key)) {
       problems.push({ path: `fields.${key}`, message: 'Unknown field for this item' });
+      continue;
+    }
+    if (isPersonField(kd, key)) {
+      // Notes are the person's own words: text only, never "not on the document".
+      if (edit.notOnDocument) problems.push({ path: `fields.${key}`, message: 'Type your note' });
       continue;
     }
     if (edit.notOnDocument) continue;

@@ -32,6 +32,11 @@ export interface KindDef {
   fields: readonly string[];
   /** The field that must be non-empty for an item of this kind to exist (so no placeholder row can be made). */
   primary?: string;
+  /**
+   * Fields only the person types (never read, never in the model prompt, never counted as unclear or as part
+   * of what was checked): the optional Notes on the details card.
+   */
+  personFields?: readonly string[];
   /** A blocking item must be checked for the record to be Verified (S-RX-03 §12). */
   blocking: boolean;
 }
@@ -58,11 +63,24 @@ export interface TypeDef {
   contentRead: boolean;
 }
 
+/** Optional free text the person may add to the basic details of any type (S-RX-03 §7). */
+export const PERSON_NOTES = ['notes'] as const;
+export const NOTES_MAX_LENGTH = 2000;
+
+/** Every field key an item of this kind may hold: what is read, then what only the person types. */
+export function allFieldKeys(kd: KindDef): readonly string[] {
+  return kd.personFields ? [...kd.fields, ...kd.personFields] : kd.fields;
+}
+
+export function isPersonField(kd: KindDef | undefined, key: string): boolean {
+  return Boolean(kd?.personFields?.includes(key));
+}
+
 const detailsGroup = (fields: readonly string[]): GroupDef => ({
   group: 'details',
   single: true,
   bulkKinds: ['details'],
-  kinds: [{ kind: 'details', fields, blocking: true }],
+  kinds: [{ kind: 'details', fields, personFields: PERSON_NOTES, blocking: true }],
 });
 
 const text = (kind: string, blocking: boolean, extra: readonly string[] = []): KindDef => ({
