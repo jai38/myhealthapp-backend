@@ -30,6 +30,7 @@ export const PLANTED = {
   filename: 'planted-filename-grault.pdf',
   allergen: 'Planted-Allergen-Waldo',
   reaction: 'planted-reaction-fred',
+  condition: 'Plantedcondition-QUUX',
 } as const;
 
 export async function makePdf(label = 'Doctor Prescription Note'): Promise<Buffer> {
@@ -119,6 +120,8 @@ export interface PatientAResources {
   readGroup: string;
   /** A feed item (Phase 8): a new-phone item for A. */
   notificationId: string;
+  /** A condition of A's (Phase 9), with A's saved record and course linked. */
+  conditionId: string;
 }
 
 /** Builds a full set of resources owned by Patient A. */
@@ -222,6 +225,13 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
     }),
   );
 
+  const condition = await request(w.app)
+    .post(`${API}/conditions`)
+    .set('Authorization', w.A.token)
+    .send({ nameAsTyped: PLANTED.condition, status: 'CURRENT', certainty: 'CONFIRMED', notes: PLANTED.note });
+  if (condition.status !== 201) throw new Error(`condition failed: ${condition.status} ${JSON.stringify(condition.body)}`);
+  await request(w.app).post(`${API}/conditions/${condition.body.data.id}/courses`).set('Authorization', w.A.token).send({ courseId: course.body.data.id });
+
   return {
     documentId,
     storageKey,
@@ -238,5 +248,6 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
     readItemId: firstItem.id,
     readGroup: 'details',
     notificationId: note.id,
+    conditionId: condition.body.data.id,
   };
 }

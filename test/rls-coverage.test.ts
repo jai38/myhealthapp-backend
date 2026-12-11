@@ -25,7 +25,7 @@ describe('row-level security covers every patient-keyed table (rules 3 and 4)', 
 
     // The scan must really find the tables, or an empty result would pass for nothing.
     const found = rows.map((r) => r.table);
-    for (const expected of ['patient_profiles', 'prescription_items', 'documents', 'courses', 'course_detail_history', 'schedule_versions', 'intake_entries', 'health_profiles', 'allergies', 'implants', 'emergency_contacts', 'patient_access']) {
+    for (const expected of ['patient_profiles', 'prescription_items', 'documents', 'courses', 'course_detail_history', 'schedule_versions', 'intake_entries', 'health_profiles', 'allergies', 'implants', 'emergency_contacts', 'patient_access', 'conditions', 'condition_wordings', 'condition_record_links', 'condition_course_links', 'condition_history', 'condition_suggestion_dismissals', 'condition_merges']) {
       expect(found).toContain(expected);
     }
 
