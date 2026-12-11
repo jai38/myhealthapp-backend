@@ -18,6 +18,11 @@ import { loadAllergyFacts } from './modules/health-profile/allergy-matcher.js';
 import { createHealthProfileRouter } from './modules/health-profile/routes.js';
 import { createImplantRouter, createEmergencyContactRouter } from './modules/health-profile/extra-routes.js';
 import { ImplantService, PrismaImplantStore } from './modules/health-profile/implants.js';
+import { ImplantSuggestionService } from './modules/health-profile/implant-suggestions.js';
+import { MeasurementService } from './modules/measurements/service.js';
+import { LabService } from './modules/measurements/lab.js';
+import { PrismaWeightPort } from './modules/measurements/weights.js';
+import { createMeasurementRouter, createUnitsRouter } from './modules/measurements/routes.js';
 import { EmergencyContactService, PrismaEmergencyContactStore } from './modules/health-profile/emergency-contact.js';
 import type { PhoneAuthStore } from './modules/phone-auth/phone-auth-store.js';
 import { PrismaPhoneAuthStore } from './modules/phone-auth/prisma-store.js';
@@ -378,7 +383,11 @@ export const createApp = (options?: AppOptions): Express => {
       // Email accounts: the name only (no S03 date of birth or gender, and no verified phone).
       return { fullName: (await patientProfileRepo.findFullName(patientProfileId)) ?? null, dateOfBirth: null, gender: null, phone: null };
     },
+    new PrismaWeightPort(getPrismaClient()),
   );
+  // Plan v2 Phase 9 T2: readings, units and the lab results view (HM-01), behind the same access guard.
+  const measurementService = new MeasurementService(getPrismaClient(), options?.now);
+  app.use(`${env.API_PREFIX}/measurements`, ...patientGuard, createMeasurementRouter(measurementService, new LabService(getPrismaClient())));
   // One mount, so the access guard runs once per request. PR-03 implants and the emergency contact
   // (Plan v2 Phase 3 T1) sit beside the profile and allergies.
   const patientRouter = express.Router();
@@ -387,7 +396,8 @@ export const createApp = (options?: AppOptions): Express => {
       (await getPrismaClient().course.findMany({ where: { patientProfileId: pid }, select: { id: true, nameAsWritten: true, status: true } })).map((c) => ({ courseId: c.id, nameAsWritten: c.nameAsWritten, status: c.status })),
       (pid) => loadAllergyFacts(getPrismaClient(), pid),
     ),
-    createImplantRouter(new ImplantService(new PrismaImplantStore(getPrismaClient()))),
+    createUnitsRouter(measurementService),
+    createImplantRouter(new ImplantService(new PrismaImplantStore(getPrismaClient())), new ImplantSuggestionService(getPrismaClient())),
     createEmergencyContactRouter(new EmergencyContactService(new PrismaEmergencyContactStore(getPrismaClient()))),
   );
   app.use(`${env.API_PREFIX}/patient`, ...patientGuard, patientRouter);

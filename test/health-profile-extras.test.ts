@@ -204,6 +204,8 @@ describe('Plan v2 Phase 3 T1: implants and the emergency contact', () => {
       const rows = await auditRows();
       expect(rows.map((r) => [r.action, r.resourceType])).toEqual([
         ['HEALTH_PROFILE_UPDATED', 'HEALTH_PROFILE'],
+        // Plan v2 Phase 9 D12: the weight sent with the profile is a new reading.
+        ['MEASUREMENT_CREATED', 'MEASUREMENT'],
         ['ALLERGY_CREATED', 'ALLERGY'],
         ['ALLERGY_UPDATED', 'ALLERGY'],
         ['ALLERGY_DELETED', 'ALLERGY'],
@@ -217,9 +219,9 @@ describe('Plan v2 Phase 3 T1: implants and the emergency contact', () => {
       ]);
       // The resource id is the row's own id (the patient's id for the profile and the contact).
       expect(rows[0]!.resourceId).toBe(a.patientProfileId);
-      expect(rows[1]!.resourceId).toBe(allergy.body.data.id);
-      expect(rows[4]!.resourceId).toBe(implant.body.data.id);
-      expect(rows[8]!.resourceId).toBe(a.patientProfileId);
+      expect(rows[2]!.resourceId).toBe(allergy.body.data.id);
+      expect(rows[5]!.resourceId).toBe(implant.body.data.id);
+      expect(rows[9]!.resourceId).toBe(a.patientProfileId);
       const text = JSON.stringify(rows);
       for (const planted of PLANTED) expect(text).not.toContain(planted);
       // Only these columns exist, so nothing else can carry a value.

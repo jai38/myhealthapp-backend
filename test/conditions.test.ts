@@ -593,7 +593,7 @@ describe('GET /records/summary (first cut, D1, D20)', () => {
     const text = JSON.stringify(d);
     for (const s of ['Cur2', 'HTN', 'Removed one', 'secret']) expect(text).not.toContain(s);
     expect((await get(w.A, '/records/summary?x=1')).status).toBe(400);
-    expect((await get(w.B, '/records/summary')).body.data).toEqual({ documents: { count: 0 }, conditions: { current: 0, notSure: 0, past: 0, toReview: 0 }, recent: [] });
+    expect((await get(w.B, '/records/summary')).body.data).toEqual({ documents: { count: 0 }, conditions: { current: 0, notSure: 0, past: 0, toReview: 0 }, measurements: { readings: 0, labResults: 0, latest: null }, recent: [] });
   });
 });
 

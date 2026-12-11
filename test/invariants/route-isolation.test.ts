@@ -194,6 +194,24 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`PUT ${API}/auth/devices/current/reminders`]: { kind: 'self', body: () => ({ enabled: true }) },
   [`POST ${API}/medicine-records/`]: { kind: 'collection' },
 
+  // ---- readings, lab results, units and implant suggestions (Plan v2 Phase 9 T2) ----
+  [`GET ${API}/measurements/`]: { kind: 'collection' },
+  [`POST ${API}/measurements/`]: { kind: 'collection', body: () => ({ type: 'WEIGHT', value: '61', unit: 'kg' }) },
+  [`GET ${API}/measurements/history`]: { kind: 'collection', query: '?type=WEIGHT&range=ALL' },
+  [`GET ${API}/measurements/lab`]: { kind: 'collection' },
+  [`POST ${API}/measurements/lab/join`]: { kind: 'collection', body: () => ({ groupKey: 'hba1c', intoGroupKey: 'glycated haemoglobin' }) },
+  [`POST ${API}/measurements/lab/separate`]: { kind: 'collection', body: () => ({ groupKey: 'hba1c' }) },
+  [`POST ${API}/measurements/from-record`]: { kind: 'owned', body: (r) => ({ itemId: r.readItemId, type: 'WEIGHT', value: '61', unit: 'kg' }) },
+  [`GET ${API}/measurements/:id`]: { kind: 'owned', params: { id: 'measurementId' } },
+  [`PATCH ${API}/measurements/:id`]: { kind: 'owned', params: { id: 'measurementId' }, body: () => ({ notes: 'changed by B' }) },
+  [`DELETE ${API}/measurements/:id`]: { kind: 'owned', params: { id: 'measurementId' } },
+  [`GET ${API}/patient/units`]: { kind: 'collection' },
+  [`PUT ${API}/patient/units`]: { kind: 'collection', body: () => ({ weight: 'lb' }) },
+  [`GET ${API}/patient/implants/suggestions`]: { kind: 'collection' },
+  [`POST ${API}/patient/implants/suggestions/:itemId/add`]: { kind: 'owned', params: { itemId: 'readItemId' }, body: () => ({ name: 'Testmed stent B' }) },
+  [`POST ${API}/patient/implants/suggestions/:itemId/dismiss`]: { kind: 'owned', params: { itemId: 'readItemId' }, body: () => ({}) },
+  [`POST ${API}/patient/implants/suggestions/:itemId/restore`]: { kind: 'owned', params: { itemId: 'readItemId' }, body: () => ({}) },
+
   // ---- conditions and the records summary (Plan v2 Phase 9 T1) ----
   [`GET ${API}/records/summary`]: { kind: 'collection' },
   [`GET ${API}/conditions/`]: { kind: 'collection' },
@@ -338,6 +356,8 @@ describe('Invariant: every registered route is isolated per patient', () => {
       PLANTED.filename,
       PLANTED.allergen,
       PLANTED.reaction,
+      PLANTED.measurement,
+      'planted-value-8675309',
       'Manual-A-Med',
     ];
     const failures: string[] = [];
@@ -359,7 +379,7 @@ describe('Invariant: every registered route is isolated per patient', () => {
    * every patient-data route answers 404 to User A's valid token, so no route skips the guard.
    */
   it('every patient-data route goes through the access guard (revoked access is 404 everywhere)', async () => {
-    const DATA = /^\/api\/v1\/(documents|records|prescriptions|timeline|courses|intakes|today|medicine-records|tasks|notifications|conditions|patient)\b/;
+    const DATA = /^\/api\/v1\/(documents|records|prescriptions|timeline|courses|intakes|today|medicine-records|tasks|notifications|conditions|measurements|patient)\b/;
     const dataRoutes = entries().filter(([key]) => DATA.test(key.split(' ')[1]!));
     expect(dataRoutes.length).toBeGreaterThan(25);
     await w.revokeAccess(w.A);
