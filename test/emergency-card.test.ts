@@ -52,7 +52,7 @@ describe('Plan v2 Phase 9 T4: the emergency card', () => {
   };
 
   // ---- seeding: direct rows, as the person's own entries (synthetic) ----
-  async function course(p: TestPatient, name: string, o: { status?: string; source?: string; asNeeded?: boolean; times?: string[]; strength?: string; endDate?: string; kind?: string; noSchedule?: boolean } = {}) {
+  async function course(p: TestPatient, name: string, o: { status?: string; source?: string; asNeeded?: boolean; times?: string[]; strength?: string; endDate?: string; startDate?: string; kind?: string; noSchedule?: boolean } = {}) {
     const id = crypto.randomUUID();
     await sys(() =>
       prisma().course.create({
@@ -74,7 +74,7 @@ describe('Plan v2 Phase 9 T4: the emergency card', () => {
                       version: 1,
                       timesOfDay: o.asNeeded ? [] : (o.times ?? ['08:00', '20:00']),
                       daysOfWeek: [],
-                      startDate: new Date('2026-01-01T00:00:00Z'),
+                      startDate: new Date(`${o.startDate ?? '2026-01-01'}T00:00:00Z`),
                       endDate: o.endDate ? new Date(`${o.endDate}T00:00:00Z`) : null,
                       asNeeded: o.asNeeded ?? false,
                     },
@@ -237,6 +237,14 @@ describe('Plan v2 Phase 9 T4: the emergency card', () => {
       await course(a, 'Testmed ended', { endDate: '2026-12-10' });
       await course(a, 'Testmed ends today', { endDate: '2026-12-11' });
       expect(names((await card()).medicines.items)).toEqual(['Testmed ends today']);
+    });
+
+    it('a course whose start date is after today (Kolkata day) is not a current medicine; it appears on its start day', async () => {
+      await course(a, 'Testmed starts tomorrow', { startDate: '2026-12-12' });
+      await course(a, 'Testmed starts today', { startDate: '2026-12-11' });
+      expect(names((await card()).medicines.items)).toEqual(['Testmed starts today']);
+      at('2026-12-12', '00:30');
+      expect(names((await card()).medicines.items)).toEqual(['Testmed starts tomorrow', 'Testmed starts today']);
     });
 
     it('AT-EM-15: a current as-needed medicine is listed as when needed', async () => {

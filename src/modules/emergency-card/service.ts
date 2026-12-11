@@ -192,7 +192,12 @@ export class EmergencyCardService {
     // "No known allergies" only when the person said so. Anything else, Not sure included, is "not recorded".
     const allergyStatus = allergyItems.length > 0 ? ('HAS_ALLERGIES' as const) : profile.allergyStatus === 'NONE_KNOWN' ? ('NONE_KNOWN' as const) : ('NOT_RECORDED' as const);
 
-    const current = courseRows.filter((c) => (effectiveStatus(c.status as CourseStatus, c.schedules.map(toFacts), now) as string) === 'ACTIVE');
+    const today = localDate(now, 'Asia/Kolkata');
+    // ACTIVE once the end date is applied, and already started: a course that starts after today is not a current medicine.
+    const current = courseRows.filter((c) => {
+      const versions = c.schedules.map(toFacts);
+      return (effectiveStatus(c.status as CourseStatus, versions, now) as string) === 'ACTIVE' && !((latestVersion(versions)?.startDate ?? '') > today);
+    });
     const medicineItems = current
       .filter((c) => !hidden(settings.hiddenCourseIds, c.id))
       .map((c) => {
@@ -220,7 +225,6 @@ export class EmergencyCardService {
       .map((i) => ({ id: i.id, name: i.name, kind: i.kind, bodyLocation: i.bodyLocation, placedYear: i.placedYear, placedMonth: i.placedMonth, brandModel: i.brandModel }));
 
     const bloodGroup = profile.bloodGroup && profile.bloodGroup !== 'UNKNOWN' && BLOOD_LABEL[profile.bloodGroup] ? { code: profile.bloodGroup, label: BLOOD_LABEL[profile.bloodGroup]! } : null;
-    const today = localDate(now, 'Asia/Kolkata');
     const card = {
       generatedAt: now.toISOString(),
       person: {
