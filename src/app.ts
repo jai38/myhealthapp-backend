@@ -2,7 +2,8 @@ import express, { Express, Request, Response } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import { env } from './config/env.js';
-import { createAuthMiddleware, requireCompletedAccount } from './middleware/auth.js';
+import { createAuthMiddleware, requireCompletedAccount, type AccountStateLookup } from './middleware/auth.js';
+import { isUuid } from './middleware/ids.js';
 import {
   PrismaPatientAccessRepository,
   requirePatientAccess,
@@ -79,6 +80,8 @@ import {
   DatabaseAuthProviderAdapter,
 } from './modules/auth/auth-adapter.js';
 import { createAuthRouter } from './modules/auth/routes.js';
+import { createAccountRouter } from './modules/account/routes.js';
+import { purgeAccount } from './modules/account/purge.js';
 import { getPrismaClient } from './modules/persistence/database.js';
 import { asSystem, runAsSystem } from './modules/persistence/patient-context.js';
 import { NotificationService } from './modules/notifications/service.js';
@@ -245,7 +248,14 @@ export const createApp = (options?: AppOptions): Express => {
       ? asSystem(new DatabaseAuthProviderAdapter(getPrismaClient()))
       : new MockAuthProviderAdapter());
 
-  const authMiddleware = createAuthMiddleware(authAdapter, (token) => phoneAuth.verifyAccessToken(token));
+  // Phase 10 D1: every authenticated route answers 401 ACCOUNT_INACTIVE to a still-valid token of an account that is
+  // deactivated or waiting for deletion. Phone sessions carry the state from the verifier; others look it up.
+  const accountStateLookup: AccountStateLookup = async (userId) => {
+    if (!isUuid(userId)) return null;
+    const row = await runAsSystem(async () => await getPrismaClient().user.findUnique({ where: { id: userId }, select: { accountState: true } }));
+    return row?.accountState ?? null;
+  };
+  const authMiddleware = createAuthMiddleware(authAdapter, (token) => phoneAuth.verifyAccessToken(token), accountStateLookup);
 
   // The single access guard every patient-data route goes through (Phase 6 task 2).
   const patientAccessRepo =
@@ -325,14 +335,20 @@ export const createApp = (options?: AppOptions): Express => {
   app.use(
     `${env.API_PREFIX}/auth`,
     createAuthRouter(authAdapter, authMiddleware, {
-      // Account deletion and the account summary run behind the sign-in token only, with no patient scope.
-      purgePatientData: (patientProfileId) => runAsSystem(() => documentService.purgeByPatientProfile(patientProfileId)),
+      // The account summary runs behind the sign-in token only, with no patient scope.
+      // Plan v2 Phase 10 D6: DELETE /auth/account is gone; deletion is POST /account/deletion and the purge job.
       patientProfileRepo: asSystem(patientProfileRepo),
       phoneAuth,
     })
   );
 
+  // Plan v2 Phase 10 D6: what DELETE /auth/account did, as the purge's per-account step. Only the purge job calls it (T4).
+  app.locals.purgeAccount = (userId: string) =>
+    purgeAccount({ prisma: getPrismaClient(), purgeStorage: (patientProfileId) => documentService.purgeByPatientProfile(patientProfileId) }, userId);
+
   // Module routers mounted under API_PREFIX
+  // Phase 10: deactivate, delete with a 30-day window, and the closed pauses.
+  app.use(`${env.API_PREFIX}/account`, createAccountRouter(phoneAuth.lifecycle, authMiddleware, patientGuard));
   app.use(
     `${env.API_PREFIX}/documents`,
     ...patientGuard,

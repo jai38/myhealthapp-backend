@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { PrismaClient } from '@prisma/client';
 import { PHONE_AUTH_LIMITS } from './limits.js';
 import {
@@ -12,7 +13,9 @@ import {
   type OtpRequestRow,
   type PhoneAuthStore,
   type PhoneUserRow,
+  type ProfilePatch,
   type ProfileUpdate,
+  type ConsentAction,
   type ProfileView,
   type AttemptReservation,
   type NewRefreshToken,
@@ -36,6 +39,10 @@ const userSelect = {
   recoveryCodeCreatedAt: true,
   recoveryCodeConfirmedAt: true,
   recoveryCodeUsedAt: true,
+  accountState: true,
+  deactivatedAt: true,
+  deletionRequestedAt: true,
+  purgeAfter: true,
   patientProfile: { select: { id: true, profileCompletedAt: true } },
 } as const;
 
@@ -48,6 +55,10 @@ type SelectedUser = {
   recoveryCodeCreatedAt: Date | null;
   recoveryCodeConfirmedAt: Date | null;
   recoveryCodeUsedAt: Date | null;
+  accountState: 'ACTIVE' | 'DEACTIVATED' | 'PENDING_DELETION';
+  deactivatedAt: Date | null;
+  deletionRequestedAt: Date | null;
+  purgeAfter: Date | null;
   patientProfile: { id: string; profileCompletedAt: Date | null } | null;
 };
 
@@ -64,6 +75,10 @@ function toUser(u: SelectedUser | null): PhoneUserRow | null {
     recoveryCodeConfirmedAt: u.recoveryCodeConfirmedAt,
     recoveryCodeUsedAt: u.recoveryCodeUsedAt,
     profileCompletedAt: u.patientProfile.profileCompletedAt,
+    accountState: u.accountState,
+    deactivatedAt: u.deactivatedAt,
+    deletionRequestedAt: u.deletionRequestedAt,
+    purgeAfter: u.purgeAfter,
   };
 }
 
@@ -422,17 +437,52 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
     });
   }
 
-  // -- consent ---------------------------------------------------------------
-
-  async addConsent(userId: string, kind: ConsentKind, version: string, now: Date): Promise<void> {
-    await this.prisma.consentRecord.create({ data: { userId, kind, version, acceptedAt: now } });
+  async patchProfile(userId: string, patch: ProfilePatch): Promise<void> {
+    await this.prisma.patientProfile.update({
+      where: { userId },
+      data: {
+        ...(patch.fullName !== undefined ? { fullName: patch.fullName } : {}),
+        ...(patch.dateOfBirth !== undefined ? { dateOfBirth: new Date(`${patch.dateOfBirth}T00:00:00.000Z`) } : {}),
+        ...(patch.gender !== undefined ? { gender: patch.gender } : {}),
+        ...(patch.genderSelfDescription !== undefined ? { genderSelfDescription: patch.genderSelfDescription } : {}),
+        ...(patch.contactEmail !== undefined ? { contactEmail: patch.contactEmail } : {}),
+      },
+    });
   }
 
-  async latestConsent(userId: string, kind: ConsentKind): Promise<{ version: string; acceptedAt: Date } | null> {
+  async ensureSupportReference(userId: string): Promise<string> {
+    const existing = await this.prisma.user.findUnique({ where: { id: userId }, select: { supportReference: true } });
+    if (existing?.supportReference) return existing.supportReference;
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const candidate = newSupportReference();
+      try {
+        const updated = await this.prisma.user.updateMany({ where: { id: userId, supportReference: null }, data: { supportReference: candidate } });
+        if (updated.count === 1) return candidate;
+        // Another request set it first.
+        const now = await this.prisma.user.findUnique({ where: { id: userId }, select: { supportReference: true } });
+        if (now?.supportReference) return now.supportReference;
+      } catch (err) {
+        if (!isUniqueViolation(err)) throw err;
+      }
+    }
+    throw new Error('Could not make a support reference');
+  }
+
+  async findDeviceRevokedSince(userId: string, installIdHmac: string, since: Date): Promise<DeviceRow | null> {
+    return this.prisma.device.findFirst({ where: { userId, installIdHmac, revokedAt: { gte: since } }, orderBy: { revokedAt: 'desc' } });
+  }
+
+  // -- consent ---------------------------------------------------------------
+
+  async addConsent(userId: string, kind: ConsentKind, version: string, now: Date, action: ConsentAction = 'GRANTED'): Promise<void> {
+    await this.prisma.consentRecord.create({ data: { userId, kind, version, action, acceptedAt: now } });
+  }
+
+  async latestConsent(userId: string, kind: ConsentKind): Promise<{ version: string; acceptedAt: Date; action: ConsentAction } | null> {
     return this.prisma.consentRecord.findFirst({
       where: { userId, kind },
       orderBy: { acceptedAt: 'desc' },
-      select: { version: true, acceptedAt: true },
+      select: { version: true, acceptedAt: true, action: true },
     });
   }
 
@@ -540,6 +590,15 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
       // An audit failure must not fail a sign-in.
     }
   }
+}
+
+const SUPPORT_REFERENCE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
+
+/** AYR- plus 6 random characters from an alphabet with no look-alikes (D7). It never encodes the account id. */
+export function newSupportReference(): string {
+  let out = 'AYR-';
+  for (let i = 0; i < 6; i += 1) out += SUPPORT_REFERENCE_ALPHABET[crypto.randomInt(SUPPORT_REFERENCE_ALPHABET.length)];
+  return out;
 }
 
 function isUuid(value: string): boolean {
