@@ -229,10 +229,8 @@ describe('DatabaseAuthProviderAdapter (auth flows, on Postgres)', () => {
       await request(app).post('/api/v1/auth/login').send({ email: 'stays@example.com', password: PASSWORD });
       const goneId = login.body.data.user.id;
 
-      const res = await request(app)
-        .delete('/api/v1/auth/account')
-        .set('Authorization', `Bearer ${login.body.data.session.accessToken}`);
-      expect(res.status).toBe(200);
+      // Phase 10 D6: no route deletes at once any more; the adapter's own step is what the purge uses for email accounts.
+      await adapter.deleteAccount(goneId);
 
       const tables = await snap();
       expect(tables.user.map((u) => u.email)).toEqual(['stays@example.com']);

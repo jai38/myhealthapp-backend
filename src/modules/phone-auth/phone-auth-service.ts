@@ -12,7 +12,10 @@ import {
   randomToken,
   sha256Hex,
 } from './keyed-hash.js';
-import type { PhoneAuthStore, OtpChannel, OtpDelivery, OtpPurpose, PhoneUserRow, DeviceRow, ProofKind, ProofMethod, ProofRow } from './phone-auth-store.js';
+import type { AccountState, PhoneAuthStore, OtpChannel, OtpDelivery, OtpPurpose, PhoneUserRow, DeviceRow, ProofKind, ProofMethod, ProofRow, ProfileView } from './phone-auth-store.js';
+import { AccountLifecycle, type ComeBackKind } from '../account/lifecycle.js';
+import { asSystem } from '../persistence/patient-context.js';
+import { getPrismaClient } from '../persistence/database.js';
 import { WhatsAppSendError, type WhatsAppSender } from './whatsapp-sender.js';
 import { DisabledSmsSender, type SmsSender } from './sms-sender.js';
 
@@ -30,6 +33,8 @@ import { DisabledSmsSender, type SmsSender } from './sms-sender.js';
  */
 
 const DISABLED_SMS = new DisabledSmsSender();
+/** Phase 10 D7: the version stored with an AI reading switch. The switch has no text of its own yet; the lawyer decides (O2). */
+export const AI_READING_CONSENT_VERSION = 'ai-reading-1';
 const DEFAULT_SMS_DAILY_CAP = 500;
 
 export type DevicePlatform = 'ios' | 'android' | 'web' | 'other';
@@ -89,7 +94,13 @@ export type SignInResult =
       /** What "I don't have my code" leads to (A02 → A03). */
       withoutCode: 'RECORDS_HIDDEN' | 'CONTACT_SUPPORT';
     }
-  | { status: 'SUPPORT_REQUIRED' };
+  | { status: 'SUPPORT_REQUIRED' }
+  /**
+   * Phase 10 D4: the code (and, on a new phone, the second factor) was right, but the account is deactivated or waiting
+   * for deletion. No session: the single-use action token only lets the next call Reactivate or Restore (or, from the
+   * other prompt, Delete Instead or Keep Deletion). `purgeAfter` comes with RESTORE_REQUIRED.
+   */
+  | { status: 'REACTIVATE_REQUIRED' | 'RESTORE_REQUIRED'; actionToken: string; expiresInSeconds: number; purgeAfter?: Date };
 
 export type VerifyCodeResult =
   | { ok: true; result: SignInResult }
@@ -108,6 +119,8 @@ export interface VerifiedPhoneToken {
   patientProfileId: string;
   deviceId: string;
   profileComplete: boolean;
+  /** Phase 10 D1: anything but ACTIVE is answered 401 ACCOUNT_INACTIVE by the auth middleware. */
+  accountState: AccountState;
 }
 
 export interface PhoneAuthOptions {
@@ -133,6 +146,8 @@ export interface PhoneAuthOptions {
     value: number,
   ) => void;
   clock?: () => Date;
+  /** Phase 10: deactivate, delete, reactivate and restore. Defaults to the Prisma one. */
+  lifecycle?: AccountLifecycle;
   /** Phase 8: account events for the bell (new phone, recovery code used, number changed) and push cleanup. Never throws into a sign-in. */
   onAccountEvent?: (event: AccountEvent) => Promise<void> | void;
 }
@@ -159,6 +174,13 @@ export class PhoneAuthService {
 
   get enabled(): boolean {
     return this.opts.sender.enabled;
+  }
+
+  private _lifecycle?: AccountLifecycle;
+  /** The account lifecycle (Phase 10). Trusted code: it works across accounts, after a token proved who is calling. */
+  get lifecycle(): AccountLifecycle {
+    this._lifecycle ??= this.opts.lifecycle ?? asSystem(new AccountLifecycle(getPrismaClient(), this.now));
+    return this._lifecycle;
   }
 
   private get allowedCountries(): string[] {
@@ -479,9 +501,14 @@ export class PhoneAuthService {
       return { ok: true, result: await this.signIn(user, installIdHmac, input.device, { isNewUser: true, now }) };
     }
 
-    const known = await store.findActiveDevice(user.id, installIdHmac);
+    // A deactivated or pending-deletion account has had every phone signed out. The phone it was on when that happened
+    // still counts as known (it is the same phone); any other is new, and A03 applies (D4).
+    const known =
+      user.accountState === 'ACTIVE'
+        ? await store.findActiveDevice(user.id, installIdHmac)
+        : await this.knownDeviceOfInactive(user, installIdHmac);
     if (known) {
-      return { ok: true, result: await this.signIn(user, installIdHmac, input.device, { isNewUser: false, now, device: known }) };
+      return { ok: true, result: await this.finishSignIn(user, installIdHmac, input.device, { now, device: known }) };
     }
 
     // A new device for an existing account (P2).
@@ -513,7 +540,52 @@ export class PhoneAuthService {
       await store.audit(user.id, 'NEW_DEVICE_SUPPORT_HOLD', 'USER', user.id);
       return { ok: true, result: { status: 'SUPPORT_REQUIRED' } };
     }
-    return { ok: true, result: await this.signIn(user, installIdHmac, input.device, { isNewUser: false, now }) };
+    return { ok: true, result: await this.finishSignIn(user, installIdHmac, input.device, { now }) };
+  }
+
+  /** The phone an inactive account was on when it was deactivated or put up for deletion (signed out by that very change). */
+  private async knownDeviceOfInactive(user: PhoneUserRow, installIdHmac: string): Promise<DeviceRow | null> {
+    const since = user.deactivatedAt ?? user.deletionRequestedAt;
+    return since ? this.opts.store.findDeviceRevokedSince(user.id, installIdHmac, since) : null;
+  }
+
+  /**
+   * A right code on a phone the account may sign in on. An ACTIVE account gets its session; a deactivated or pending-
+   * deletion one gets the action token instead and no session (D4: coming back is never silent).
+   */
+  private async finishSignIn(
+    user: PhoneUserRow,
+    installIdHmac: string,
+    device: DeviceInfo,
+    ctx: { now: Date; device?: DeviceRow },
+  ): Promise<SignInResult> {
+    if (user.accountState !== 'ACTIVE') {
+      return this.actionRequired(user, installIdHmac, { name: device.name, platform: device.platform, model: device.model }, ctx.now, { method: 'SIGN_IN_CODE' });
+    }
+    return this.signIn(user, installIdHmac, device, { isNewUser: false, now: ctx.now, ...(ctx.device ? { device: ctx.device } : {}) });
+  }
+
+  private async actionRequired(
+    user: PhoneUserRow,
+    installIdHmac: string,
+    device: { name: string; platform: string; model?: string | null },
+    now: Date,
+    how: { method: ProofMethod; recoveryHmac?: string | null },
+  ): Promise<SignInResult> {
+    const restore = user.accountState === 'PENDING_DELETION';
+    const proof = await this.newProof(
+      user.id,
+      restore ? 'RESTORE' : 'REACTIVATE',
+      how.method,
+      { recoveryHmac: how.recoveryHmac ?? undefined, device: { installIdHmac, name: device.name, platform: device.platform, model: cleanDeviceModel(device.model) } },
+      now,
+    );
+    return {
+      status: restore ? 'RESTORE_REQUIRED' : 'REACTIVATE_REQUIRED',
+      actionToken: proof.proofToken,
+      expiresInSeconds: proof.expiresInSeconds,
+      ...(restore && user.purgeAfter ? { purgeAfter: user.purgeAfter } : {}),
+    };
   }
 
   private isInactive(user: PhoneUserRow, now: Date): boolean {
@@ -569,6 +641,19 @@ export class PhoneAuthService {
     }
 
     if (!(await store.consumeChallenge(challenge.id, now))) return { ok: false, error: 'CHALLENGE_EXPIRED' };
+    if (user.accountState !== 'ACTIVE') {
+      // D4: the code was right, but the account is not active. The recovery code is used up only if the person really
+      // comes back (Reactivate or Restore), so Keep Deletion and Delete Instead cost them nothing.
+      await this.clearRecoveryTries([this.userTryKey(user.id)]);
+      const result = await this.actionRequired(
+        user,
+        challenge.installIdHmac,
+        { name: challenge.deviceName, platform: challenge.devicePlatform, model: challenge.deviceModel },
+        now,
+        { method: 'RECOVERY_CODE', recoveryHmac: user.recoveryCodeHmac },
+      );
+      return { ok: true, result };
+    }
     // A recovery code works once; the app asks the patient to make a new one (A02).
     if (!(await store.consumeRecoveryCode(user.id, user.recoveryCodeHmac!, now))) return { ok: false, error: 'CHALLENGE_EXPIRED' };
     await this.clearRecoveryTries([this.userTryKey(user.id)]);
@@ -657,7 +742,7 @@ export class PhoneAuthService {
     }
 
     const [user, device] = await Promise.all([store.getUser(record.userId), store.getDevice(record.deviceId)]);
-    if (!user || !device || device.revokedAt || device.userId !== user.id) {
+    if (!user || !device || device.revokedAt || device.userId !== user.id || user.accountState !== 'ACTIVE') {
       await store.revokeFamily(record.familyId, now);
       return { ok: false };
     }
@@ -696,10 +781,21 @@ export class PhoneAuthService {
     if (!decoded.userId || !decoded.patientProfileId || !decoded.did) throw new Error('Invalid or expired session token');
 
     const [user, device] = await Promise.all([this.opts.store.getUser(decoded.userId), this.opts.store.getDevice(decoded.did)]);
+    // D1: a still-valid token of a deactivated or pending-deletion account is answered ACCOUNT_INACTIVE (the change
+    // itself signed every phone out, so this is checked before the device is).
+    if (user && user.patientProfileId === decoded.patientProfileId && user.accountState !== 'ACTIVE' && device?.userId === user.id) {
+      return { userId: user.id, patientProfileId: user.patientProfileId, deviceId: device.id, profileComplete: user.profileCompletedAt !== null, accountState: user.accountState };
+    }
     if (!user || !device || device.revokedAt || device.userId !== user.id || user.patientProfileId !== decoded.patientProfileId) {
       throw new Error('Invalid or expired session token');
     }
-    return { userId: user.id, patientProfileId: user.patientProfileId, deviceId: device.id, profileComplete: user.profileCompletedAt !== null };
+    return {
+      userId: user.id,
+      patientProfileId: user.patientProfileId,
+      deviceId: device.id,
+      profileComplete: user.profileCompletedAt !== null,
+      accountState: user.accountState,
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -746,7 +842,7 @@ export class PhoneAuthService {
     userId: string,
     kind: ProofKind,
     method: ProofMethod,
-    extra: { deviceId?: string; recoveryHmac?: string },
+    extra: { deviceId?: string; recoveryHmac?: string; device?: { installIdHmac: string; name: string; platform: string; model: string | null } },
     now: Date,
   ): Promise<{ proofToken: string; expiresInSeconds: number }> {
     const token = randomToken();
@@ -758,6 +854,10 @@ export class PhoneAuthService {
         tokenHash: sha256Hex(token),
         deviceId: extra.deviceId ?? null,
         recoveryHmac: extra.recoveryHmac ?? null,
+        installIdHmac: extra.device?.installIdHmac ?? null,
+        deviceName: extra.device?.name ?? null,
+        devicePlatform: extra.device?.platform ?? null,
+        deviceModel: extra.device?.model ?? null,
         expiresAt: new Date(now.getTime() + L.proofTtlSeconds * 1000),
       },
       now,
@@ -1184,6 +1284,171 @@ export class PhoneAuthService {
     };
   }
 
+  /** GET /auth/account (Phase 10 D7): the summary plus the consents, the AI reading switch, the state and the support reference. */
+  async accountDetails(userId: string) {
+    const summary = await this.accountSummary(userId);
+    if (!summary) return null;
+    const { store } = this.opts;
+    const [user, health, terms, ai, supportReference] = await Promise.all([
+      store.getUser(userId),
+      store.latestConsent(userId, 'HEALTH_DATA'),
+      store.latestConsent(userId, 'TERMS'),
+      store.latestConsent(userId, 'AI_READING'),
+      store.ensureSupportReference(userId),
+    ]);
+    return {
+      ...summary,
+      accountState: user?.accountState ?? ('ACTIVE' as AccountState),
+      // Left out until recorded, and while the latest answer is a withdrawal (the person must agree again).
+      ...(health && health.action === 'GRANTED' ? { healthDataConsent: { version: health.version, recordedAt: health.acceptedAt.toISOString() } } : {}),
+      ...(terms && terms.action === 'GRANTED' ? { termsConsent: { version: terms.version, recordedAt: terms.acceptedAt.toISOString() } } : {}),
+      // No AI_READING row: reading counts as on, as built since Phase 5 (lead answer, 12 December 2026; the lawyer decides, O2).
+      aiReading: { enabled: !(ai && ai.action === 'WITHDRAWN'), ...(ai ? { changedAt: ai.acceptedAt.toISOString() } : {}) },
+      supportReference,
+    };
+  }
+
+  /**
+   * PATCH /auth/account/profile (D7): the S03 rules, and no consent side effect. Under 18 is refused and nothing is
+   * stored. Only the keys sent change; `email: null` clears the email.
+   */
+  async patchProfile(
+    userId: string,
+    input: { fullName?: string; dateOfBirth?: string; gender?: string; genderSelfDescription?: string; email?: string | null },
+  ): Promise<
+    | { ok: true; profile: ProfileView }
+    | { ok: false; error: 'UNDER_18' | 'INVALID_DATE_OF_BIRTH' | 'SELF_DESCRIPTION_REQUIRED' | 'PROFILE_INCOMPLETE' | 'NOT_FOUND' }
+  > {
+    const { store } = this.opts;
+    const now = this.now();
+    const current = await store.getProfile(userId);
+    if (!current) return { ok: false, error: 'NOT_FOUND' };
+    if (!current.profileCompletedAt) return { ok: false, error: 'PROFILE_INCOMPLETE' };
+    if (input.dateOfBirth !== undefined) {
+      const age = ageInYears(input.dateOfBirth, now);
+      if (age === null) return { ok: false, error: 'INVALID_DATE_OF_BIRTH' };
+      if (age < L.minimumAgeYears) return { ok: false, error: 'UNDER_18' };
+    }
+    const gender = input.gender ?? current.gender;
+    let selfDescription: string | null | undefined;
+    if (input.gender !== undefined && input.gender !== 'SELF_DESCRIBE') selfDescription = null;
+    else if (gender === 'SELF_DESCRIBE') {
+      const text = (input.genderSelfDescription !== undefined ? input.genderSelfDescription : current.genderSelfDescription)?.trim();
+      if (!text) return { ok: false, error: 'SELF_DESCRIPTION_REQUIRED' };
+      selfDescription = text;
+    }
+    await store.patchProfile(userId, {
+      ...(input.fullName !== undefined ? { fullName: input.fullName.trim() } : {}),
+      ...(input.dateOfBirth !== undefined ? { dateOfBirth: input.dateOfBirth } : {}),
+      ...(input.gender !== undefined ? { gender: input.gender } : {}),
+      ...(selfDescription !== undefined ? { genderSelfDescription: selfDescription } : {}),
+      ...(input.email !== undefined ? { contactEmail: input.email === null ? null : input.email.trim().toLowerCase() || null } : {}),
+    });
+    await store.audit(userId, 'PROFILE_UPDATED', 'USER', userId);
+    return { ok: true, profile: (await store.getProfile(userId))! };
+  }
+
+  /** POST /auth/account/consents/health-data (D7): agree again (after a withdrawal, or to a newer text). Add-only. */
+  async grantHealthDataConsent(userId: string, version: string): Promise<{ version: string; recordedAt: string }> {
+    const now = this.now();
+    await this.opts.store.addConsent(userId, 'HEALTH_DATA', version, now, 'GRANTED');
+    await this.opts.store.audit(userId, 'CONSENT_GRANTED', 'CONSENT');
+    return { version, recordedAt: now.toISOString() };
+  }
+
+  /** POST /auth/account/consents/health-data/withdraw (D7): the withdrawal and the deactivation are one transaction. */
+  async withdrawHealthDataConsent(userId: string): Promise<{ ok: true } | { ok: false }> {
+    const done = await this.lifecycle.deactivate(userId, { withdrawHealthConsent: true });
+    return { ok: done.ok };
+  }
+
+  /** PUT /auth/account/ai-reading (D7). Add-only; asking for the state it already has changes nothing, unless no answer was recorded yet. */
+  async setAiReading(userId: string, enabled: boolean): Promise<{ enabled: boolean; changedAt: string }> {
+    const { store } = this.opts;
+    const now = this.now();
+    const latest = await store.latestConsent(userId, 'AI_READING');
+    if (latest && (latest.action === 'GRANTED') === enabled) return { enabled, changedAt: latest.acceptedAt.toISOString() };
+    await store.addConsent(userId, 'AI_READING', AI_READING_CONSENT_VERSION, now, enabled ? 'GRANTED' : 'WITHDRAWN');
+    await store.audit(userId, enabled ? 'AI_READING_ON' : 'AI_READING_OFF', 'CONSENT');
+    return { enabled, changedAt: now.toISOString() };
+  }
+
+  // -------------------------------------------------------------------------
+  // Coming back to a deactivated or pending-deletion account (Phase 10 D4)
+  // -------------------------------------------------------------------------
+
+  /** The action token's row, if it is one of ours for this step: unknown or another kind is "not found"; used or past its time is "expired". */
+  private async actionProof(
+    actionToken: string,
+    kind: ComeBackKind,
+    now: Date,
+  ): Promise<{ ok: true; proof: ProofRow; user: PhoneUserRow } | { ok: false; error: 'NOT_FOUND' | 'TOKEN_EXPIRED' }> {
+    const proof = await this.opts.store.findProof(sha256Hex(actionToken));
+    if (!proof || proof.kind !== kind) return { ok: false, error: 'NOT_FOUND' };
+    if (proof.consumedAt || proof.expiresAt.getTime() <= now.getTime()) return { ok: false, error: 'TOKEN_EXPIRED' };
+    const user = await this.opts.store.getUser(proof.userId);
+    if (!user) return { ok: false, error: 'NOT_FOUND' };
+    // The token was made for the state the account was in. If that changed, there is nothing to come back to.
+    const wanted: AccountState = kind === 'RESTORE' ? 'PENDING_DELETION' : 'DEACTIVATED';
+    if (user.accountState !== wanted) return { ok: false, error: 'NOT_FOUND' };
+    return { ok: true, proof, user };
+  }
+
+  /** POST /auth/account/reactivate and /restore: the person chose to come back. Restore after `purge_after` is not found. */
+  async comeBack(
+    kind: ComeBackKind,
+    actionToken: string,
+  ): Promise<
+    | { ok: true; session: SessionTokens; profileComplete: boolean; recoveryCodeUsed: boolean }
+    | { ok: false; error: 'NOT_FOUND' | 'TOKEN_EXPIRED' }
+  > {
+    const now = this.now();
+    const found = await this.actionProof(actionToken, kind, now);
+    if (!found.ok) return found;
+    const { proof, user } = found;
+    if (kind === 'RESTORE' && (!user.purgeAfter || user.purgeAfter.getTime() <= now.getTime())) return { ok: false, error: 'NOT_FOUND' };
+    if (!proof.installIdHmac || !proof.deviceName || !proof.devicePlatform) return { ok: false, error: 'NOT_FOUND' };
+
+    const refreshToken = randomToken();
+    const familyId = crypto.randomUUID();
+    const done = await this.lifecycle.comeBack({
+      userId: user.id,
+      proofId: proof.id,
+      kind,
+      device: { installIdHmac: proof.installIdHmac, name: proof.deviceName, platform: proof.devicePlatform, model: proof.deviceModel ?? null },
+      refresh: { tokenHash: sha256Hex(refreshToken), familyId, expiresAt: new Date(now.getTime() + L.refreshTokenTtlSeconds * 1000) },
+      consumeRecoveryHmac: proof.method === 'RECOVERY_CODE' ? proof.recoveryHmac : null,
+    });
+    if (done.status === 'expired') return { ok: false, error: 'TOKEN_EXPIRED' };
+    if (done.status === 'not_found') return { ok: false, error: 'NOT_FOUND' };
+    const session: SessionTokens = {
+      accessToken: this.signAccessToken({ id: user.id, patientProfileId: done.patientProfileId }, done.device.id),
+      refreshToken,
+      expiresAt: now.getTime() + L.accessTokenTtlSeconds * 1000,
+      deviceId: done.device.id,
+    };
+    if (done.recoveryCodeUsed) await this.emit({ type: 'recovery_code_used', userId: user.id, patientProfileId: done.patientProfileId, at: now });
+    return { ok: true, session, profileComplete: done.profileComplete, recoveryCodeUsed: done.recoveryCodeUsed };
+  }
+
+  /** POST /auth/account/delete-instead: from the Reactivate prompt. The deactivated account goes to the 30-day deletion. No session. */
+  async deleteInstead(actionToken: string): Promise<{ ok: true; purgeAfter: Date } | { ok: false; error: 'NOT_FOUND' | 'TOKEN_EXPIRED' }> {
+    const found = await this.actionProof(actionToken, 'REACTIVATE', this.now());
+    if (!found.ok) return found;
+    const done = await this.lifecycle.deleteInstead(found.user.id, found.proof.id);
+    if (done.status === 'ok') return { ok: true, purgeAfter: done.purgeAfter };
+    return { ok: false, error: done.status === 'expired' ? 'TOKEN_EXPIRED' : 'NOT_FOUND' };
+  }
+
+  /** POST /auth/account/keep-deletion: from the Restore prompt. The token is used up and nothing changes. */
+  async keepDeletion(actionToken: string): Promise<{ ok: true; purgeAfter: Date | null } | { ok: false; error: 'NOT_FOUND' | 'TOKEN_EXPIRED' }> {
+    const found = await this.actionProof(actionToken, 'RESTORE', this.now());
+    if (!found.ok) return found;
+    const done = await this.lifecycle.keepDeletion(found.user.id, found.proof.id);
+    if (done.status === 'ok') return { ok: true, purgeAfter: done.purgeAfter };
+    return { ok: false, error: done.status === 'expired' ? 'TOKEN_EXPIRED' : 'NOT_FOUND' };
+  }
+
   /**
    * S03. Under 18 (P4) is refused and nothing is stored. Health-data consent is recorded with the
    * version the app showed.
@@ -1213,7 +1478,7 @@ export class PhoneAuthService {
       completedAt: now,
     });
     const consent = await this.opts.store.latestConsent(userId, 'HEALTH_DATA');
-    if (!consent || consent.version !== input.healthDataConsentVersion) {
+    if (!consent || consent.action === 'WITHDRAWN' || consent.version !== input.healthDataConsentVersion) {
       await this.opts.store.addConsent(userId, 'HEALTH_DATA', input.healthDataConsentVersion, now);
     }
     await this.opts.store.audit(userId, 'PROFILE_COMPLETED', 'USER', userId);

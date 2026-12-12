@@ -18,7 +18,22 @@ export type PhoneTokenVerifier = (token: string) => Promise<{
   patientProfileId: string;
   deviceId: string;
   profileComplete: boolean;
+  /** Phase 10 D1. Left out by older test doubles, which count as ACTIVE. */
+  accountState?: AccountStateName;
 } | null>;
+
+export type AccountStateName = 'ACTIVE' | 'DEACTIVATED' | 'PENDING_DELETION';
+
+/**
+ * Phase 10 D1: the account's state, read on every request, for sessions that did not come through the phone verifier
+ * (email and mock sessions). Null for an account it can't find, which counts as active (the access guard decides next).
+ */
+export type AccountStateLookup = (userId: string) => Promise<AccountStateName | null>;
+
+/** The answer to a still-valid access token of an account that is deactivated or waiting for deletion (D1). */
+export function sendAccountInactive(res: Response): void {
+  res.status(401).json({ error: { code: 'ACCOUNT_INACTIVE', message: 'This account is not active' } });
+}
 
 declare global {
   namespace Express {
@@ -47,6 +62,7 @@ const patientProfileResolver = async (userId: string): Promise<string> => {
 export const createAuthMiddleware = (
   authAdapter: AuthProviderAdapter = new MockAuthProviderAdapter(),
   phoneVerifier?: PhoneTokenVerifier,
+  accountState?: AccountStateLookup,
 ) => {
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     const authHeader = req.headers.authorization;
@@ -68,6 +84,10 @@ export const createAuthMiddleware = (
       // never falls through to the email verifier.
       const phone = phoneVerifier ? await phoneVerifier(token) : null;
       if (phone) {
+        if (phone.accountState && phone.accountState !== 'ACTIVE') {
+          sendAccountInactive(res);
+          return;
+        }
         req.authContext = {
           userId: phone.userId,
           patientProfileId: phone.patientProfileId,
@@ -80,6 +100,11 @@ export const createAuthMiddleware = (
       }
 
       const verified = await authAdapter.verifySessionToken(token);
+      const state = accountState ? await accountState(verified.userId) : null;
+      if (state && state !== 'ACTIVE') {
+        sendAccountInactive(res);
+        return;
+      }
       const patientProfileId = verified.patientProfileId || await patientProfileResolver(verified.userId);
 
       // Invariant: Derive patientProfileId exclusively from verified session, never client headers

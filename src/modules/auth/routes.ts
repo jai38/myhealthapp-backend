@@ -27,11 +27,6 @@ const refreshSchema = z.object({
 });
 
 export interface AuthRouterOptions {
-  /**
-   * Deletes every stored document object and document row for the patient profile.
-   * Called by DELETE /auth/account before the user row is removed.
-   */
-  purgePatientData?: (patientProfileId: string) => Promise<unknown>;
   /** Supplies fullName for GET /auth/me. Without it, fullName is left out. */
   patientProfileRepo?: PatientProfileRepository;
   /** Phone sign-in (Phase 5): refresh, logout and /me also serve phone sessions. */
@@ -195,27 +190,6 @@ export function createAuthRouter(
             ...(fullName ? { fullName } : {}),
             ...(phone ? { phone: phone.phone, profileComplete: phone.profileComplete } : {}),
           },
-        });
-      } catch (err) {
-        next(err);
-      }
-    });
-
-    // DELETE /auth/account - erases the caller's account and all of their data.
-    // Identity comes only from the verified token; the request carries no identifiers.
-    router.delete('/account', authMiddleware, async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-      try {
-        const { userId, patientProfileId } = req.authContext!;
-
-        // Storage objects and document rows first. If this fails, nothing else is deleted and the
-        // caller can retry. The DB delete then cascades every remaining patient-owned row.
-        if (options.purgePatientData) {
-          await options.purgePatientData(patientProfileId);
-        }
-        await authAdapter.deleteAccount(userId);
-
-        res.status(200).json({
-          data: { message: 'Account and all associated data have been permanently deleted.' },
         });
       } catch (err) {
         next(err);

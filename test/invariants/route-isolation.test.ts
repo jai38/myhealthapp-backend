@@ -36,6 +36,8 @@ interface Policy {
   body?: (r: PatientAResources) => unknown;
   /** Query string appended to the request. */
   query?: string;
+  /** Would sign User B out or deactivate them for the rest of the file: skipped by the "never shows A data" sweep, covered in account-lifecycle.test.ts. */
+  destructive?: boolean;
 }
 
 const ROUTE_POLICY: Record<string, Policy> = {
@@ -55,6 +57,11 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`POST ${API}/auth/recover/start`]: { kind: 'public' },
   [`POST ${API}/auth/recover/request`]: { kind: 'public' },
   [`POST ${API}/auth/recover/confirm`]: { kind: 'public' },
+  // Phase 10 D4: public, held together by a single-use action token for one user; cases are in test/account-lifecycle.test.ts.
+  [`POST ${API}/auth/account/reactivate`]: { kind: 'public' },
+  [`POST ${API}/auth/account/restore`]: { kind: 'public' },
+  [`POST ${API}/auth/account/delete-instead`]: { kind: 'public' },
+  [`POST ${API}/auth/account/keep-deletion`]: { kind: 'public' },
   [`GET ${API}/webhooks/whatsapp/`]: { kind: 'public' },
   [`POST ${API}/webhooks/whatsapp/`]: { kind: 'public' },
 
@@ -96,7 +103,15 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`POST ${API}/auth/phone-change/confirm`]: { kind: 'self' },
   [`GET ${API}/auth/account`]: { kind: 'self' },
   [`PUT ${API}/auth/account`]: { kind: 'self' },
-  [`DELETE ${API}/auth/account`]: { kind: 'self' },
+  // Phase 10 D6: DELETE /auth/account is gone (404). Deletion is POST /account/deletion, with a 30-day window.
+  [`PATCH ${API}/auth/account/profile`]: { kind: 'self' },
+  [`POST ${API}/auth/account/consents/health-data`]: { kind: 'self' },
+  [`POST ${API}/auth/account/consents/health-data/withdraw`]: { kind: 'self', destructive: true },
+  [`PUT ${API}/auth/account/ai-reading`]: { kind: 'self' },
+  [`POST ${API}/account/deactivate`]: { kind: 'self', destructive: true },
+  [`POST ${API}/account/deletion`]: { kind: 'self', destructive: true },
+  [`POST ${API}/account/deletion/cancel-waiting`]: { kind: 'self', destructive: true },
+  [`GET ${API}/account/pauses`]: { kind: 'collection' },
 
   // ---- documents ----
   [`POST ${API}/documents/upload-intent`]: { kind: 'collection' },
@@ -371,7 +386,7 @@ describe('Invariant: every registered route is isolated per patient', () => {
     for (const [key, policy] of entries()) {
       if (policy.kind !== 'collection' && policy.kind !== 'self') continue;
       const [method, path] = key.split(' ');
-      if (method === 'DELETE') continue; // would delete User B; covered in account-deletion.test.ts
+      if (method === 'DELETE' || policy.destructive) continue; // would delete or deactivate User B; covered in account-deletion.test.ts and account-lifecycle.test.ts
       const body = policy.body ? policy.body(a) : method === 'POST' ? defaultCollectionBody(path) : undefined;
       const res = await send(w.app, method, fill(path, policy, a, w.A.patientProfileId), w.B.token, body);
       if (res.status >= 500) failures.push(`${key} -> ${res.status}`);

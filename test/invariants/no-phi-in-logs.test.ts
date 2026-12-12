@@ -109,7 +109,7 @@ describe('Invariant: no health data in logs', () => {
       const login = await request(app).post(`${API}/auth/login`).send({ email: PLANTED_EMAIL, password: PASSWORD });
       tokens.push(login.body.data.session.accessToken, login.body.data.session.refreshToken);
       await request(app).post(`${API}/auth/refresh`).send({ refreshToken: login.body.data.session.refreshToken });
-      await request(app).delete(`${API}/auth/account`).set('Authorization', `Bearer ${login.body.data.session.accessToken}`);
+      await adapter.deleteAccount(login.body.data.user.id);
     } finally {
       cap.stop();
     }
@@ -128,7 +128,7 @@ describe('Invariant: audit records hold IDs and action codes only', () => {
     await request(app).post(`${API}/auth/signup`).send({ email: PLANTED_EMAIL, password: PASSWORD, fullName: PLANTED_NAME });
     const login = await request(app).post(`${API}/auth/login`).send({ email: PLANTED_EMAIL, password: PASSWORD });
     await request(app).post(`${API}/auth/refresh`).send({ refreshToken: login.body.data.session.refreshToken });
-    await request(app).delete(`${API}/auth/account`).set('Authorization', `Bearer ${login.body.data.session.accessToken}`);
+    await asSystem(new DatabaseAuthProviderAdapter(getPrismaClient())).deleteAccount(login.body.data.user.id);
 
     const rows = await sys(() => getPrismaClient().auditEvent.findMany());
     expect(rows.length).toBeGreaterThanOrEqual(3);

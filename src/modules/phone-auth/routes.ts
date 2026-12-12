@@ -61,6 +61,9 @@ const RecoverStartSchema = z.object({ phone: z.string().max(32), recoveryCode: z
 const RecoverCodeSchema = z.object({ recoveryToken: token, newPhone: z.string().max(32), installId: uuid, channel: channel.optional() });
 const RecoverCompleteSchema = z.object({ recoveryToken: token, requestId: uuid, code: sixDigits, device: DeviceSchema });
 
+/** Phase 10 D4: the single-use action token of a sign-in that found a deactivated or pending-deletion account. */
+const ActionTokenSchema = z.object({ actionToken: z.string().min(1).max(200) }).strict();
+
 const SecondFactorSchema = z.object({
   secondFactorToken: z.string().min(1).max(200),
   recoveryCode: z.string().min(1).max(64),
@@ -82,6 +85,22 @@ const AccountSchema = z
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['genderSelfDescription'], message: 'Required when gender is SELF_DESCRIBE' });
     }
   });
+
+/** Phase 10 D7: only the keys sent change. `patientProfileId` and any other unknown key is a 400. */
+const ProfilePatchSchema = z
+  .object({
+    fullName: z.string().trim().min(1, 'Please enter your full name.').max(100).optional(),
+    dateOfBirth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'dateOfBirth must be YYYY-MM-DD').optional(),
+    gender: z.enum(GENDERS).optional(),
+    genderSelfDescription: z.string().trim().max(60).optional(),
+    email: z.string().trim().email().max(254).nullable().optional(),
+  })
+  .strict()
+  .refine((v) => Object.keys(v).length > 0, { message: 'Send at least one field to change' });
+
+const HealthConsentSchema = z.object({ version }).strict();
+const EmptyBodySchema = z.object({}).strict();
+const AiReadingSchema = z.object({ enabled: z.boolean() }).strict();
 
 function validationError(res: Response, error: z.ZodError): void {
   res.status(400).json({
@@ -205,6 +224,17 @@ function signInBody(result: SignInResult) {
       methods: result.methods,
       expiresInSeconds: result.expiresInSeconds,
       withoutCode: result.withoutCode,
+    };
+  }
+  if (result.status === 'REACTIVATE_REQUIRED' || result.status === 'RESTORE_REQUIRED') {
+    // No session. `outcome` is the Phase 10 name; `status` keeps the one-discriminant shape of this reply.
+    return {
+      status: result.status,
+      needsSecondFactor: false,
+      outcome: result.status === 'RESTORE_REQUIRED' ? 'restore_required' : 'reactivate_required',
+      actionToken: result.actionToken,
+      expiresInSeconds: result.expiresInSeconds,
+      ...(result.purgeAfter ? { purgeAfter: result.purgeAfter.toISOString() } : {}),
     };
   }
   return { status: result.status, needsSecondFactor: false };
@@ -409,6 +439,65 @@ export function createPhoneAuthRouter(service: PhoneAuthService): Router {
     }
   });
 
+  // Phase 10 D4: coming back is never silent. Each call needs the action token from a sign-in; the token is single use.
+  const actionFailure = (res: Response, error: 'NOT_FOUND' | 'TOKEN_EXPIRED'): void => {
+    if (error === 'TOKEN_EXPIRED') {
+      res.status(410).json({ error: { code: 'ACTION_TOKEN_EXPIRED', message: 'This step has expired. Sign in again.' } });
+      return;
+    }
+    res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Not found' } });
+  };
+  for (const [path, kind] of [['/account/reactivate', 'REACTIVATE'], ['/account/restore', 'RESTORE']] as const) {
+    router.post(path, async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const parsed = ActionTokenSchema.safeParse(req.body);
+        if (!parsed.success) return validationError(res, parsed.error);
+        const result = await service.comeBack(kind, parsed.data.actionToken);
+        if (!result.ok) return actionFailure(res, result.error);
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(200).json({
+          data: {
+            status: 'SIGNED_IN',
+            needsSecondFactor: false,
+            isNewUser: false,
+            profileComplete: result.profileComplete,
+            accessToken: result.session.accessToken,
+            refreshToken: result.session.refreshToken,
+            expiresAt: result.session.expiresAt,
+            deviceId: result.session.deviceId,
+            ...(result.recoveryCodeUsed ? { recoveryCodeUsed: true } : {}),
+          },
+        });
+      } catch (err) {
+        next(err);
+      }
+    });
+  }
+
+  router.post('/account/delete-instead', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = ActionTokenSchema.safeParse(req.body);
+      if (!parsed.success) return validationError(res, parsed.error);
+      const result = await service.deleteInstead(parsed.data.actionToken);
+      if (!result.ok) return actionFailure(res, result.error);
+      res.status(200).json({ data: { accountState: 'PENDING_DELETION', purgeAfter: result.purgeAfter.toISOString() } });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/account/keep-deletion', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = ActionTokenSchema.safeParse(req.body);
+      if (!parsed.success) return validationError(res, parsed.error);
+      const result = await service.keepDeletion(parsed.data.actionToken);
+      if (!result.ok) return actionFailure(res, result.error);
+      res.status(200).json({ data: { accountState: 'PENDING_DELETION', ...(result.purgeAfter ? { purgeAfter: result.purgeAfter.toISOString() } : {}) } });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   return router;
 }
 
@@ -604,7 +693,7 @@ export function createPhoneAccountRouter(
 
   router.get('/account', authMiddleware, phoneOnly, async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const summary = await service.accountSummary(req.authContext!.userId);
+      const summary = await service.accountDetails(req.authContext!.userId);
       if (!summary) {
         res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Not found' } });
         return;
@@ -617,6 +706,11 @@ export function createPhoneAccountRouter(
           profileComplete: summary.profileComplete,
           hasRecoveryCode: summary.hasRecoveryCode,
           recoveryCode: summary.recoveryCode,
+          accountState: summary.accountState,
+          aiReading: summary.aiReading,
+          supportReference: summary.supportReference,
+          ...(summary.healthDataConsent ? { healthDataConsent: summary.healthDataConsent } : {}),
+          ...(summary.termsConsent ? { termsConsent: summary.termsConsent } : {}),
           ...(p && !placeholder
             ? {
                 fullName: p.fullName,
@@ -653,6 +747,85 @@ export function createPhoneAccountRouter(
         return;
       }
       res.status(200).json({ data: { profileComplete: true } });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Phase 10 D7: change details with no consent side effect.
+  router.patch('/account/profile', authMiddleware, phoneOnly, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = ProfilePatchSchema.safeParse(req.body);
+      if (!parsed.success) return validationError(res, parsed.error);
+      const outcome = await service.patchProfile(req.authContext!.userId, parsed.data);
+      if (outcome.ok) {
+        const p = outcome.profile;
+        res.status(200).json({
+          data: {
+            fullName: p.fullName,
+            dateOfBirth: p.dateOfBirth,
+            gender: p.gender,
+            ...(p.genderSelfDescription ? { genderSelfDescription: p.genderSelfDescription } : {}),
+            ...(p.contactEmail ? { email: p.contactEmail } : {}),
+          },
+        });
+        return;
+      }
+      switch (outcome.error) {
+        case 'UNDER_18':
+          res.status(422).json({ error: { code: 'UNDER_18', message: 'You need to be 18 or older to have an account' } });
+          return;
+        case 'INVALID_DATE_OF_BIRTH':
+          res.status(400).json({
+            error: { code: 'VALIDATION_ERROR', message: 'Invalid date of birth', fields: [{ path: 'dateOfBirth', message: 'Not a real date, or in the future' }] },
+          });
+          return;
+        case 'SELF_DESCRIPTION_REQUIRED':
+          res.status(400).json({
+            error: { code: 'VALIDATION_ERROR', message: 'Invalid request', fields: [{ path: 'genderSelfDescription', message: 'Required when gender is SELF_DESCRIBE' }] },
+          });
+          return;
+        case 'PROFILE_INCOMPLETE':
+          res.status(403).json({ error: { code: 'ACCOUNT_INCOMPLETE', message: 'Finish creating your account first' } });
+          return;
+        default:
+          res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Not found' } });
+      }
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/account/consents/health-data', authMiddleware, phoneOnly, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = HealthConsentSchema.safeParse(req.body);
+      if (!parsed.success) return validationError(res, parsed.error);
+      res.status(200).json({ data: { healthDataConsent: await service.grantHealthDataConsent(req.authContext!.userId, parsed.data.version) } });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/account/consents/health-data/withdraw', authMiddleware, phoneOnly, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = EmptyBodySchema.safeParse(req.body ?? {});
+      if (!parsed.success) return validationError(res, parsed.error);
+      const done = await service.withdrawHealthDataConsent(req.authContext!.userId);
+      if (!done.ok) {
+        res.status(401).json({ error: { code: 'ACCOUNT_INACTIVE', message: 'This account is not active' } });
+        return;
+      }
+      res.status(200).json({ data: { accountState: 'DEACTIVATED' } });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.put('/account/ai-reading', authMiddleware, phoneOnly, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = AiReadingSchema.safeParse(req.body);
+      if (!parsed.success) return validationError(res, parsed.error);
+      res.status(200).json({ data: { aiReading: await service.setAiReading(req.authContext!.userId, parsed.data.enabled) } });
     } catch (err) {
       next(err);
     }

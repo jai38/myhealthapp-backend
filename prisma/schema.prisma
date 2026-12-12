@@ -95,6 +95,21 @@ enum OtpPurpose {
 enum ConsentKind {
   TERMS
   HEALTH_DATA
+  /// Phase 10 D7: AI reading of documents. No row means reading counts as on.
+  AI_READING
+}
+
+/// Phase 10 D7: consent rows stay add-only; a withdrawal is a new row.
+enum ConsentAction {
+  GRANTED
+  WITHDRAWN
+}
+
+/// Phase 10 D1: the account's lifecycle state, on the user row.
+enum AccountState {
+  ACTIVE
+  DEACTIVATED
+  PENDING_DELETION
 }
 
 enum ProcessingStatus {
@@ -160,6 +175,16 @@ model User {
   passwordChangedAt       DateTime?    @map("password_changed_at")
   authProvider            AuthProvider @default(EMAIL) @map("auth_provider")
   isVerified              Boolean      @default(false) @map("is_verified")
+  /// Phase 10 D1: ACTIVE, DEACTIVATED or PENDING_DELETION. Anything but ACTIVE answers 401 ACCOUNT_INACTIVE.
+  accountState            AccountState @default(ACTIVE) @map("account_state")
+  deactivatedAt           DateTime?    @map("deactivated_at")
+  deletionRequestedAt     DateTime?    @map("deletion_requested_at")
+  /// PENDING_DELETION only: from this moment the purge may remove the account.
+  purgeAfter              DateTime?    @map("purge_after")
+  /// Phase 10 D3: "Cancel Deletion" on the waiting-for-file banner. A for-deletion export made before this no longer waits.
+  deletionWaitingCancelledAt DateTime? @map("deletion_waiting_cancelled_at")
+  /// Phase 10 D7: AYR- plus 6 characters, random, shown in Help and in the support email. Holds no health data.
+  supportReference        String?      @unique @map("support_reference")
   createdAt               DateTime     @default(now()) @map("created_at")
   updatedAt               DateTime     @updatedAt @map("updated_at")
 
@@ -173,6 +198,21 @@ model User {
   proofTokens            ProofToken[]
 
   @@map("users")
+}
+
+/// Phase 10 D5: a stretch of time the account was deactivated or waiting for deletion. It creates no doses,
+/// no "Not confirmed" and no Missed (rules 14 and 15). endedAt is set when the person comes back.
+model AccountPause {
+  id               String    @id @default(uuid()) @db.Uuid
+  patientProfileId String    @map("patient_profile_id") @db.Uuid
+  startedAt        DateTime  @map("started_at")
+  endedAt          DateTime? @map("ended_at")
+  createdAt        DateTime  @default(now()) @map("created_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+
+  @@index([patientProfileId, startedAt])
+  @@map("account_pauses")
 }
 
 model PatientProfile {
@@ -192,6 +232,7 @@ model PatientProfile {
 
   user                User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
   access              PatientAccess[]
+  accountPauses       AccountPause[]
   healthProfile       HealthProfile?
   allergies           Allergy[]
   implants            Implant[]
@@ -588,6 +629,8 @@ model ConsentRecord {
   userId     String      @map("user_id") @db.Uuid
   kind       ConsentKind
   version    String
+  /// GRANTED (the default) or WITHDRAWN. The latest row of a kind is the current answer.
+  action     ConsentAction @default(GRANTED)
   acceptedAt DateTime    @default(now()) @map("accepted_at")
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -634,6 +677,11 @@ model ProofToken {
   deviceId     String?   @map("device_id") @db.Uuid
   /// RECOVERY_CODE proofs: the keyed hash of the code that was proven, so a code made since can't be swapped away by it.
   recoveryHmac String?   @map("recovery_hmac")
+  /// REACTIVATE and RESTORE proofs (Phase 10 D4): the phone that proved the code, so the session can start on it.
+  installIdHmac String?  @map("install_id_hmac")
+  deviceName   String?   @map("device_name")
+  devicePlatform String? @map("device_platform")
+  deviceModel  String?   @map("device_model")
   expiresAt    DateTime  @map("expires_at")
   consumedAt   DateTime? @map("consumed_at")
   createdAt    DateTime  @default(now()) @map("created_at")

@@ -1,5 +1,8 @@
 export type OtpDelivery = 'PENDING' | 'SENT' | 'DELIVERED' | 'WHATSAPP_UNAVAILABLE' | 'FAILED';
-export type ConsentKind = 'TERMS' | 'HEALTH_DATA';
+export type ConsentKind = 'TERMS' | 'HEALTH_DATA' | 'AI_READING';
+export type ConsentAction = 'GRANTED' | 'WITHDRAWN';
+/** Phase 10 D1. Anything but ACTIVE answers 401 ACCOUNT_INACTIVE on every authenticated route. */
+export type AccountState = 'ACTIVE' | 'DEACTIVATED' | 'PENDING_DELETION';
 export type OtpPurpose = 'SIGN_IN' | 'PHONE_CHANGE' | 'CURRENT_NUMBER' | 'RECOVERY';
 export type OtpChannel = 'WHATSAPP' | 'SMS';
 
@@ -36,6 +39,10 @@ export interface PhoneUserRow {
   recoveryCodeConfirmedAt: Date | null;
   recoveryCodeUsedAt: Date | null;
   profileCompletedAt: Date | null;
+  accountState: AccountState;
+  deactivatedAt: Date | null;
+  deletionRequestedAt: Date | null;
+  purgeAfter: Date | null;
 }
 
 export interface DeviceRow {
@@ -74,8 +81,9 @@ export interface ChallengeRow {
   consumedAt: Date | null;
 }
 
-export type ProofKind = 'PHONE_CHANGE' | 'RECOVERY';
-export type ProofMethod = 'CURRENT_NUMBER_CODE' | 'RECOVERY_CODE';
+/** REACTIVATE and RESTORE are the single-use action tokens of a sign-in that found a deactivated or pending-deletion account (Phase 10 D4). */
+export type ProofKind = 'PHONE_CHANGE' | 'RECOVERY' | 'REACTIVATE' | 'RESTORE';
+export type ProofMethod = 'CURRENT_NUMBER_CODE' | 'RECOVERY_CODE' | 'SIGN_IN_CODE';
 
 export interface ProofRow {
   id: string;
@@ -86,6 +94,11 @@ export interface ProofRow {
   deviceId: string | null;
   /** RECOVERY_CODE proofs: the keyed hash of the code that was proven. */
   recoveryHmac: string | null;
+  /** REACTIVATE and RESTORE proofs: the phone that proved the code (Phase 10 D4). */
+  installIdHmac?: string | null;
+  deviceName?: string | null;
+  devicePlatform?: string | null;
+  deviceModel?: string | null;
   expiresAt: Date;
   consumedAt: Date | null;
 }
@@ -107,6 +120,15 @@ export interface ProfileUpdate {
   genderSelfDescription: string | null;
   contactEmail: string | null;
   completedAt: Date;
+}
+
+/** Only the keys present are changed. */
+export interface ProfilePatch {
+  fullName?: string;
+  dateOfBirth?: string; // YYYY-MM-DD
+  gender?: string;
+  genderSelfDescription?: string | null;
+  contactEmail?: string | null;
 }
 
 export interface ProfileView {
@@ -217,10 +239,17 @@ export interface PhoneAuthStore {
   purgeProofsBefore(cutoff: Date): Promise<void>;
   getProfile(userId: string): Promise<ProfileView | null>;
   updateProfile(userId: string, update: ProfileUpdate): Promise<void>;
+  /** Phase 10 D7: an edit with no consent side effect and no change to when the profile was completed. */
+  patchProfile(userId: string, patch: ProfilePatch): Promise<void>;
+  /** The support reference (D7), made on first read for accounts that have none. */
+  ensureSupportReference(userId: string): Promise<string>;
+  /** A device of this account with this install id that was signed out at or after `since` (the lifecycle change itself). */
+  findDeviceRevokedSince(userId: string, installIdHmac: string, since: Date): Promise<DeviceRow | null>;
 
   // Consent
-  addConsent(userId: string, kind: ConsentKind, version: string, now: Date): Promise<void>;
-  latestConsent(userId: string, kind: ConsentKind): Promise<{ version: string; acceptedAt: Date } | null>;
+  addConsent(userId: string, kind: ConsentKind, version: string, now: Date, action?: ConsentAction): Promise<void>;
+  /** The latest row of a kind: the current answer (Phase 10 D7). */
+  latestConsent(userId: string, kind: ConsentKind): Promise<{ version: string; acceptedAt: Date; action: ConsentAction } | null>;
 
   // Devices
   findActiveDevice(userId: string, installIdHmac: string): Promise<DeviceRow | null>;

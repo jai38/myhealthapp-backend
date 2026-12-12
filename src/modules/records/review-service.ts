@@ -171,6 +171,8 @@ export class ReviewService {
     const out = await runTransaction(this.prisma, async (tx) => {
       const record = await this.record(tx, pid, recordId);
       if (!record) return NOT_FOUND;
+      // Phase 10 D7: with AI reading off, a new reading is never queued.
+      if (!(await this.readings.aiReadingOn(tx, userId))) return fail(409, 'AI_READING_OFF', 'AI reading is off. Type the details yourself, or turn AI reading on.');
       const cur = await this.current(tx, recordId);
       if (cur && (cur.status === 'queued' || cur.status === 'reading') && Date.now() - cur.updatedAt.getTime() < REREAD_AFTER_MS) {
         return fail(409, 'READING_IN_PROGRESS', 'Reading is still running');

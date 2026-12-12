@@ -80,9 +80,21 @@ export class ReadingService {
    * Creates the reading row inside the caller's transaction. A genetic type is read at once with nothing to
    * read: an empty details card for the person to fill (CLR-08). Returns the id and whether a job must start.
    */
+  /**
+   * Whether the person has AI reading on (Phase 10 D7). The latest AI_READING consent row decides; with no row, reading
+   * counts as on, as built since Phase 5 (the lawyer decides whether launch needs a separate opt-in, O2).
+   */
+  async aiReadingOn(tx: Pick<Tx, 'consentRecord'>, userId: string): Promise<boolean> {
+    const latest = await tx.consentRecord.findFirst({ where: { userId, kind: 'AI_READING' }, orderBy: { acceptedAt: 'desc' }, select: { action: true } });
+    return latest?.action !== 'WITHDRAWN';
+  }
+
   async createReading(tx: Tx, input: NewReading): Promise<{ id: string; needsJob: boolean }> {
     const id = crypto.randomUUID();
     const genetic = input.requestedType !== null && !typeDef(input.requestedType).contentRead;
+    // D7: with AI reading off, nothing is queued. The reading is made already failed (AI_READING_OFF), which is the state
+    // the existing "Save Without Reading" path works from: the person types the details themselves.
+    const off = !genetic && !(await this.aiReadingOn(tx, input.userId));
     const now = new Date();
     await tx.recordReading.create({
       data: {
@@ -90,23 +102,24 @@ export class ReadingService {
         recordId: input.recordId,
         patientProfileId: input.patientProfileId,
         requestedByUserId: input.userId,
-        status: genetic ? 'read' : 'queued',
+        status: genetic ? 'read' : off ? 'failed' : 'queued',
         requestedType: input.requestedType,
         suggestedType: input.carry?.suggestedType ?? (genetic ? input.requestedType : null),
         typeUncertain: input.carry?.typeUncertain ?? false,
         extractedType: genetic ? input.requestedType : null,
         contentRead: false,
         providerName: this.providerName,
-        completedAt: genetic ? now : null,
+        failureCode: off ? 'AI_READING_OFF' : null,
+        completedAt: genetic || off ? now : null,
       },
     });
     if (genetic && input.requestedType) {
       await this.writeItems(tx, { id, recordId: input.recordId, patientProfileId: input.patientProfileId }, [emptyDetailsItem(input.requestedType)]);
       await tx.healthRecord.update({ where: { id: input.recordId }, data: { isRestricted: true } });
-    } else {
+    } else if (!off) {
       await recordAudit(tx, { userId: input.userId, kind: 'READING_QUEUED', resourceId: input.recordId });
     }
-    return { id, needsJob: !genetic };
+    return { id, needsJob: !genetic && !off };
   }
 
   /** Starts a created reading after its transaction committed. Never throws. */
