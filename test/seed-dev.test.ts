@@ -148,6 +148,9 @@ describe('dev seed: Asha Test 15-year timeline (Plan v2 Phase 9 T5)', () => {
     expect(lastActive).toBeInstanceOf(Date);
     expect(Date.now() - (lastActive as Date).getTime()).toBeLessThan(90 * 24 * 60 * 60 * 1000);
     expect(world.profiles.find((p) => p.userId === asha?.id)?.fullName).toBe('Asha Test');
+    // Regression: a profile without profileCompletedAt is refused with ACCOUNT_INCOMPLETE after phone sign-in.
+    expect(world.profiles.find((p) => p.userId === asha?.id)?.profileCompletedAt).toBeInstanceOf(Date);
+    expect(world.profiles.every((p) => p.profileCompletedAt instanceof Date)).toBe(true);
     const second = world.users.find((u) => u.email === `second-account@${SEED_EMAIL_DOMAIN}`);
     expect(second).toBeDefined();
     expect(rowsOf(world.healthRecords).length).toBeGreaterThan(0);
