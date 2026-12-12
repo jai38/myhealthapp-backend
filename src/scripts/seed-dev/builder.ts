@@ -222,6 +222,8 @@ export class WorldBuilder {
         fullName: spec.fullName,
         dateOfBirth: spec.dob,
         gender: spec.gender,
+        // Seeded people stand for finished accounts: without this the API answers ACCOUNT_INCOMPLETE on phone sign-in.
+        profileCompletedAt: spec.createdAt,
         createdAt: spec.createdAt,
         updatedAt: spec.createdAt,
       });
