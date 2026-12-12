@@ -18,6 +18,7 @@ import { asSystem } from '../persistence/patient-context.js';
 import { getPrismaClient } from '../persistence/database.js';
 import { WhatsAppSendError, type WhatsAppSender } from './whatsapp-sender.js';
 import { DisabledSmsSender, type SmsSender } from './sms-sender.js';
+import { checkIfMatch, type IfMatch } from '../../middleware/if-match.js';
 
 /**
  * Phone sign-in with WhatsApp codes (Phase 5 tasks 7-9).
@@ -1315,6 +1316,7 @@ export class PhoneAuthService {
   async patchProfile(
     userId: string,
     input: { fullName?: string; dateOfBirth?: string; gender?: string; genderSelfDescription?: string; email?: string | null },
+    ifMatch?: IfMatch,
   ): Promise<
     | { ok: true; profile: ProfileView }
     | { ok: false; error: 'UNDER_18' | 'INVALID_DATE_OF_BIRTH' | 'SELF_DESCRIPTION_REQUIRED' | 'PROFILE_INCOMPLETE' | 'NOT_FOUND' }
@@ -1324,6 +1326,8 @@ export class PhoneAuthService {
     const current = await store.getProfile(userId);
     if (!current) return { ok: false, error: 'NOT_FOUND' };
     if (!current.profileCompletedAt) return { ok: false, error: 'PROFILE_INCOMPLETE' };
+    // D15: a stale If-Match answers 409 before anything else about the body is weighed, and the write is checked again under a lock.
+    checkIfMatch(ifMatch, current.updatedAt);
     if (input.dateOfBirth !== undefined) {
       const age = ageInYears(input.dateOfBirth, now);
       if (age === null) return { ok: false, error: 'INVALID_DATE_OF_BIRTH' };
@@ -1343,7 +1347,7 @@ export class PhoneAuthService {
       ...(input.gender !== undefined ? { gender: input.gender } : {}),
       ...(selfDescription !== undefined ? { genderSelfDescription: selfDescription } : {}),
       ...(input.email !== undefined ? { contactEmail: input.email === null ? null : input.email.trim().toLowerCase() || null } : {}),
-    });
+    }, ifMatch);
     await store.audit(userId, 'PROFILE_UPDATED', 'USER', userId);
     return { ok: true, profile: (await store.getProfile(userId))! };
   }

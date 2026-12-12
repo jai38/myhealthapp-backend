@@ -2,6 +2,7 @@ import { Router, type NextFunction, type Request, type RequestHandler, type Resp
 import { z } from 'zod';
 import { fieldErrors } from '../../middleware/validation.js';
 import { EmergencyCardError, type EmergencyCardService } from './service.js';
+import { readIfMatch } from '../../middleware/if-match.js';
 
 const invalid = (res: Response, error: z.ZodError): void => {
   res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid request', fields: fieldErrors(error) } });
@@ -47,7 +48,7 @@ export function createEmergencyCardRouter(service: EmergencyCardService): Router
     const p = SettingsSchema.safeParse(req.body);
     if (!p.success) return invalid(res, p.error);
     const { userId, pid } = who(req);
-    res.status(200).json({ data: await service.updateSettings(userId, pid, p.data) });
+    res.status(200).json({ data: await service.updateSettings(userId, pid, p.data, readIfMatch(req)) });
   }));
 
   router.post('/reviewed', handle(async (req, res) => {

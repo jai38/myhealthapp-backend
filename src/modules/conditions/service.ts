@@ -1,5 +1,6 @@
 import { Prisma, type PrismaClient } from '@prisma/client';
 import { runTransaction } from '../persistence/database.js';
+import { assertFresh, type IfMatch } from '../../middleware/if-match.js';
 import { defaultRecordTitle } from '../records/records.js';
 import { recordConditionAudit } from './audit.js';
 import { fold, untilBeforeSince, type YearMonth } from './rules.js';
@@ -250,10 +251,12 @@ export class ConditionService {
     });
   }
 
-  async update(userId: string, pid: string, id: string, patch: ConditionPatch) {
+  async update(userId: string, pid: string, id: string, patch: ConditionPatch, ifMatch?: IfMatch) {
     return runTransaction(this.prisma, async (tx) => {
       const c = await tx.condition.findFirst({ where: { id, patientProfileId: pid, deletedAt: null, mergedIntoId: null } });
       if (!c) throw notFound();
+      // Phase 10 D15: a stale If-Match writes nothing (the row is locked and compared before anything changes).
+      await assertFresh(tx, 'conditions', id, ifMatch);
       const status = patch.status ?? (c.status as Status);
       const since = patch.since !== undefined ? patch.since : ym(c.sinceYear, c.sinceMonth);
       let until = patch.until !== undefined ? patch.until : ym(c.untilYear, c.untilMonth);

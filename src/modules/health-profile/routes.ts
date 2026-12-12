@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { fieldErrors } from '../../middleware/validation.js';
 import type { HealthProfileService } from './service.js';
 import { requireUuidParams } from '../../middleware/ids.js';
+import { readIfMatch } from '../../middleware/if-match.js';
 import { matchAllergies, mostSevere, type AllergyFacts } from './allergy-matcher.js';
 
 const oneDecimal = (n: number) => Number.isFinite(n) && Math.round(n * 10) / 10 === n;
@@ -92,7 +93,7 @@ export function createHealthProfileRouter(
       const parsed = ProfileSchema.safeParse(req.body);
       if (!parsed.success) return invalid(res, parsed.error);
       const { userId, pid } = ids(req);
-      const result = await service.update(userId, pid, parsed.data);
+      const result = await service.update(userId, pid, parsed.data, readIfMatch(req));
       if (!result.ok) return send(res, result);
       res.status(200).json({ data: result.value });
     } catch (err) {
@@ -159,7 +160,7 @@ export function createHealthProfileRouter(
       const id = String(req.params.id ?? '');
       const parsed = EditAllergySchema.safeParse(req.body);
       if (!parsed.success) return invalid(res, parsed.error);
-      const result = await service.editAllergy(ids(req).userId, ids(req).pid, id, parsed.data);
+      const result = await service.editAllergy(ids(req).userId, ids(req).pid, id, parsed.data, readIfMatch(req));
       if (!result.ok) return send(res, result);
       res.status(200).json({ data: result.value });
     } catch (err) {

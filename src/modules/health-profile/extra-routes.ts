@@ -5,6 +5,7 @@ import { requireUuidParams } from '../../middleware/ids.js';
 import type { ImplantService } from './implants.js';
 import type { ImplantSuggestionService } from './implant-suggestions.js';
 import type { EmergencyContactService } from './emergency-contact.js';
+import { readIfMatch } from '../../middleware/if-match.js';
 
 /** Trimmed text; an empty string is "not given", stored as missing (rule 13). */
 const optText = (max: number) =>
@@ -164,7 +165,7 @@ export function createEmergencyContactRouter(service: EmergencyContactService): 
       const parsed = EmergencyContactSchema.safeParse(req.body);
       if (!parsed.success) return invalid(res, parsed.error);
       const { userId, pid } = ids(req);
-      const result = await service.save(userId, pid, parsed.data);
+      const result = await service.save(userId, pid, parsed.data, readIfMatch(req));
       if (!result.ok) return send(res, result);
       res.status(200).json({ data: result.value });
     } catch (err) {

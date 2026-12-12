@@ -42,6 +42,7 @@ import {
 } from './modules/phone-auth/routes.js';
 import { createAppStatusHandler, AppStatusConfig, appStatusFromEnv } from './modules/app-status/app-status.js';
 import { errorHandler } from './middleware/errorHandler.js';
+import { maintenanceGate, upgradeGate } from './middleware/app-gate.js';
 import { requestId } from './middleware/requestId.js';
 import {
   StorageProvider,
@@ -190,6 +191,10 @@ export const createApp = (options?: AppOptions): Express => {
     })
   );
 
+  // Phase 10 D11: maintenance and the minimum version, on the API prefix only (/healthz stays up). /app-status always answers.
+  const appStatusConfig = options?.appStatus ?? appStatusFromEnv(env);
+  app.use(env.API_PREFIX, maintenanceGate(appStatusConfig), upgradeGate(appStatusConfig));
+
   // Phase 8: the bell, push tokens and "reminders on this phone". Push is off unless EXPO_ACCESS_TOKEN is set.
   const notificationService = new NotificationService(getPrismaClient(), {
     push: options?.pushSender ?? pushSenderFromToken(env.EXPO_ACCESS_TOKEN),
@@ -238,7 +243,7 @@ export const createApp = (options?: AppOptions): Express => {
   });
 
   // Public and unauthenticated: no user data, only release/maintenance metadata.
-  app.get(`${env.API_PREFIX}/app-status`, createAppStatusHandler(options?.appStatus ?? appStatusFromEnv(env)));
+  app.get(`${env.API_PREFIX}/app-status`, createAppStatusHandler(appStatusConfig));
 
   const authAdapter =
     options?.authAdapter ??

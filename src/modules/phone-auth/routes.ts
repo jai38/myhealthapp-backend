@@ -6,6 +6,7 @@ import { PHONE_AUTH_LIMITS as L } from './limits.js';
 import type { PhoneAuthService, SignInResult } from './phone-auth-service.js';
 import type { OtpDelivery } from './phone-auth-store.js';
 import { isUuid, sendIdNotFound } from '../../middleware/ids.js';
+import { readIfMatch } from '../../middleware/if-match.js';
 
 const uuid = z.string().uuid();
 const version = z.string().trim().min(1).max(40);
@@ -718,6 +719,7 @@ export function createPhoneAccountRouter(
                 gender: p.gender,
                 ...(p.genderSelfDescription ? { genderSelfDescription: p.genderSelfDescription } : {}),
                 ...(p.contactEmail ? { email: p.contactEmail } : {}),
+                updatedAt: p.updatedAt.toISOString(),
               }
             : {}),
         },
@@ -757,7 +759,7 @@ export function createPhoneAccountRouter(
     try {
       const parsed = ProfilePatchSchema.safeParse(req.body);
       if (!parsed.success) return validationError(res, parsed.error);
-      const outcome = await service.patchProfile(req.authContext!.userId, parsed.data);
+      const outcome = await service.patchProfile(req.authContext!.userId, parsed.data, readIfMatch(req));
       if (outcome.ok) {
         const p = outcome.profile;
         res.status(200).json({
@@ -767,6 +769,8 @@ export function createPhoneAccountRouter(
             gender: p.gender,
             ...(p.genderSelfDescription ? { genderSelfDescription: p.genderSelfDescription } : {}),
             ...(p.contactEmail ? { email: p.contactEmail } : {}),
+            // D15: send this back as If-Match on the next change.
+            updatedAt: p.updatedAt.toISOString(),
           },
         });
         return;

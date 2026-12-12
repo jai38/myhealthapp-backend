@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { Prisma } from '@prisma/client';
+import { ChangedElsewhere, IfMatchInvalid } from './if-match.js';
 
 /**
  * Errors from express.json() (body-parser) carry a 4xx `status` and a `type`. Their messages can
@@ -75,6 +76,16 @@ export const errorHandler = (
   _next: NextFunction
 ): void => {
   // Never leak PHI, stack traces, driver or SQL text to the client, in any environment.
+  // Phase 10 D15: a covered edit whose If-Match is stale, or not a timestamp. Nothing was written.
+  if (err instanceof ChangedElsewhere) {
+    res.status(409).json({ error: { code: 'CHANGED_ELSEWHERE', message: err.message, details: { updatedAt: err.updatedAt } } });
+    return;
+  }
+  if (err instanceof IfMatchInvalid) {
+    res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid request', fields: [{ path: 'If-Match', message: err.message }] } });
+    return;
+  }
+
   const bodyError = bodyParserError(err);
   if (bodyError) {
     res.status(bodyError.status).json({ error: { code: bodyError.code, message: bodyError.message } });

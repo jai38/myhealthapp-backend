@@ -2,6 +2,7 @@ import { Router, type NextFunction, type Request, type Response } from 'express'
 import { z } from 'zod';
 import { fieldErrors } from '../../middleware/validation.js';
 import { requireUuidParams } from '../../middleware/ids.js';
+import { readIfMatch } from '../../middleware/if-match.js';
 import { MedicineError, type MedicineService } from './service.js';
 import { DEFAULT_TIME_ZONE, isRealDate, isValidTimeZone } from './time.js';
 
@@ -102,6 +103,8 @@ const IntakeSchema = z
     scheduledTime: SLOT_TIME.optional(),
     actualAt: when.optional(),
     skipReason: SKIP_REASON.optional(),
+    /** Phase 10 D14: the phone's own id for this action, so sending it again makes no second entry. */
+    clientEntryId: z.string().uuid().optional(),
   })
   .strict()
   .superRefine((v, ctx) => {
@@ -223,14 +226,14 @@ export function createMedicineRouters(service: MedicineService): { courses: Rout
     const parsed = EditDetailsSchema.safeParse(req.body);
     if (!parsed.success) return invalid(res, parsed.error);
     const { userId, pid } = who(req);
-    res.status(200).json({ data: await service.editDetails(userId, pid, String(req.params.id), stripUndefined(parsed.data)) });
+    res.status(200).json({ data: await service.editDetails(userId, pid, String(req.params.id), stripUndefined(parsed.data), readIfMatch(req)) });
   }));
 
   courses.put('/:id/schedule', handle(async (req, res) => {
     const parsed = ScheduleSchema.safeParse(req.body);
     if (!parsed.success) return invalid(res, parsed.error);
     const { userId, pid } = who(req);
-    res.status(200).json({ data: await service.editSchedule(userId, pid, String(req.params.id), parsed.data) });
+    res.status(200).json({ data: await service.editSchedule(userId, pid, String(req.params.id), parsed.data, readIfMatch(req)) });
   }));
 
   courses.patch('/:id/reminders', handle(async (req, res) => {
@@ -297,7 +300,9 @@ export function createMedicineRouters(service: MedicineService): { courses: Rout
     const parsed = IntakeSchema.safeParse(req.body);
     if (!parsed.success) return invalid(res, parsed.error);
     const { userId, pid } = who(req);
-    res.status(201).json({ data: await service.recordIntake(userId, pid, String(req.params.id), parsed.data) });
+    const { replayed, ...result } = await service.recordIntake(userId, pid, String(req.params.id), parsed.data);
+    // D14: the first time is 201; the same action sent again is 200 with the first entry.
+    res.status(replayed ? 200 : 201).json({ data: result });
   }));
 
   const intakes = Router();

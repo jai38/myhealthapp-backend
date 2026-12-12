@@ -23,6 +23,7 @@ import {
   type RefreshRow,
 } from './phone-auth-store.js';
 import { runTransaction } from '../persistence/database.js';
+import { assertFresh, type IfMatch } from '../../middleware/if-match.js';
 
 const FINAL_DELIVERY: OtpDelivery[] = ['DELIVERED', 'WHATSAPP_UNAVAILABLE', 'FAILED'];
 
@@ -420,6 +421,7 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
       genderSelfDescription: p.genderSelfDescription,
       contactEmail: p.contactEmail,
       profileCompletedAt: p.profileCompletedAt,
+      updatedAt: p.updatedAt,
     };
   }
 
@@ -437,16 +439,22 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
     });
   }
 
-  async patchProfile(userId: string, patch: ProfilePatch): Promise<void> {
-    await this.prisma.patientProfile.update({
-      where: { userId },
-      data: {
-        ...(patch.fullName !== undefined ? { fullName: patch.fullName } : {}),
-        ...(patch.dateOfBirth !== undefined ? { dateOfBirth: new Date(`${patch.dateOfBirth}T00:00:00.000Z`) } : {}),
-        ...(patch.gender !== undefined ? { gender: patch.gender } : {}),
-        ...(patch.genderSelfDescription !== undefined ? { genderSelfDescription: patch.genderSelfDescription } : {}),
-        ...(patch.contactEmail !== undefined ? { contactEmail: patch.contactEmail } : {}),
-      },
+  async patchProfile(userId: string, patch: ProfilePatch, ifMatch?: IfMatch): Promise<void> {
+    await runTransaction(this.prisma, async (tx) => {
+      if (ifMatch) {
+        const row = await tx.patientProfile.findUnique({ where: { userId }, select: { id: true } });
+        if (row) await assertFresh(tx, 'patient_profiles', userId, ifMatch);
+      }
+      await tx.patientProfile.update({
+        where: { userId },
+        data: {
+          ...(patch.fullName !== undefined ? { fullName: patch.fullName } : {}),
+          ...(patch.dateOfBirth !== undefined ? { dateOfBirth: new Date(`${patch.dateOfBirth}T00:00:00.000Z`) } : {}),
+          ...(patch.gender !== undefined ? { gender: patch.gender } : {}),
+          ...(patch.genderSelfDescription !== undefined ? { genderSelfDescription: patch.genderSelfDescription } : {}),
+          ...(patch.contactEmail !== undefined ? { contactEmail: patch.contactEmail } : {}),
+        },
+      });
     });
   }
 
