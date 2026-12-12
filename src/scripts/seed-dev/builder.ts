@@ -48,6 +48,20 @@ export interface World {
   schedules: Prisma.ScheduleVersionCreateManyInput[];
   intakes: Prisma.IntakeEntryCreateManyInput[];
   audits: Prisma.AuditEventCreateManyInput[];
+  /** Plan v2 Phase 9 T5: the 15-year health-record timeline (see asha-timeline.ts). */
+  healthRecords: Prisma.HealthRecordCreateManyInput[];
+  healthRecordPages: Prisma.HealthRecordPageCreateManyInput[];
+  readings: Prisma.RecordReadingCreateManyInput[];
+  readingItems: Prisma.RecordReadingItemCreateManyInput[];
+  readingFields: Prisma.RecordReadingFieldCreateManyInput[];
+  courseEvents: Prisma.CourseEventCreateManyInput[];
+  conditions: Prisma.ConditionCreateManyInput[];
+  conditionRecordLinks: Prisma.ConditionRecordLinkCreateManyInput[];
+  measurements: Prisma.MeasurementCreateManyInput[];
+  allergies: Prisma.AllergyCreateManyInput[];
+  allergyReactions: Prisma.AllergyReactionCreateManyInput[];
+  healthProfiles: Prisma.HealthProfileCreateManyInput[];
+  emergencyCardSettings: Prisma.EmergencyCardSettingsCreateManyInput[];
   files: Map<string, DocFile>;
   personas: PersonaSummary[];
   future: Record<string, FutureData>;
@@ -170,6 +184,8 @@ export class WorldBuilder {
   readonly world: World = {
     users: [], profiles: [], documents: [], uploadIntents: [], prescriptions: [],
     items: [], timeline: [], courses: [], schedules: [], intakes: [], audits: [], files: new Map(), personas: [], future: {},
+    healthRecords: [], healthRecordPages: [], readings: [], readingItems: [], readingFields: [], courseEvents: [], conditions: [],
+    conditionRecordLinks: [], measurements: [], allergies: [], allergyReactions: [], healthProfiles: [], emergencyCardSettings: [],
   };
 
   constructor(readonly rng: Rng, readonly opts: SeedOptions) {}

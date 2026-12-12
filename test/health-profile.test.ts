@@ -210,7 +210,8 @@ describe('Phase 6: health profile and allergies (tasks 5 and 6)', () => {
       // Plan v2 Phase 6 D10 and Phase 7 D8: the medicine engine and reconcile read the allergen words only through the one
       // shared matcher (health-profile/allergy-matcher.ts), for information-only flags. They never block or change anything
       // of the allergy, and reconcile blocks only "Track" for a matching line (checked in test/reconcile.test.ts).
-      expect(offenders.filter((f) => !f.startsWith('modules/health-profile/')).sort()).toEqual(['app.ts', 'modules/emergency-card/service.ts', 'modules/medical-timeline/service.ts', 'modules/medicines/service.ts', 'modules/reconcile/service.ts']);
+      // Plan v2 Phase 9 T5: the dev seed writes synthetic allergy rows (writes only, never a read of stored allergies).
+      expect(offenders.filter((f) => !f.startsWith('modules/health-profile/')).sort()).toEqual(['app.ts', 'modules/emergency-card/service.ts', 'modules/medical-timeline/service.ts', 'modules/medicines/service.ts', 'modules/reconcile/service.ts', 'scripts/seed-dev/asha-timeline.ts', 'scripts/seed-dev/write.ts']);
       // Plan v2 Phase 9 T3: the medical timeline lists the person's dated reactions through health-profile/dated-reactions.ts,
       // which stays in this module; the timeline itself never touches the allergy table.
       // Plan v2 Phase 9 T4: the emergency card reads the profile and allergies through health-profile/card-facts.ts, which uses the
