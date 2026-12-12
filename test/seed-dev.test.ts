@@ -79,8 +79,12 @@ describe('dev seed world', () => {
 
   it('never makes a course, schedule or dose for a prescription line that was not marked active (Rule 11, B1)', () => {
     // Courses carry no link to a prescription at all, and no course has a schedule the person did not give.
+    // Plan v2 Phase 9 T5: a recorded medicine (RECORDED) and a prescribed one never started (INACTIVE) have no schedule.
     const withTimes = new Set(world.schedules.map((v) => v.courseId));
-    for (const c of world.courses) expect(withTimes.has(c.id as string)).toBe(true);
+    for (const c of world.courses) {
+      if (c.source === 'RECORDED' || c.status === 'INACTIVE') expect(withTimes.has(c.id as string)).toBe(false);
+      else expect(withTimes.has(c.id as string)).toBe(true);
+    }
     for (const v of world.schedules) expect((v.timesOfDay as string[]).length).toBeGreaterThan(0);
     // Historical items stay as they are: not active, so nothing above is derived from them.
     expect(world.items.some((i) => !i.isActiveMedication)).toBe(true);
@@ -120,10 +124,119 @@ describe('dev seed world', () => {
 
   it('covers every document, course and entry status', () => {
     expect(new Set(world.documents.map((d) => d.status))).toEqual(new Set(['UPLOADED', 'EXTRACTING', 'READY_FOR_REVIEW', 'CONFIRMED', 'FAILED']));
-    expect(new Set(world.courses.map((c) => c.status))).toEqual(new Set(['ACTIVE', 'PAUSED', 'COMPLETED', 'DISCONTINUED']));
+    expect(new Set(world.courses.map((c) => c.status))).toEqual(new Set(['ACTIVE', 'PAUSED', 'COMPLETED', 'DISCONTINUED', 'INACTIVE']));
     expect(new Set(world.intakes.map((e) => e.status))).toEqual(new Set(['taken', 'skipped', 'missed']));
   });
 });
+
+describe('dev seed: Asha Test 15-year timeline (Plan v2 Phase 9 T5)', () => {
+  const now = new Date('2026-12-11T06:30:00Z');
+  const world = generateWorld({ seed: 7, bulkUsers: 0, maxRxPerUser: 5, now, doseHistoryDays: 60 });
+  const asha = world.users.find((u) => u.email === `asha-test@${SEED_EMAIL_DOMAIN}`);
+  const pid = world.profiles.find((p) => p.userId === asha?.id)?.id as string;
+  const rowsOf = <T extends { patientProfileId?: unknown }>(rows: T[]) => rows.filter((r) => r.patientProfileId === pid);
+  const records = rowsOf(world.healthRecords);
+  const items = (recordId: string) => world.readingItems.filter((i) => i.recordId === recordId);
+  const fieldsOf = (itemId: string) => world.readingFields.filter((f) => f.itemId === itemId);
+  const byText = (text: string) => world.readingItems.filter((i) => i.recordId && fieldsOf(i.id as string).some((f) => f.readValue === text || f.userValue === text));
+
+  it('creates Asha Test on the reserved dev test number, with a second account for the cross-patient check', () => {
+    expect(asha).toBeDefined();
+    expect(asha?.phoneE164).toBe('+919999900001');
+    expect(world.profiles.find((p) => p.userId === asha?.id)?.fullName).toBe('Asha Test');
+    const second = world.users.find((u) => u.email === `second-account@${SEED_EMAIL_DOMAIN}`);
+    expect(second).toBeDefined();
+    expect(rowsOf(world.healthRecords).length).toBeGreaterThan(0);
+    expect(world.healthRecords.some((r) => r.patientProfileId === world.profiles.find((p) => p.userId === second?.id)?.id)).toBe(true);
+  });
+
+  it('spans 15 years with checked and unchecked visits, two hospital stays and an admission with no discharge', () => {
+    const visits = records.filter((r) => r.documentType === 'consultation');
+    expect(visits.some((r) => r.verificationStatus === 'verified')).toBe(true);
+    expect(visits.some((r) => r.verificationStatus === 'unverified')).toBe(true);
+    const stays = records.filter((r) => r.documentType === 'hospitalization');
+    const apollo = stays.find((r) => items(r.id as string).some((i) => fieldsOf(i.id as string).some((f) => f.userValue === 'Apollo Test Hospital' || f.readValue === 'Apollo Test Hospital')));
+    expect(apollo?.documentDate).toEqual(new Date('2026-01-04T00:00:00.000Z'));
+    expect(stays.some((r) => !items(r.id as string).some((i) => fieldsOf(i.id as string).some((f) => f.key === 'dischargeDate')))).toBe(true);
+    const years = records.map((r) => (r.createdAt as Date).getUTCFullYear());
+    expect(Math.min(...years)).toBeLessThanOrEqual(2011);
+  });
+
+  it('shows blood sugar in two units, a checked HbA1c and an unchecked lab result', () => {
+    const results = world.readingItems.filter((i) => i.kind === 'result' && records.some((r) => r.id === i.recordId));
+    const units = new Set(results.flatMap((i) => fieldsOf(i.id as string).filter((f) => f.key === 'unit').map((f) => f.readValue)));
+    expect(units.has('mg/dL') && units.has('mmol/L')).toBe(true);
+    const hba1c = results.find((i) => fieldsOf(i.id as string).some((f) => f.readValue === 'HbA1c'));
+    expect(hba1c?.state).toBe('confirmed');
+    expect(fieldsOf(hba1c?.id as string).some((f) => f.key === 'referenceRange' && f.readValue === '4.0 - 5.6')).toBe(true);
+    expect(results.some((i) => i.state === 'needs_check')).toBe(true);
+  });
+
+  it('keeps unchecked read text out of dates, summaries and suggestions (rule 10)', () => {
+    for (const r of records.filter((x) => x.verificationStatus === 'unverified')) expect(r.documentDate).toBeNull();
+    const unchecked = world.readingItems.filter((i) => i.state === 'needs_check' && i.kind === 'diagnosis');
+    expect(unchecked.length).toBeGreaterThan(0);
+    for (const i of unchecked) expect(i.checkedAt).toBeNull();
+  });
+
+  it('writes the checked diagnosis wordings as separate items, with ? Dengue as a suggestion source', () => {
+    const diagnoses = world.readingItems.filter((i) => i.kind === 'diagnosis' && i.state === 'confirmed').map((i) => fieldsOf(i.id as string).find((f) => f.key === 'text')?.readValue);
+    expect(diagnoses).toEqual(expect.arrayContaining(['k/c/o HTN', 'T2DM', '? Dengue']));
+  });
+
+  it('records course events for pause, resume, stop and extend, and no STARTED event for the prescribed-not-started course', () => {
+    const courses = rowsOf(world.courses);
+    const eventsFor = (name: string) => {
+      const c = courses.find((x) => x.nameAsWritten === name);
+      return world.courseEvents.filter((e) => e.courseId === c?.id).map((e) => e.type);
+    };
+    expect(eventsFor('Testmed B 10 mg')).toEqual(['STARTED', 'PAUSED', 'RESUMED']);
+    expect(eventsFor('Testvit D 1000 IU')).toEqual(['STARTED', 'STOPPED']);
+    expect(eventsFor('Testmed D 250 mg')).toEqual(['STARTED', 'EXTENDED']);
+    expect(eventsFor('Testmed G 20 mg')).toEqual([]);
+    expect(courses.find((c) => c.nameAsWritten === 'Testmed G 20 mg')?.status).toBe('INACTIVE');
+    const recorded = world.courseEvents.find((e) => e.type === 'RECORDED');
+    expect(recorded).toMatchObject({ datePrecision: 'MONTH', approximate: true });
+    expect((recorded?.occurredOn as Date).toISOString().slice(0, 7)).toBe('2024-03');
+  });
+
+  it('has current, past, not-sure and private conditions, including Asthma linked to a record', () => {
+    const conds = rowsOf(world.conditions);
+    expect(conds.find((c) => c.nameAsTyped === 'Asthma')).toMatchObject({ status: 'CURRENT' });
+    expect(new Set(conds.map((c) => c.status))).toEqual(new Set(['CURRENT', 'PAST', 'NOT_SURE']));
+    expect(conds.some((c) => c.isPrivate === true)).toBe(true);
+    const asthma = conds.find((c) => c.nameAsTyped === 'Asthma');
+    expect(world.conditionRecordLinks.some((l) => l.conditionId === asthma?.id)).toBe(true);
+  });
+
+  it('has an allergy with a reaction, readings in fixed units, and no dose entries (rules 14, 15)', () => {
+    const allergy = rowsOf(world.allergies).find((a) => a.allergenAsTyped === 'Penicillin');
+    expect(world.allergyReactions.some((r) => r.allergyId === allergy?.id)).toBe(true);
+    const sugar = rowsOf(world.measurements).filter((m) => m.type === 'BLOOD_SUGAR');
+    expect(sugar.every((m) => m.unit === 'mmol/L')).toBe(true);
+    expect(world.intakes.filter((e) => e.patientProfileId === pid)).toEqual([]);
+  });
+
+  it('keeps the bill and the restricted genetic record off the timeline inputs', () => {
+    const bill = records.find((r) => r.documentType === 'medical_bill');
+    expect(bill).toBeDefined();
+    const genetic = records.find((r) => r.documentType === 'genetic_report');
+    expect(genetic?.isRestricted).toBe(true);
+    expect(genetic?.documentDate).toBeNull();
+  });
+
+  it('gives every new row a unique id and an owner inside the same patient', () => {
+    const all = [
+      ...world.healthRecords, ...world.healthRecordPages, ...world.readings, ...world.readingItems, ...world.readingFields,
+      ...world.courseEvents, ...world.conditions, ...world.conditionRecordLinks, ...world.measurements, ...world.allergies, ...world.allergyReactions,
+    ];
+    expect(new Set(all.map((r) => r.id)).size).toBe(all.length);
+    const docOwner = new Map(world.documents.map((d) => [d.id, d.patientProfileId]));
+    for (const p of world.healthRecordPages) expect(docOwner.get(p.documentId)).toBe(p.patientProfileId);
+    for (const d of world.documents) expect(() => validateStorageKey(d.storageKey, d.patientProfileId)).not.toThrow();
+  });
+});
+
 
 describe('dev seed files', () => {
   it('renders distinct, valid placeholder PNGs', () => {
