@@ -268,6 +268,8 @@ export function buildAshaTimeline(b: WorldBuilder): void {
   if (user) {
     user.phoneE164 = ASHA_TEST_PHONE;
     user.phoneVerifiedAt = instant('2011-02-01T09:00:00Z');
+    // Recently used, so a sign-in from a new phone on the dev test number is not held for support (90-day rule).
+    user.lastActiveAt = new Date();
   }
 
   // Visits: checked and unchecked.

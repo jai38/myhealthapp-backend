@@ -143,6 +143,10 @@ describe('dev seed: Asha Test 15-year timeline (Plan v2 Phase 9 T5)', () => {
   it('creates Asha Test on the reserved dev test number, with a second account for the cross-patient check', () => {
     expect(asha).toBeDefined();
     expect(asha?.phoneE164).toBe('+919999900001');
+    // Regression: a 2011 createdAt with no lastActiveAt held every new-phone sign-in for support (90-day rule).
+    const lastActive = asha?.lastActiveAt as Date | null | undefined;
+    expect(lastActive).toBeInstanceOf(Date);
+    expect(Date.now() - (lastActive as Date).getTime()).toBeLessThan(90 * 24 * 60 * 60 * 1000);
     expect(world.profiles.find((p) => p.userId === asha?.id)?.fullName).toBe('Asha Test');
     const second = world.users.find((u) => u.email === `second-account@${SEED_EMAIL_DOMAIN}`);
     expect(second).toBeDefined();
