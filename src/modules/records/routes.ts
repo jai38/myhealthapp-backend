@@ -2,6 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { fieldErrors } from '../../middleware/validation.js';
 import { requireUuidParams } from '../../middleware/ids.js';
+import { readIfMatch } from '../../middleware/if-match.js';
 import { MAX_TITLE_LENGTH, type RecordService } from './records.js';
 import type { ReviewService, Out } from './review-service.js';
 import { DOCUMENT_TYPES } from '../ai-extraction/document-types.js';
@@ -101,7 +102,7 @@ export function createRecordRouter(service: RecordService, review: ReviewService
       const parsed = RenameRecordSchema.safeParse(req.body);
       if (!parsed.success) return invalid(res, parsed.error);
       const { userId, pid } = who(req);
-      const r = await service.rename(userId, pid, String(req.params.id), parsed.data.title);
+      const r = await service.rename(userId, pid, String(req.params.id), parsed.data.title, readIfMatch(req));
       if (!r.ok) return fail(res, r);
       res.status(200).json({ data: r.value });
     } catch (err) {
@@ -160,7 +161,8 @@ export function createRecordRouter(service: RecordService, review: ReviewService
     if (!r.ok) return fail(res, r);
     res.status(status).json(shape(r.value));
   };
-  const itemShape = (v: { item: unknown; reading: unknown }) => ({ data: v.item, reading: v.reading });
+  // D15: `recordUpdatedAt` is the record's updatedAt after the change, to send as the next If-Match.
+  const itemShape = (v: { item: unknown; reading: unknown; recordUpdatedAt: string }) => ({ data: v.item, reading: v.reading, recordUpdatedAt: v.recordUpdatedAt });
 
   router.get('/:id/reading', async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -208,7 +210,7 @@ export function createRecordRouter(service: RecordService, review: ReviewService
       const parsed = EditItemSchema.safeParse(body(req));
       if (!parsed.success) return invalid(res, parsed.error);
       const { userId, pid } = who(req);
-      send(res, await review.editItem(userId, pid, String(req.params.id), String(req.params.itemId), toEdits(parsed.data.fields)), 200, itemShape);
+      send(res, await review.editItem(userId, pid, String(req.params.id), String(req.params.itemId), toEdits(parsed.data.fields), readIfMatch(req)), 200, itemShape);
     } catch (err) {
       next(err);
     }
@@ -220,7 +222,7 @@ export function createRecordRouter(service: RecordService, review: ReviewService
       if (!parsed.success) return invalid(res, parsed.error);
       const { userId, pid } = who(req);
       const edits = parsed.data.fields ? toEdits(parsed.data.fields) : undefined;
-      send(res, await review.confirmItem(userId, pid, String(req.params.id), String(req.params.itemId), edits), 200, itemShape);
+      send(res, await review.confirmItem(userId, pid, String(req.params.id), String(req.params.itemId), edits, readIfMatch(req)), 200, itemShape);
     } catch (err) {
       next(err);
     }
@@ -231,7 +233,7 @@ export function createRecordRouter(service: RecordService, review: ReviewService
       const parsed = UnableSchema.safeParse(body(req));
       if (!parsed.success) return invalid(res, parsed.error);
       const { userId, pid } = who(req);
-      send(res, await review.markUnable(userId, pid, String(req.params.id), String(req.params.itemId), parsed.data.fields), 200, itemShape);
+      send(res, await review.markUnable(userId, pid, String(req.params.id), String(req.params.itemId), parsed.data.fields, readIfMatch(req)), 200, itemShape);
     } catch (err) {
       next(err);
     }
@@ -240,7 +242,7 @@ export function createRecordRouter(service: RecordService, review: ReviewService
   router.post('/:id/reading/items/:itemId/remove', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const { userId, pid } = who(req);
-      send(res, await review.removeItem(userId, pid, String(req.params.id), String(req.params.itemId)), 200, itemShape);
+      send(res, await review.removeItem(userId, pid, String(req.params.id), String(req.params.itemId), readIfMatch(req)), 200, itemShape);
     } catch (err) {
       next(err);
     }
@@ -249,7 +251,7 @@ export function createRecordRouter(service: RecordService, review: ReviewService
   router.post('/:id/reading/items/:itemId/restore', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const { userId, pid } = who(req);
-      send(res, await review.restoreItem(userId, pid, String(req.params.id), String(req.params.itemId)), 200, itemShape);
+      send(res, await review.restoreItem(userId, pid, String(req.params.id), String(req.params.itemId), readIfMatch(req)), 200, itemShape);
     } catch (err) {
       next(err);
     }
@@ -260,7 +262,7 @@ export function createRecordRouter(service: RecordService, review: ReviewService
       const parsed = AddItemSchema.safeParse(body(req));
       if (!parsed.success) return invalid(res, parsed.error);
       const { userId, pid } = who(req);
-      send(res, await review.addItem(userId, pid, String(req.params.id), parsed.data), 201, itemShape);
+      send(res, await review.addItem(userId, pid, String(req.params.id), parsed.data, readIfMatch(req)), 201, itemShape);
     } catch (err) {
       next(err);
     }
@@ -271,7 +273,7 @@ export function createRecordRouter(service: RecordService, review: ReviewService
       const parsed = GroupConfirmSchema.safeParse(body(req));
       if (!parsed.success) return invalid(res, parsed.error);
       const { userId, pid } = who(req);
-      const r = await review.confirmGroup(userId, pid, String(req.params.id), String(req.params.group), parsed.data.decision, parsed.data.kind);
+      const r = await review.confirmGroup(userId, pid, String(req.params.id), String(req.params.group), parsed.data.decision, parsed.data.kind, readIfMatch(req));
       send(res, r as Out<Record<string, unknown>>, 200, (v) => {
         const { reading, ...data } = v as { reading: unknown };
         return { data, reading };

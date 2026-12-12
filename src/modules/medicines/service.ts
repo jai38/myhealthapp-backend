@@ -10,6 +10,7 @@ import {
   nextDoseAfter,
   slotKey,
   slotsBetween,
+  type PauseSpan,
   type CourseStatus,
   type DayGroup,
   type DoseStatus,
@@ -21,6 +22,7 @@ import {
   doseDay,
 } from './engine.js';
 import { loadAllergyFacts, matchAllergies, nameMatchesAllergen, type AllergyFacts } from '../health-profile/allergy-matcher.js';
+import { assertFresh, checkIfMatch, type IfMatch } from '../../middleware/if-match.js';
 import { DEFAULT_TIME_ZONE, addDays, dateToIso, isoToDate, lastDayOfMonth, localDate, localTime, zonedToInstant } from './time.js';
 
 /** Phone clocks drift: a time up to this far ahead of the server clock still counts as now. */
@@ -112,6 +114,8 @@ export interface IntakeInput {
   scheduledTime?: string;
   actualAt?: Date;
   skipReason?: SkipReasonCode;
+  /** Phase 10 D14: the phone's id for this action. The same id sent again is the same entry. */
+  clientEntryId?: string;
 }
 
 export interface IntakePatch {
@@ -191,6 +195,12 @@ export class MedicineService {
   /** The one shared matcher's entries (Phase 7 D8): this and reconcile can never disagree. */
   private async allergens(pid: string): Promise<AllergyFacts[]> {
     return loadAllergyFacts(this.prisma, pid);
+  }
+
+  /** The patient's stretches with the account paused (Phase 10 D5). Doses are never worked out inside them. */
+  private async pausesFor(pid: string): Promise<PauseSpan[]> {
+    const rows = await this.prisma.accountPause.findMany({ where: { patientProfileId: pid }, select: { startedAt: true, endedAt: true } });
+    return rows.map((r) => ({ start: r.startedAt, end: r.endedAt }));
   }
 
   private statusOf(course: CourseWithVersions, now: Date): CourseStatus {
@@ -358,6 +368,7 @@ export class MedicineService {
   private async dosesForDay(courses: CourseWithVersions[], now: Date, timeZone: string, day: string): Promise<{ doses: DoseView[] }> {
     const active = courses.filter((c) => this.statusOf(c, now) === 'ACTIVE');
     if (active.length === 0) return { doses: [] };
+    const pauses = await this.pausesFor(active[0]!.patientProfileId);
     const from = addDays(day, -2);
     const to = addDays(day, 2);
     const entries = await this.prisma.intakeEntry.findMany({
@@ -370,7 +381,7 @@ export class MedicineService {
     const doses: DoseView[] = [];
     for (const c of active) {
       const versions = c.schedules.map(toFacts);
-      const slots = slotsBetween(versions, from, to);
+      const slots = slotsBetween(versions, from, to, pauses);
       slots.forEach((slot, i) => {
         if (doseDay(slot, timeZone) !== day) return;
         const entry = byKey.get(`${c.id}|${slotKey(slot.date, slot.time)}`);
@@ -599,9 +610,12 @@ export class MedicineService {
   }
 
   /** The earlier values are kept in history (D7). Changing times or days is a schedule edit, not this. */
-  async editDetails(userId: string, pid: string, id: string, patch: Partial<DetailsInput>) {
+  async editDetails(userId: string, pid: string, id: string, patch: Partial<DetailsInput>, ifMatch?: IfMatch) {
     const before = await this.loadCourse(pid, id);
+    checkIfMatch(ifMatch, before.updatedAt);
     await runTransaction(this.prisma, async (tx) => {
+      // D15: the row is locked and compared inside the transaction, so a second phone cannot slip a change in between.
+      await assertFresh(tx, 'courses', id, ifMatch);
       await tx.courseDetailHistory.create({
         data: {
           courseId: id,
@@ -635,15 +649,16 @@ export class MedicineService {
   }
 
   /** A schedule change adds a version from now. Earlier versions, and the doses they made, are never touched. */
-  async editSchedule(userId: string, pid: string, id: string, input: ScheduleInput) {
+  async editSchedule(userId: string, pid: string, id: string, input: ScheduleInput, ifMatch?: IfMatch) {
     const now = this.clock();
     const course = await this.loadCourse(pid, id);
+    checkIfMatch(ifMatch, course.updatedAt);
     const status = this.statusOf(course, now);
     if (status === 'PAUSED') throw conflict('COURSE_PAUSED', 'Resume this medicine before changing its schedule');
     if (status !== 'ACTIVE') throw conflict('COURSE_NOT_ACTIVE', status === 'COMPLETED' ? 'This course has ended. Extend it or start a new course' : 'This medicine is not active');
     const latest = course.schedules[course.schedules.length - 1]!;
     const s = this.normalizeSchedule(input, now, { onEditFrom: latest });
-    await this.addVersion(userId, id, pid, latest.version, s, now, 'COURSE_SCHEDULE_CHANGED');
+    await this.addVersion(userId, id, pid, latest.version, s, now, 'COURSE_SCHEDULE_CHANGED', {}, ifMatch);
     return this.getCourse(pid, id, s.timeZone);
   }
 
@@ -662,6 +677,7 @@ export class MedicineService {
     if (input.remindersOn === true && latest.asNeeded) throw invalid('remindersOn', 'A when-needed medicine has no reminders');
     if (input.everyHoursReminder === 'first_dose' && (latest.asNeeded || latest.intervalHours == null)) throw invalid('everyHoursReminder', 'Only for every few hours');
     await runTransaction(this.prisma, async (tx) => {
+      await tx.course.update({ where: { id }, data: { updatedAt: new Date() } });
       await tx.scheduleVersion.update({
         where: { id: latest.id },
         data: {
@@ -683,9 +699,13 @@ export class MedicineService {
     now: Date,
     audit: 'COURSE_SCHEDULE_CHANGED' | 'COURSE_RESUMED' | 'COURSE_EXTENDED',
     courseData: Prisma.CourseUpdateInput = {},
+    ifMatch?: IfMatch,
   ): Promise<void> {
     try {
-      await runTransaction(this.prisma, (tx) => this.addVersionIn(tx, userId, id, pid, after, s, now, audit, courseData));
+      await runTransaction(this.prisma, async (tx) => {
+        await assertFresh(tx, 'courses', id, ifMatch);
+        await this.addVersionIn(tx, userId, id, pid, after, s, now, audit, courseData);
+      });
     } catch (err) {
       // Two edits at once both wanted the same version number: the second one asks again.
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') throw conflict('SCHEDULE_CHANGED', 'The schedule changed at the same time. Try again');
@@ -706,7 +726,8 @@ export class MedicineService {
     courseData: Prisma.CourseUpdateInput = {},
   ): Promise<void> {
     await tx.scheduleVersion.create({ data: { courseId: id, ...this.versionDataFor(pid, after + 1, s, now) } });
-    if (Object.keys(courseData).length > 0) await tx.course.update({ where: { id }, data: courseData });
+    // D15: every schedule change moves the course's updatedAt, so a second phone's If-Match goes stale even when no course field changed.
+    await tx.course.update({ where: { id }, data: { ...courseData, updatedAt: new Date() } });
     // D5: a resume and an extension are events; a schedule edit is not.
     if (audit === 'COURSE_RESUMED') await writeCourseEvent(tx, { pid, courseId: id, type: 'RESUMED', on: localDate(now, s.timeZone) });
     if (audit === 'COURSE_EXTENDED') await writeCourseEvent(tx, { pid, courseId: id, type: 'EXTENDED', on: localDate(now, s.timeZone), newEndDate: s.endDate });
@@ -952,8 +973,8 @@ export class MedicineService {
 
   // ---------------------------------------------------------------- intake entries (rules 14, 15)
 
-  private slotInstant(versions: VersionFacts[], date: string, time: string): { at: Date; real: Slot | undefined; timeZone: string } {
-    const real = slotsBetween(versions, date, date).find((s) => s.date === date && s.time === time);
+  private slotInstant(versions: VersionFacts[], date: string, time: string, pauses: readonly PauseSpan[]): { at: Date; real: Slot | undefined; timeZone: string } {
+    const real = slotsBetween(versions, date, date, pauses).find((s) => s.date === date && s.time === time);
     const timeZone = real ? versions.find((v) => v.id === real.versionId)!.timeZone : (latestVersion(versions)?.timeZone ?? DEFAULT_TIME_ZONE);
     return { at: real?.at ?? zonedToInstant(date, time, timeZone), real, timeZone };
   }
@@ -968,11 +989,18 @@ export class MedicineService {
     const now = this.clock();
     const course = await this.loadCourse(pid, courseId);
     const versions = course.schedules.map(toFacts);
+    const pauses = await this.pausesFor(pid);
+    // D14: an action the phone sends again (after a lost connection) is the entry it already made. The check comes first, so a
+    // replay is answered from what is stored whatever the schedule looks like now.
+    if (input.clientEntryId) {
+      const first = await this.sameClientEntry(pid, courseId, input);
+      if (first) return { entry: intakeView(first), dose: this.doseFor(course, versions, first, now, pauses), replayed: true as const };
+    }
     let scheduledDate: string | null = null;
     let scheduledTime: string | null = null;
     let slotAt: Date | null = null;
     if (input.scheduledDate !== undefined && input.scheduledTime !== undefined) {
-      const { real, at, timeZone } = this.slotInstant(versions, input.scheduledDate, input.scheduledTime);
+      const { real, at, timeZone } = this.slotInstant(versions, input.scheduledDate, input.scheduledTime, pauses);
       if (!real) throw invalid('scheduledTime', 'That is not a scheduled dose of this medicine');
       if (input.scheduledDate > localDate(now, timeZone)) throw invalid('scheduledDate', 'A dose of a later day cannot be recorded yet');
       scheduledDate = input.scheduledDate;
@@ -1001,18 +1029,44 @@ export class MedicineService {
             actualAt,
             occurredAt,
             skipReason: input.status === 'skipped' ? (input.skipReason ?? null) : null,
+            clientEntryId: input.clientEntryId ?? null,
           },
         });
         await recordMedicineAudit(tx, { userId, kind: 'INTAKE_RECORDED', resourceId: created.id });
         return created;
       });
-      return { entry: intakeView(entry), dose: this.doseFor(course, versions, entry, now) };
+      return { entry: intakeView(entry), dose: this.doseFor(course, versions, entry, now, pauses), replayed: false as const };
     } catch (err) {
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        // Two copies of the same action at once: the loser finds the winner's entry and answers with it.
+        if (input.clientEntryId) {
+          const first = await this.sameClientEntry(pid, courseId, input);
+          if (first) return { entry: intakeView(first), dose: this.doseFor(course, versions, first, now, pauses), replayed: true as const };
+        }
         throw conflict('INTAKE_EXISTS', 'This dose already has a record. Edit it instead');
       }
       throw err;
     }
+  }
+
+  /**
+   * D14: the entry this `clientEntryId` already made, or null when the id is new. The same id with a different body is
+   * 409 IDEMPOTENCY_KEY_REUSED: it is never quietly treated as the first action, and nothing is written.
+   * `actualAt` is the tap time, so it is compared as sent (a time past the 2-minute future rule was kept at the server's now).
+   */
+  private async sameClientEntry(pid: string, courseId: string, input: IntakeInput): Promise<IntakeEntry | null> {
+    const first = await this.prisma.intakeEntry.findFirst({ where: { patientProfileId: pid, clientEntryId: input.clientEntryId! } });
+    if (!first) return null;
+    const sameTime = input.actualAt === undefined || (first.actualAt !== null && (first.actualAt.getTime() === input.actualAt.getTime() || (input.actualAt.getTime() > first.actualAt.getTime() && input.actualAt.getTime() - first.actualAt.getTime() <= FUTURE_SKEW_MS && Math.abs(first.createdAt.getTime() - first.actualAt.getTime()) < 5_000)));
+    const same =
+      first.courseId === courseId &&
+      first.status === input.status &&
+      (first.scheduledDate ? dateToIso(first.scheduledDate) : undefined) === input.scheduledDate &&
+      (first.scheduledTime ?? undefined) === input.scheduledTime &&
+      (first.skipReason ?? undefined) === input.skipReason &&
+      sameTime;
+    if (!same) throw conflict('IDEMPOTENCY_KEY_REUSED', 'That clientEntryId was used for a different dose action');
+    return first;
   }
 
   async updateIntake(userId: string, pid: string, id: string, patch: IntakePatch) {
@@ -1021,6 +1075,7 @@ export class MedicineService {
     if (!old) throw notFound('Record');
     const course = await this.loadCourse(pid, old.courseId);
     const versions = course.schedules.map(toFacts);
+    const pauses = await this.pausesFor(pid);
     const status = patch.status ?? (old.status as 'taken' | 'skipped' | 'missed');
     if (old.precision !== 'exact') {
       // A recorded dose with an approximate or unknown time stays so. Only an explicit exact time changes that: no time is invented.
@@ -1039,7 +1094,7 @@ export class MedicineService {
       return { entry: intakeView(entry), dose: null };
     }
     const date = old.scheduledDate ? dateToIso(old.scheduledDate) : null;
-    const slot = date && old.scheduledTime ? this.slotInstant(versions, date, old.scheduledTime) : null;
+    const slot = date && old.scheduledTime ? this.slotInstant(versions, date, old.scheduledTime, pauses) : null;
     if (status !== 'taken' && !slot) throw invalid('status', 'A dose with no scheduled time can only be taken');
     if (status !== 'taken' && patch.actualAt !== undefined) throw invalid('actualAt', 'A time is only for a taken dose');
     if (status !== 'skipped' && patch.skipReason) throw invalid('skipReason', 'A reason is only for a skipped dose');
@@ -1060,7 +1115,7 @@ export class MedicineService {
       await recordMedicineAudit(tx, { userId, kind: 'INTAKE_EDITED', resourceId: id });
       return updated;
     });
-    return { entry: intakeView(entry), dose: this.doseFor(course, versions, entry, now) };
+    return { entry: intakeView(entry), dose: this.doseFor(course, versions, entry, now, pauses) };
   }
 
   /** Undo: the entry is deleted, so the dose goes back to its time-based word with no trace of Taken (D9). */
@@ -1078,21 +1133,21 @@ export class MedicineService {
         await recordMedicineAudit(tx, { userId, kind: 'COURSE_DELETED', resourceId: course.id });
       }
     });
-    const dose = old.scheduledDate && old.scheduledTime ? this.doseAt(course, course.schedules.map(toFacts), dateToIso(old.scheduledDate), old.scheduledTime, undefined, now) : null;
+    const dose = old.scheduledDate && old.scheduledTime ? this.doseAt(course, course.schedules.map(toFacts), dateToIso(old.scheduledDate), old.scheduledTime, undefined, now, await this.pausesFor(pid)) : null;
     return { dose };
   }
 
   /** The dose a scheduled date and time name, as it stands now. Null when it is no longer a real dose of the schedule. */
-  private doseAt(course: CourseWithVersions, versions: VersionFacts[], date: string, time: string, entry: IntakeEntry | undefined, now: Date): DoseView | null {
+  private doseAt(course: CourseWithVersions, versions: VersionFacts[], date: string, time: string, entry: IntakeEntry | undefined, now: Date, pauses: readonly PauseSpan[]): DoseView | null {
     const tz = latestVersion(versions)?.timeZone ?? DEFAULT_TIME_ZONE;
-    const slots = slotsBetween(versions, addDays(date, -1), addDays(date, 2));
+    const slots = slotsBetween(versions, addDays(date, -1), addDays(date, 2), pauses);
     const i = slots.findIndex((s) => s.date === date && s.time === time);
     if (i < 0) return null;
     return buildDose(course, slots[i]!, slots[i + 1], entry, now, tz);
   }
 
-  private doseFor(course: CourseWithVersions, versions: VersionFacts[], entry: IntakeEntry, now: Date): DoseView | null {
-    return entry.scheduledDate && entry.scheduledTime ? this.doseAt(course, versions, dateToIso(entry.scheduledDate), entry.scheduledTime, entry, now) : null;
+  private doseFor(course: CourseWithVersions, versions: VersionFacts[], entry: IntakeEntry, now: Date, pauses: readonly PauseSpan[]): DoseView | null {
+    return entry.scheduledDate && entry.scheduledTime ? this.doseAt(course, versions, dateToIso(entry.scheduledDate), entry.scheduledTime, entry, now, pauses) : null;
   }
 }
 

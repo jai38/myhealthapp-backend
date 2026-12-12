@@ -7,6 +7,7 @@ import { addDays, daysBetween, isoWeekday, localDate, localTime, zonedToInstant 
  * Rules carried here:
  *  - Taken, Skipped and Missed come only from an intake entry (rules 14, 15).
  *  - A past dose with no entry is "Not confirmed": never Taken, never presumed Missed (rule 15).
+ *  - A paused account (Phase 10 D5) makes no doses for its stretch: nothing in it is Upcoming, Due, Not confirmed or Missed.
  *  - Paused, stopped, completed and as-needed courses, and courses with no schedule, produce no doses.
  */
 
@@ -67,10 +68,21 @@ export interface EntryFacts {
   skipReason: string | null;
 }
 
+/** A stretch the account was deactivated or waiting for deletion (Phase 10 D5). `end` is null while it is still open. */
+export interface PauseSpan {
+  start: Date;
+  end: Date | null;
+}
+
+/** True when the instant falls inside a pause: from its start up to, not including, its end. */
+export function inPause(at: Date, pauses: readonly PauseSpan[]): boolean {
+  return pauses.some((p) => at >= p.start && (p.end === null || at < p.end));
+}
+
 export const slotKey = (date: string, time: string): string => `${date}|${time}`;
 
 /** Every scheduled dose whose schedule date is in [fromDate, toDate], in time order. */
-export function slotsBetween(versions: readonly VersionFacts[], fromDate: string, toDate: string): Slot[] {
+export function slotsBetween(versions: readonly VersionFacts[], fromDate: string, toDate: string, pauses: readonly PauseSpan[] = []): Slot[] {
   const ordered = [...versions].sort((a, b) => a.version - b.version);
   const out: Slot[] = [];
   ordered.forEach((v, i) => {
@@ -87,6 +99,8 @@ export function slotsBetween(versions: readonly VersionFacts[], fromDate: string
         if (v.effectiveUntil && at >= v.effectiveUntil) continue;
         // A later version takes over from its own start; earlier doses keep the times they had.
         if (next?.effectiveFrom && at >= next.effectiveFrom) continue;
+        // Phase 10 D5 (rules 14 and 15): a pause makes no dose, so nothing in it can be Upcoming, Not confirmed or Missed.
+        if (inPause(at, pauses)) continue;
         out.push({ date, time, at, versionId: v.id, amount: v.timeAmounts?.[time] ?? null });
       }
     }
@@ -124,7 +138,7 @@ export function doseStatus(slot: Slot, nextSlot: Slot | undefined, entry: EntryF
 }
 
 /** The first dose after `now`, looking up to a year ahead. Null for as-needed courses and ended schedules. */
-export function nextDoseAfter(versions: readonly VersionFacts[], now: Date): Slot | null {
+export function nextDoseAfter(versions: readonly VersionFacts[], now: Date, pauses: readonly PauseSpan[] = []): Slot | null {
   const v = latestVersion(versions);
   if (!v || v.asNeeded) return null;
   const from = addDays(localDate(now, v.timeZone), -1);
@@ -133,7 +147,7 @@ export function nextDoseAfter(versions: readonly VersionFacts[], now: Date): Slo
   // Walk in short windows so a long course does not build a long list.
   for (let start = from; start <= last; start = addDays(start, 30)) {
     const end = addDays(start, 29) < last ? addDays(start, 29) : last;
-    const hit = slotsBetween(versions, start, end).find((s) => s.at > now);
+    const hit = slotsBetween(versions, start, end, pauses).find((s) => s.at > now);
     if (hit) return hit;
   }
   return null;

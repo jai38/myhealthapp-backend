@@ -1,6 +1,7 @@
 import type { PrismaClient } from '@prisma/client';
 import { Prisma } from '@prisma/client';
 import { runTransaction } from '../persistence/database.js';
+import { assertFresh, type IfMatch } from '../../middleware/if-match.js';
 import { recordAudit } from './audit.js';
 import type { StorageProvider } from '../storage/storage-provider.js';
 import { isDocumentType, type DocumentType } from '../ai-extraction/document-types.js';
@@ -266,8 +267,11 @@ export class RecordService {
     return row ? { ok: true, value: toDetail(row) } : NOT_FOUND;
   }
 
-  async rename(userId: string, patientProfileId: string, id: string, title: string): Promise<RecordResult<RecordDetail>> {
+  async rename(userId: string, patientProfileId: string, id: string, title: string, ifMatch?: IfMatch): Promise<RecordResult<RecordDetail>> {
     return runTransaction(this.prisma, async (tx) => {
+      // D15: a stale If-Match writes nothing. Another patient's id has no row of ours to lock, and stays a 404 below.
+      const own = ifMatch ? await tx.healthRecord.findFirst({ where: { id, patientProfileId, deletedAt: null }, select: { id: true } }) : null;
+      if (own) await assertFresh(tx, 'health_records', id, ifMatch);
       const changed = await tx.healthRecord.updateMany({ where: { id, patientProfileId, deletedAt: null }, data: { title } });
       if (changed.count !== 1) return NOT_FOUND;
       await recordAudit(tx, { userId, kind: 'RENAMED', resourceId: id });

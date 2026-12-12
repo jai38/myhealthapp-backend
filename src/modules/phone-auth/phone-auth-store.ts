@@ -1,3 +1,4 @@
+import type { IfMatch } from '../../middleware/if-match.js';
 export type OtpDelivery = 'PENDING' | 'SENT' | 'DELIVERED' | 'WHATSAPP_UNAVAILABLE' | 'FAILED';
 export type ConsentKind = 'TERMS' | 'HEALTH_DATA' | 'AI_READING';
 export type ConsentAction = 'GRANTED' | 'WITHDRAWN';
@@ -138,6 +139,8 @@ export interface ProfileView {
   genderSelfDescription: string | null;
   contactEmail: string | null;
   profileCompletedAt: Date | null;
+  /** Phase 10 D15: when the details last changed. */
+  updatedAt: Date;
 }
 
 export type CountKey = { phoneHmac: string } | { installIdHmac: string } | { ipHmac: string } | 'all';
@@ -240,7 +243,8 @@ export interface PhoneAuthStore {
   getProfile(userId: string): Promise<ProfileView | null>;
   updateProfile(userId: string, update: ProfileUpdate): Promise<void>;
   /** Phase 10 D7: an edit with no consent side effect and no change to when the profile was completed. */
-  patchProfile(userId: string, patch: ProfilePatch): Promise<void>;
+  /** With `ifMatch` (D15) the row is locked and compared in the same transaction; a stale one writes nothing and throws ChangedElsewhere. */
+  patchProfile(userId: string, patch: ProfilePatch, ifMatch?: IfMatch): Promise<void>;
   /** The support reference (D7), made on first read for accounts that have none. */
   ensureSupportReference(userId: string): Promise<string>;
   /** A device of this account with this install id that was signed out at or after `since` (the lifecycle change itself). */

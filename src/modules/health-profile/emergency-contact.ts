@@ -2,6 +2,7 @@ import type { PrismaClient } from '@prisma/client';
 import { runTransaction } from '../persistence/database.js';
 import { parseAnyPhone } from '../phone-auth/phone.js';
 import { recordAudit } from './audit.js';
+import { assertFresh, type IfMatch } from '../../middleware/if-match.js';
 
 /**
  * Plan v2 D4 and PR-01: one emergency contact with a name, a relationship and a phone number (E.164).
@@ -21,7 +22,7 @@ export interface EmergencyContactRow {
 export interface EmergencyContactStore {
   get(patientProfileId: string): Promise<EmergencyContactRow | null>;
   /** Replaces the whole contact; the audit code says created or updated. */
-  put(patientProfileId: string, value: { name: string | null; relationship: string | null; phoneE164: string | null }, userId: string): Promise<EmergencyContactRow>;
+  put(patientProfileId: string, value: { name: string | null; relationship: string | null; phoneE164: string | null }, userId: string, ifMatch?: IfMatch): Promise<EmergencyContactRow>;
   /** False when there was nothing to delete. */
   delete(patientProfileId: string, userId: string): Promise<boolean>;
 }
@@ -33,8 +34,10 @@ export class PrismaEmergencyContactStore implements EmergencyContactStore {
     return (await this.prisma.emergencyContact.findUnique({ where: { patientProfileId } })) as EmergencyContactRow | null;
   }
 
-  async put(patientProfileId: string, value: { name: string | null; relationship: string | null; phoneE164: string | null }, userId: string): Promise<EmergencyContactRow> {
+  async put(patientProfileId: string, value: { name: string | null; relationship: string | null; phoneE164: string | null }, userId: string, ifMatch?: IfMatch): Promise<EmergencyContactRow> {
     return runTransaction(this.prisma, async (tx) => {
+      // Phase 10 D15: a stale If-Match writes nothing, and a contact removed elsewhere is not brought back by an old screen.
+      await assertFresh(tx, 'emergency_contacts', patientProfileId, ifMatch);
       const existing = await tx.emergencyContact.findUnique({ where: { patientProfileId }, select: { patientProfileId: true } });
       const row = await tx.emergencyContact.upsert({ where: { patientProfileId }, create: { patientProfileId, ...value }, update: value });
       await recordAudit(tx, { userId, kind: existing ? 'EMERGENCY_CONTACT_UPDATED' : 'EMERGENCY_CONTACT_CREATED', resourceId: patientProfileId });
@@ -71,7 +74,7 @@ export class EmergencyContactService {
   }
 
   /** PUT replaces the contact: a part left out is stored as missing. */
-  async save(userId: string, patientProfileId: string, body: EmergencyContactBody): Promise<EmergencyContactResult> {
+  async save(userId: string, patientProfileId: string, body: EmergencyContactBody, ifMatch?: IfMatch): Promise<EmergencyContactResult> {
     const fail = (path: string, message: string): EmergencyContactResult => ({ ok: false, status: 400, code: 'VALIDATION_ERROR', message: 'Invalid emergency contact', fields: [{ path, message }] });
     let phoneE164: string | null = null;
     if (body.phone !== undefined && body.phone !== null) {
@@ -83,7 +86,7 @@ export class EmergencyContactService {
     if (value.name === null && value.relationship === null && value.phoneE164 === null) {
       return fail('name', 'Add at least a name, a relationship or a phone number, or remove the contact');
     }
-    return { ok: true, value: emergencyContactView(await this.store.put(patientProfileId, value, userId)) };
+    return { ok: true, value: emergencyContactView(await this.store.put(patientProfileId, value, userId, ifMatch)) };
   }
 
   async remove(userId: string, patientProfileId: string): Promise<boolean> {

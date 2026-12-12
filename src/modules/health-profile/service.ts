@@ -9,6 +9,7 @@ import {
   type WeightUnit,
 } from './units.js';
 import { foldWords, mostSevere } from './allergy-matcher.js';
+import { checkIfMatch, type IfMatch } from '../../middleware/if-match.js';
 import type { WeightPort } from '../measurements/weights.js';
 import type {
   AllergyCertaintyCode,
@@ -83,6 +84,8 @@ export class HealthProfileService {
     ]);
     const p = profile ?? { heightCm: null, heightUnit: null, weightKg: null, weightUnit: null, bloodGroup: null, allergyStatus: null };
     return {
+      /** Phase 10 D15: when the profile last changed, to send back as If-Match. Null until the first save. */
+      updatedAt: 'updatedAt' in p && p.updatedAt ? p.updatedAt.toISOString() : null,
       heightCm: p.heightCm ? p.heightCm.toNumber() : null,
       heightUnit: p.heightUnit,
       heightValue: p.heightCm && p.heightUnit ? fromCentimetres(p.heightCm, p.heightUnit) : null,
@@ -104,12 +107,14 @@ export class HealthProfileService {
     };
   }
 
-  async update(userId: string, patientProfileId: string, patch: ProfilePatch): Promise<Result<Awaited<ReturnType<HealthProfileService['view']>>>> {
+  async update(userId: string, patientProfileId: string, patch: ProfilePatch, ifMatch?: IfMatch): Promise<Result<Awaited<ReturnType<HealthProfileService['view']>>>> {
     const fields: FieldError[] = [];
     const next: Partial<HealthProfileRow> = {};
     const changes: ProfileChangeInput[] = [];
     let weightReading: { value: string; unit: WeightUnit } | null = null;
     const before = await this.store.getProfile(patientProfileId);
+    // D15: a request that would change nothing still answers 409 when the person's view is stale; a write is checked again under a lock.
+    checkIfMatch(ifMatch, before?.updatedAt ?? null);
 
     if (patch.height !== undefined) {
       if (patch.height === null) Object.assign(next, { heightCm: null, heightUnit: null });
@@ -148,6 +153,7 @@ export class HealthProfileService {
       const reading = weightReading;
       await this.store.upsertProfile(patientProfileId, next, { userId, kind: 'PROFILE_UPDATED' }, {
         changes,
+        ifMatch,
         inTx: reading
           ? async (tx) => {
               await this.weights.createInTx(tx, { userId, patientProfileId, value: reading.value, unit: reading.unit, takenAt: new Date() });
@@ -184,7 +190,7 @@ export class HealthProfileService {
     return { ok: true, value: allergyView(row), created: true };
   }
 
-  async editAllergy(userId: string, patientProfileId: string, id: string, input: AllergyBody): Promise<Result<ReturnType<typeof allergyView>>> {
+  async editAllergy(userId: string, patientProfileId: string, id: string, input: AllergyBody, ifMatch?: IfMatch): Promise<Result<ReturnType<typeof allergyView>>> {
     const checked = checkAllergy(input, false);
     if (!checked.ok) return checked;
     if (input.sourceRecordId !== undefined) return { ok: false, status: 400, code: 'VALIDATION_ERROR', message: 'Invalid allergy', fields: [{ path: 'sourceRecordId', message: 'The source cannot be changed' }] };
@@ -193,7 +199,7 @@ export class HealthProfileService {
       const same = findSameName((await this.store.listActiveAllergies(patientProfileId)).filter((a) => a.id !== id), checked.value.allergenAsTyped, checked.value.matchedName ?? null);
       if (same) return alreadyListed(same);
     }
-    const row = await this.store.updateAllergy(patientProfileId, id, checked.value, userId, true);
+    const row = await this.store.updateAllergy(patientProfileId, id, checked.value, userId, true, ifMatch);
     if (!row) return { ok: false, status: 404, code: 'NOT_FOUND', message: 'Allergy not found' };
     return { ok: true, value: allergyView(row) };
   }

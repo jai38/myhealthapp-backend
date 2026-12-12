@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import { runTransaction } from '../persistence/database.js';
+import { assertFresh, type IfMatch } from '../../middleware/if-match.js';
 import { DOCUMENT_TYPES, allFieldKeys, groupDef, isPersonField, kindDef, typeDef, type DocumentType } from '../ai-extraction/document-types.js';
 import { recordAudit, type RecordAuditKind } from './audit.js';
 import { ReadingService, syncRecord } from './reading-service.js';
@@ -258,21 +259,28 @@ export class ReviewService {
   // ------------------------------------------------------------------------------------------------ items
 
   /** Runs an item change on the current reading of a confirmed-type record. */
-  private async inReview<T>(
+  private async inReview<T extends object>(
     pid: string,
     recordId: string,
     fn: (ctx: { tx: Tx; record: NonNullable<Awaited<ReturnType<ReviewService['record']>>>; type: DocumentType; reading: ReadingRow }) => Promise<Out<T>>,
-    opts: { allowWhileReading?: boolean } = {},
-  ): Promise<Out<T>> {
+    opts: { allowWhileReading?: boolean; ifMatch?: IfMatch } = {},
+  ): Promise<Out<T & { recordUpdatedAt: string }>> {
     return runTransaction(this.prisma, async (tx) => {
       const record = await this.record(tx, pid, recordId);
       if (!record) return NOT_FOUND;
+      // D15: any change to an item moves the record's updatedAt. The record is locked and compared with the person's If-Match
+      // before anything is written, so a stale header writes nothing.
+      await assertFresh(tx, 'health_records', recordId, opts.ifMatch);
       const reading = await this.current(tx, recordId);
       if (!reading) return NOT_FOUND;
       const type = typeOrNull(record.documentType);
       if (!type) return fail(409, 'TYPE_NOT_CONFIRMED', 'Confirm the document type first');
       if (!opts.allowWhileReading && (reading.status === 'queued' || reading.status === 'reading')) return fail(409, 'READING_IN_PROGRESS', 'Reading is still running');
-      return fn({ tx, record, type, reading });
+      const out = await fn({ tx, record, type, reading });
+      if (!out.ok) return out;
+      // The record's updatedAt as it is now, so the screen can send it back as the next If-Match.
+      const now = await tx.healthRecord.findUniqueOrThrow({ where: { id: recordId }, select: { updatedAt: true } });
+      return { ok: true as const, value: { ...out.value, recordUpdatedAt: now.updatedAt.toISOString() } };
     });
   }
 
@@ -321,7 +329,7 @@ export class ReviewService {
     return changed;
   }
 
-  async editItem(userId: string, pid: string, recordId: string, itemId: string, edits: Record<string, FieldEdit>) {
+  async editItem(userId: string, pid: string, recordId: string, itemId: string, edits: Record<string, FieldEdit>, ifMatch?: IfMatch) {
     return this.inReview(pid, recordId, async ({ tx, type, reading }) => {
       const item = this.itemOf(reading, itemId);
       if (!item) return ITEM_NOT_FOUND;
@@ -338,10 +346,10 @@ export class ReviewService {
       }
       const fresh = await this.finish(tx, userId, recordId, 'ITEM_EDITED', itemId);
       return this.reply(type, fresh, itemId);
-    });
+    }, { ifMatch });
   }
 
-  async confirmItem(userId: string, pid: string, recordId: string, itemId: string, edits: Record<string, FieldEdit> | undefined) {
+  async confirmItem(userId: string, pid: string, recordId: string, itemId: string, edits: Record<string, FieldEdit> | undefined, ifMatch?: IfMatch) {
     return this.inReview(pid, recordId, async ({ tx, type, reading }) => {
       const item = this.itemOf(reading, itemId);
       if (!item) return ITEM_NOT_FOUND;
@@ -361,10 +369,10 @@ export class ReviewService {
       await tx.recordReadingItem.update({ where: { id: item.id }, data: { state, checkedAt: new Date() } });
       const fresh = await this.finish(tx, userId, recordId, 'ITEM_CONFIRMED', itemId);
       return this.reply(type, fresh, itemId);
-    });
+    }, { ifMatch });
   }
 
-  async markUnable(userId: string, pid: string, recordId: string, itemId: string, fieldKeys: string[] | undefined) {
+  async markUnable(userId: string, pid: string, recordId: string, itemId: string, fieldKeys: string[] | undefined, ifMatch?: IfMatch) {
     return this.inReview(pid, recordId, async ({ tx, type, reading }) => {
       const item = this.itemOf(reading, itemId);
       if (!item) return ITEM_NOT_FOUND;
@@ -382,20 +390,20 @@ export class ReviewService {
       await tx.recordReadingItem.update({ where: { id: item.id }, data: { state: 'unable_to_verify', checkedAt: null } });
       const fresh = await this.finish(tx, userId, recordId, 'ITEM_UNABLE', itemId);
       return this.reply(type, fresh, itemId);
-    });
+    }, { ifMatch });
   }
 
-  async removeItem(userId: string, pid: string, recordId: string, itemId: string) {
+  async removeItem(userId: string, pid: string, recordId: string, itemId: string, ifMatch?: IfMatch) {
     return this.inReview(pid, recordId, async ({ tx, type, reading }) => {
       const item = this.itemOf(reading, itemId);
       if (!item) return ITEM_NOT_FOUND;
       await tx.recordReadingItem.update({ where: { id: item.id }, data: { state: 'removed', checkedAt: null } });
       const fresh = await this.finish(tx, userId, recordId, 'ITEM_REMOVED', itemId);
       return this.reply(type, fresh, itemId);
-    });
+    }, { ifMatch });
   }
 
-  async restoreItem(userId: string, pid: string, recordId: string, itemId: string) {
+  async restoreItem(userId: string, pid: string, recordId: string, itemId: string, ifMatch?: IfMatch) {
     return this.inReview(pid, recordId, async ({ tx, type, reading }) => {
       const item = this.itemOf(reading, itemId);
       if (!item) return ITEM_NOT_FOUND;
@@ -403,7 +411,7 @@ export class ReviewService {
       await tx.recordReadingItem.update({ where: { id: item.id }, data: { state: item.origin === 'you' ? 'added_by_you' : 'needs_check' } });
       const fresh = await this.finish(tx, userId, recordId, 'ITEM_RESTORED', itemId);
       return this.reply(type, fresh, itemId);
-    });
+    }, { ifMatch });
   }
 
   async addItem(
@@ -411,6 +419,7 @@ export class ReviewService {
     pid: string,
     recordId: string,
     input: { group: string; kind: string; fields: Record<string, string>; sourcePage?: number; section?: string },
+    ifMatch?: IfMatch,
   ) {
     return this.inReview(pid, recordId, async ({ tx, type, reading }) => {
       const gd = groupDef(type, input.group);
@@ -468,10 +477,10 @@ export class ReviewService {
       }
       const fresh = await this.finish(tx, userId, recordId, 'ITEM_ADDED', id);
       return this.reply(type, fresh, id);
-    });
+    }, { ifMatch });
   }
 
-  async confirmGroup(userId: string, pid: string, recordId: string, group: string, decision: 'none' | 'unable' | undefined, kind?: string) {
+  async confirmGroup(userId: string, pid: string, recordId: string, group: string, decision: 'none' | 'unable' | undefined, kind?: string, ifMatch?: IfMatch) {
     return this.inReview<Record<string, unknown>>(pid, recordId, async ({ tx, type, reading }) => {
       const gd = groupDef(type, group);
       if (!gd) return fail(400, 'INVALID_GROUP', 'Not a group of this document type');
@@ -522,7 +531,7 @@ export class ReviewService {
       }
       const fresh = await this.finish(tx, userId, recordId, 'GROUP_CONFIRMED', recordId);
       return { ok: true as const, value: { confirmedItemIds: confirmed, skippedItemIds: skipped, reading: this.summaryOf(type, fresh) } };
-    });
+    }, { ifMatch });
   }
 
   // --------------------------------------------------------------------------------------------- save

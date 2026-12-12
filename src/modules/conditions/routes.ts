@@ -2,6 +2,7 @@ import { Router, type NextFunction, type Request, type RequestHandler, type Resp
 import { z } from 'zod';
 import { fieldErrors } from '../../middleware/validation.js';
 import { requireUuidParams } from '../../middleware/ids.js';
+import { readIfMatch } from '../../middleware/if-match.js';
 import type { PrismaClient } from '@prisma/client';
 import { ConditionError, type ConditionService } from './service.js';
 import { recordsSummary } from './summary.js';
@@ -128,7 +129,7 @@ export function createConditionRouter(service: ConditionService): Router {
     const p = PatchSchema.safeParse(req.body);
     if (!p.success) return invalid(res, p.error);
     const { userId, pid } = who(req);
-    res.status(200).json({ data: await service.update(userId, pid, String(req.params.id), p.data) });
+    res.status(200).json({ data: await service.update(userId, pid, String(req.params.id), p.data, readIfMatch(req)) });
   }));
 
   router.post('/:id/remove', handle(async (req, res) => {

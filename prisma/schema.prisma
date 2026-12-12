@@ -534,12 +534,15 @@ model IntakeEntry {
   approxLabel      String?   @map("approx_label")
   rangeFrom        DateTime? @map("range_from") @db.Date
   rangeTo          DateTime? @map("range_to") @db.Date
+  /// Phase 10 D14: the phone's id for this action, so a dose action sent again is one entry. Null for entries made without one.
+  clientEntryId    String?   @map("client_entry_id") @db.Uuid
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @updatedAt @map("updated_at")
 
   course         Course         @relation(fields: [courseId], references: [id], onDelete: Cascade)
   patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
 
+  @@unique([patientProfileId, clientEntryId])
   @@index([courseId, occurredAt])
   @@index([patientProfileId, scheduledDate])
   @@map("intake_entries")

@@ -11,6 +11,7 @@ import { effectiveStatus, latestVersion, type CourseStatus } from '../medicines/
 import { scheduleView, toFacts } from '../medicines/service.js';
 import { localDate } from '../medicines/time.js';
 import { recordEmergencyCardAudit } from './audit.js';
+import { assertFresh, type IfMatch } from '../../middleware/if-match.js';
 
 /**
  * The emergency card (Plan v2 Phase 9 T4, EM-01 v1.3, D14), assembled on the server from confirmed data only (D1):
@@ -70,6 +71,7 @@ interface SettingsRow {
   hiddenImplantIds: string[];
   reviewedAt: Date | null;
   reviewedFingerprint: string | null;
+  updatedAt: Date;
 }
 
 export type IdentityPort = (userId: string, patientProfileId: string) => Promise<IdentityFacts>;
@@ -92,7 +94,7 @@ export class EmergencyCardService {
   }
 
   /** The keys sent replace what was stored; keys left out stay as they are. An id that is not the patient's is a 404. */
-  async updateSettings(userId: string, pid: string, patch: SettingsPatch) {
+  async updateSettings(userId: string, pid: string, patch: SettingsPatch, ifMatch?: IfMatch) {
     const ids = {
       hiddenCourseIds: this.cleanIds(patch.hiddenCourseIds),
       hiddenConditionIds: this.cleanIds(patch.hiddenConditionIds),
@@ -115,7 +117,9 @@ export class EmergencyCardService {
       ...(ids.hiddenImplantIds ? { hiddenImplantIds: ids.hiddenImplantIds } : {}),
     };
     await runTransaction(this.prisma, async (tx) => {
-      await tx.emergencyCardSettings.upsert({ where: { patientProfileId: pid }, create: { patientProfileId: pid, ...data }, update: data });
+      // Phase 10 D15: a stale If-Match writes nothing. `settingsUpdatedAt` on the card is the value to send.
+      await assertFresh(tx, 'emergency_card_settings', pid, ifMatch);
+      await tx.emergencyCardSettings.upsert({ where: { patientProfileId: pid }, create: { patientProfileId: pid, ...data }, update: { ...data, updatedAt: new Date() } });
       await recordEmergencyCardAudit(tx, { userId, kind: 'SETTINGS_UPDATED', resourceId: pid });
     });
     return this.assemble(userId, pid);
@@ -255,6 +259,8 @@ export class EmergencyCardService {
         return { needed: items.some((i) => !i.done), items };
       })(),
       settings,
+      /** Phase 10 D15: when the person's Edit Card choices last changed (null before the first save), to send as If-Match. Not part of the review fingerprint. */
+      settingsUpdatedAt: row ? row.updatedAt.toISOString() : null,
     };
     return { ...card, review: reviewOf(row, card, now) };
   }

@@ -1,5 +1,6 @@
 import { Prisma, type PrismaClient } from '@prisma/client';
 import { runTransaction } from '../persistence/database.js';
+import { assertFresh, type IfMatch } from '../../middleware/if-match.js';
 import { recordAudit, type AuditTarget } from './audit.js';
 import type { AllergyCategory } from './allergens.js';
 import type { HeightUnit, WeightUnit } from './units.js';
@@ -15,6 +16,8 @@ export interface HealthProfileRow {
   weightUnit: WeightUnit | null;
   bloodGroup: BloodGroup | null;
   allergyStatus: AllergyStatus | null;
+  /** Phase 10 D15: when the row last changed. Absent on a profile that was never saved. */
+  updatedAt?: Date;
 }
 
 /** D13: one change of height or blood group, written in the same transaction as the change. */
@@ -37,6 +40,8 @@ export interface ProfileWriteExtras {
   changes?: ProfileChangeInput[];
   /** Runs inside the same transaction, after the profile row is written (the weight reading, D12). */
   inTx?: (tx: Prisma.TransactionClient) => Promise<void>;
+  /** Phase 10 D15: the person's If-Match. The row is locked and compared in the same transaction; a stale one writes nothing. */
+  ifMatch?: IfMatch;
 }
 
 export type AllergyKindCode = 'ALLERGY' | 'SIDE_EFFECT' | 'NOT_SURE';
@@ -100,7 +105,7 @@ export interface HealthProfileStore {
   /** Saving an allergy also answers the question: the status becomes HAS_ALLERGIES, in the same transaction as the audit row. */
   createAllergy(patientProfileId: string, input: AllergyInput, userId: string): Promise<AllergyRow>;
   /** Null when the allergy isn't this patient's or is deleted. `edited` marks an entry that came from a document as edited by the person. */
-  updateAllergy(patientProfileId: string, id: string, patch: Partial<AllergyInput>, userId: string, edited?: boolean): Promise<AllergyRow | null>;
+  updateAllergy(patientProfileId: string, id: string, patch: Partial<AllergyInput>, userId: string, edited?: boolean, ifMatch?: IfMatch): Promise<AllergyRow | null>;
   /** Sets deletedAt; the row and its values stay as history. False when not this patient's or already deleted. */
   softDeleteAllergy(patientProfileId: string, id: string, now: Date, userId: string, reason?: AllergyRemovalReason | null): Promise<boolean>;
   /** Brings a removed entry back. Null when it is not this patient's removed entry. */
@@ -127,10 +132,12 @@ export class PrismaHealthProfileStore implements HealthProfileStore {
 
   async upsertProfile(patientProfileId: string, patch: Partial<HealthProfileRow>, audit?: Omit<AuditTarget, 'resourceId'>, extras?: ProfileWriteExtras): Promise<HealthProfileRow> {
     const p = await runTransaction(this.prisma, async (tx) => {
+      await assertFresh(tx, 'health_profiles', patientProfileId, extras?.ifMatch);
       const row = await tx.healthProfile.upsert({
         where: { patientProfileId },
         create: { patientProfileId, ...patch },
-        update: patch,
+        // A weight-only save has no profile field to change; the row still moves, so a second phone's If-Match goes stale.
+        update: { ...patch, updatedAt: new Date() },
       });
       if (audit) await recordAudit(tx, { ...audit, resourceId: patientProfileId });
       for (const c of extras?.changes ?? []) {
@@ -191,12 +198,13 @@ export class PrismaHealthProfileStore implements HealthProfileStore {
     });
   }
 
-  async updateAllergy(patientProfileId: string, id: string, patch: Partial<AllergyInput>, userId: string, edited = false): Promise<AllergyRow | null> {
+  async updateAllergy(patientProfileId: string, id: string, patch: Partial<AllergyInput>, userId: string, edited = false, ifMatch?: IfMatch): Promise<AllergyRow | null> {
     if (!UUID.test(id)) return null;
     const { reactions: _ignored, ...fields } = patch;
     return runTransaction(this.prisma, async (tx) => {
       const current = await tx.allergy.findFirst({ where: { id, patientProfileId, deletedAt: null }, select: { source: true } });
       if (!current) return null;
+      await assertFresh(tx, 'allergies', id, ifMatch);
       await tx.allergy.update({ where: { id }, data: { ...fields, ...(edited && current.source === 'DOCUMENT' ? { editedFromDocument: true } : {}) } });
       await recordAudit(tx, { userId, kind: 'ALLERGY_UPDATED', resourceId: id });
       return (await tx.allergy.findFirst({ where: { id, patientProfileId }, include: REACTIONS })) as unknown as AllergyRow | null;
@@ -286,8 +294,9 @@ export class PrismaHealthProfileStore implements HealthProfileStore {
 
 const REACTIONS = { reactions: { orderBy: { createdAt: 'desc' as const } } };
 
-function toProfile(p: { heightCm: Prisma.Decimal | null; heightUnit: string | null; weightKg: Prisma.Decimal | null; weightUnit: string | null; bloodGroup: string | null; allergyStatus: string | null }) {
+function toProfile(p: { heightCm: Prisma.Decimal | null; heightUnit: string | null; weightKg: Prisma.Decimal | null; weightUnit: string | null; bloodGroup: string | null; allergyStatus: string | null; updatedAt: Date }) {
   return {
+    updatedAt: p.updatedAt,
     heightCm: p.heightCm,
     heightUnit: p.heightUnit,
     weightKg: p.weightKg,
