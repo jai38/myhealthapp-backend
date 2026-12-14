@@ -62,6 +62,9 @@ export interface World {
   allergyReactions: Prisma.AllergyReactionCreateManyInput[];
   healthProfiles: Prisma.HealthProfileCreateManyInput[];
   emergencyCardSettings: Prisma.EmergencyCardSettingsCreateManyInput[];
+  /** Plan v2 Phase 10 T5: account states (see account-states.ts). */
+  accountPauses: Prisma.AccountPauseCreateManyInput[];
+  dataExports: Prisma.DataExportCreateManyInput[];
   files: Map<string, DocFile>;
   personas: PersonaSummary[];
   future: Record<string, FutureData>;
@@ -186,6 +189,7 @@ export class WorldBuilder {
     items: [], timeline: [], courses: [], schedules: [], intakes: [], audits: [], files: new Map(), personas: [], future: {},
     healthRecords: [], healthRecordPages: [], readings: [], readingItems: [], readingFields: [], courseEvents: [], conditions: [],
     conditionRecordLinks: [], measurements: [], allergies: [], allergyReactions: [], healthProfiles: [], emergencyCardSettings: [],
+    accountPauses: [], dataExports: [],
   };
 
   constructor(readonly rng: Rng, readonly opts: SeedOptions) {}

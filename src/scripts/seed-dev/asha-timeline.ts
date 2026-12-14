@@ -37,12 +37,12 @@ interface RecordSpec {
   restricted?: boolean;
 }
 
-const checked = (group: string, kind: string, fields: Record<string, string>): ItemSpec => ({ group, kind, state: 'confirmed', fields });
-const unchecked = (group: string, kind: string, fields: Record<string, string>): ItemSpec => ({ group, kind, state: 'needs_check', fields });
+export const checked = (group: string, kind: string, fields: Record<string, string>): ItemSpec => ({ group, kind, state: 'confirmed', fields });
+export const unchecked = (group: string, kind: string, fields: Record<string, string>): ItemSpec => ({ group, kind, state: 'needs_check', fields });
 const typed = (group: string, kind: string, fields: Record<string, string>): ItemSpec => ({ group, kind, state: 'added_by_you', fields });
 
 /** Adds one health record: its document, page, reading, items and fields, with verification and date from the server rules. */
-function addRecord(b: WorldBuilder, pid: string, uid: string, spec: RecordSpec): string {
+export function addRecord(b: WorldBuilder, pid: string, uid: string, spec: RecordSpec): string {
   const rng = b.rng;
   const w = b.world;
   const def = TYPE_DEFS[spec.type];
