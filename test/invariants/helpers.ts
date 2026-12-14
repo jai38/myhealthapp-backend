@@ -276,10 +276,11 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
 async function seedReadyExport(w: World, who: TestPatient): Promise<string> {
   const id = crypto.randomUUID();
   const key = exportKey(who.patientProfileId, id);
-  const now = new Date();
+  // An hour old, so a request made in a test is always the newest.
+  const now = new Date(Date.now() - 3_600_000);
   await sys(() =>
     getPrismaClient().dataExport.create({
-      data: { id, patientProfileId: who.patientProfileId, userId: who.userId, status: 'ready', storageKey: key, sizeBytes: BigInt(4), readyAt: now, expiresAt: new Date(now.getTime() + 7 * 86_400_000) },
+      data: { id, patientProfileId: who.patientProfileId, userId: who.userId, status: 'ready', requestedAt: now, startedAt: now, storageKey: key, sizeBytes: BigInt(4), readyAt: now, expiresAt: new Date(now.getTime() + 7 * 86_400_000) },
     }),
   );
   await (w.app.locals.exportStore as ExportStore).put(key, who.patientProfileId, Readable.from([Buffer.from('PK..')]));

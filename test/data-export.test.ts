@@ -177,6 +177,45 @@ describe('Phase 10 T3: data export', () => {
     expect(fourth.body.error.code).toBe('RATE_LIMITED');
   });
 
+  it('lets a redelivered message take over a build abandoned mid-way, and never a live one', async () => {
+    const q = new InMemoryMessageQueue();
+    const s = await build({ queue: q });
+    const r = await as(s, s.A.token).post('/account/exports', { includeGenetic: false });
+    const id = r.body.data.id as string;
+    // The process claimed it, then stopped: a building row with no file.
+    await sys(() => getPrismaClient().dataExport.update({ where: { id }, data: { status: 'building', startedAt: new Date(s.clock.now.getTime() - 60_000) } }));
+    await s.service.build(id);
+    expect((await sys(() => getPrismaClient().dataExport.findUniqueOrThrow({ where: { id } }))).status).toBe('building');
+    // Fifteen minutes on, SQS delivers the message again and the build completes.
+    s.clock.now = new Date(s.clock.now.getTime() + 15 * 60_000);
+    await s.service.build(id);
+    expect((await as(s, s.A.token).get('/account/exports/latest')).body.data.status).toBe('ready');
+  });
+
+  it('does not let an abandoned build or a lost request block the person for good', async () => {
+    const q = new InMemoryMessageQueue();
+    const s = await build({ queue: q });
+    const r = await as(s, s.A.token).post('/account/exports', { includeGenetic: false });
+    await sys(() => getPrismaClient().dataExport.update({ where: { id: r.body.data.id }, data: { status: 'building', startedAt: s.clock.now } }));
+    expect((await as(s, s.A.token).post('/account/exports', { includeGenetic: false })).status).toBe(409);
+    s.clock.now = new Date(s.clock.now.getTime() + 11 * 60_000);
+    expect((await as(s, s.A.token).post('/account/exports', { includeGenetic: false })).status).toBe(202);
+    expect((await sys(() => getPrismaClient().dataExport.findUniqueOrThrow({ where: { id: r.body.data.id } }))).status).toBe('failed');
+  });
+
+  it('marks the request failed when the queue refuses it, so asking again works', async () => {
+    const q = new InMemoryMessageQueue();
+    const s = await build({ queue: q });
+    const send = q.send.bind(q);
+    q.send = async () => {
+      throw new Error('queue unavailable');
+    };
+    expect((await as(s, s.A.token).post('/account/exports', { includeGenetic: false })).status).toBe(500);
+    expect((await as(s, s.A.token).get('/account/exports/latest')).body.data.status).toBe('failed');
+    q.send = send;
+    expect((await as(s, s.A.token).post('/account/exports', { includeGenetic: false })).status).toBe(202);
+  });
+
   it('rejects unknown body keys, patientProfileId included (rule 3)', async () => {
     const r = await as(c, c.A.token).post('/account/exports', { includeGenetic: false, patientProfileId: c.B.patientProfileId });
     expect(r.status).toBe(400);
