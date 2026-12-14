@@ -392,6 +392,8 @@ export const createApp = (options?: AppOptions): Express => {
       },
       expireExports: () => exportService.expireAllDue(),
       now: options?.now,
+      // The normalised value: prod when NODE_ENV=production and DEPLOYMENT_ENV is unset.
+      environment: env.DEPLOYMENT_ENV,
       log: isTest ? () => {} : undefined,
       emit: isTest ? () => {} : undefined,
     });

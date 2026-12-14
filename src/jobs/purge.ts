@@ -1,5 +1,5 @@
 import { PrismaClient } from '@prisma/client';
-import { validateProductionConfig } from '../config/env.js';
+import { env, validateProductionConfig } from '../config/env.js';
 import { getPrismaClient, getBasePrismaClient } from '../modules/persistence/database.js';
 import { runAsSystem } from '../modules/persistence/patient-context.js';
 import { S3StorageProvider } from '../modules/storage/storage-provider.js';
@@ -15,7 +15,8 @@ import { emfLine, runPurge } from '../modules/account/purge-runner.js';
  * when the job itself crashed.
  */
 const CONNECT_TIMEOUT_MS = 30_000;
-const environment = process.env.DEPLOYMENT_ENV ?? 'local';
+// The normalised value: prod when NODE_ENV=production and DEPLOYMENT_ENV is unset, so prod alarms see prod.
+const environment = env.DEPLOYMENT_ENV;
 
 async function canConnect(client: PrismaClient): Promise<boolean> {
   const timeout = new Promise<false>((resolve) => setTimeout(() => resolve(false), CONNECT_TIMEOUT_MS).unref());
