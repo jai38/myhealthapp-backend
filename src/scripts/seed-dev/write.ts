@@ -191,7 +191,8 @@ export async function writeWorld(prisma: PrismaClient, world: World, opts: Write
     ['health profiles', () => inChunks(world.healthProfiles, (data) => prisma.healthProfile.createMany({ data }))],
     ['emergency card settings', () => inChunks(world.emergencyCardSettings, (data) => prisma.emergencyCardSettings.createMany({ data }))],
     ['account pauses', () => inChunks(world.accountPauses, (data) => prisma.accountPause.createMany({ data }))],
-    ['data exports', () => inChunks(world.dataExports, (data) => prisma.dataExport.createMany({ data }))],
+    // A ready export needs its file: with --no-files there is none, so no export row is written either.
+    ['data exports', () => inChunks(opts.storage ? world.dataExports : [], (data) => prisma.dataExport.createMany({ data }))],
     ['timeline events', () => inChunks(world.timeline, (data) => prisma.timelineEvent.createMany({ data }))],
     ['audit events', () => inChunks(world.audits, (data) => prisma.auditEvent.createMany({ data }))],
   ];

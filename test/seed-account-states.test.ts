@@ -89,6 +89,9 @@ describe('dev seed account states (database)', () => {
     await sys(() => writeWorld(prisma, again, { passwordHash: 'x', storage: null, images: null, reset: true, log }));
     const users = await sys(() => prisma.user.count({ where: { email: { endsWith: `@${SEED_EMAIL_DOMAIN}` } } }));
     expect(users).toBe(again.users.length);
+    // --no-files: no file, so no ready export is advertised.
+    expect(await sys(() => prisma.dataExport.count())).toBe(0);
+    await sys(() => prisma.dataExport.createMany({ data: again.dataExports }));
 
     // The export file is the real ZIP the API would build, without the restricted genetic record.
     const store = new MemoryExportStore();
