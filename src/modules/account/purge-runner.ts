@@ -58,10 +58,11 @@ export async function runPurge(deps: PurgeRunDeps): Promise<PurgeRunResult> {
   let failures = 0;
   for (const { id } of due) {
     try {
-      // Re-checked inside purgeAccount's own reads: an account restored meanwhile is no longer PENDING_DELETION.
+      // purgeAccount claims the account atomically before deleting anything (see purge.ts), so a restore that lands
+      // during the run either wins outright or finds nothing.
       const still = await runAsSystem(() => deps.prisma.user.findFirst({ where: { id, accountState: 'PENDING_DELETION', purgeAfter: { lte: now } }, select: { id: true } }));
       if (!still) continue;
-      const out = await purgeAccount({ prisma: deps.prisma, purgeStorage: deps.purgeStorage }, id);
+      const out = await purgeAccount({ prisma: deps.prisma, purgeStorage: deps.purgeStorage, now: () => now }, id);
       if (out.purged) {
         purged += 1;
         log(`purge user ${id} purged`);

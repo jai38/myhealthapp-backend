@@ -127,6 +127,37 @@ describe('Phase 10 T4: purge job', () => {
     expect((await c.run()).purged).toBe(1);
   });
 
+  it('never purges an account restored during the run, and a restore after the claim finds nothing', async () => {
+    await uploadDocument(c, c.A);
+    await pending(c.A, new Date(Date.now() - 1000));
+    const prisma = getPrismaClient();
+    // The restore path's own update: it succeeds only while purge_after is still ahead of the time it read.
+    const restore = (at: Date) =>
+      sys(() => prisma.user.updateMany({ where: { id: c.A.userId, accountState: 'PENDING_DELETION', purgeAfter: { gt: at } }, data: { accountState: 'ACTIVE', purgeAfter: null } }));
+    const beforeDeadline = new Date(Date.now() - 60_000);
+    let restoredDuringPurge = -1;
+    const run = await runPurge({
+      prisma,
+      purgeStorage: async () => {
+        // A restore that read the clock before the deadline lands while the files are being deleted.
+        restoredDuringPurge = (await restore(beforeDeadline)).count;
+      },
+      expireExports: async () => 0,
+      environment: 'test',
+      log: () => {},
+      emit: () => {},
+    });
+    expect(restoredDuringPurge).toBe(0);
+    expect(run.purged).toBe(1);
+
+    // The other order: the restore commits first, so the purge leaves the account and its files alone.
+    await uploadDocument(c, c.B);
+    await pending(c.B, new Date(Date.now() - 1000));
+    await sys(() => prisma.user.update({ where: { id: c.B.userId }, data: { accountState: 'ACTIVE', purgeAfter: null } }));
+    expect((await c.run()).purged).toBe(0);
+    expect(keysOf(c, c.B.patientProfileId).docs.length).toBe(1);
+  });
+
   it('is a no-op the second time', async () => {
     await pending(c.A, new Date(Date.now() - DAY));
     expect((await c.run()).purged).toBe(1);

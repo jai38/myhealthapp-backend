@@ -22,6 +22,11 @@ import { exportKey, type ExportStore } from './export-store.js';
 export const EXPORT_DAILY_LIMIT = 3;
 export const EXPORT_KEEP_DAYS = 7;
 const DAY_MS = 86_400_000;
+/**
+ * A build that has said nothing for this long was abandoned (the process stopped mid-build). In sqs mode the message
+ * comes back after its 15-minute visibility timeout and may claim it again; a new request treats it as failed.
+ */
+export const EXPORT_STALE_BUILD_MS = 10 * 60_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export type ExportStatus = 'queued' | 'building' | 'ready' | 'failed' | 'expired';
@@ -117,6 +122,13 @@ export class ExportService {
     const row = await runTransaction(this.prisma, async (tx) => {
       // Serialise this patient's requests so the in-progress and daily checks hold under concurrent taps.
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'export:' + pid}))`;
+      // An abandoned build (stale building) or a request whose dispatch never happened (stale queued) must not block the
+      // person for good: it is marked failed and a new request goes ahead.
+      const stale = new Date(now.getTime() - EXPORT_STALE_BUILD_MS);
+      await tx.dataExport.updateMany({
+        where: { patientProfileId: pid, OR: [{ status: 'building', startedAt: { lt: stale } }, { status: 'queued', requestedAt: { lt: stale } }] },
+        data: { status: 'failed', failedAt: now },
+      });
       const running = await tx.dataExport.findFirst({ where: { patientProfileId: pid, status: { in: ['queued', 'building'] } }, select: { id: true } });
       if (running) throw new ExportError(409, 'EXPORT_IN_PROGRESS', 'An export is already being prepared');
       const today = await tx.dataExport.count({ where: { patientProfileId: pid, requestedAt: { gt: new Date(now.getTime() - DAY_MS) } } });
@@ -128,7 +140,14 @@ export class ExportService {
       return created;
     });
     this.log(`export ${row.id} queued`);
-    await this.dispatch(row.id);
+    try {
+      await this.dispatch(row.id);
+    } catch (err) {
+      // The queue refused the message: mark the request failed so asking again works, then report the error.
+      await runAsSystem(() => this.prisma.dataExport.updateMany({ where: { id: row.id, status: 'queued' }, data: { status: 'failed', failedAt: this.now() } })).catch(() => undefined);
+      this.log(`export ${row.id} failed code=DispatchFailed ms=0`);
+      throw err;
+    }
     return this.view(row);
   }
 
@@ -148,7 +167,7 @@ export class ExportService {
 
   async latest(pid: string): Promise<ExportView | null> {
     await this.expireDue(pid);
-    const row = await this.prisma.dataExport.findFirst({ where: { patientProfileId: pid }, orderBy: { requestedAt: 'desc' } });
+    const row = await this.prisma.dataExport.findFirst({ where: { patientProfileId: pid }, orderBy: [{ requestedAt: 'desc' }, { createdAt: 'desc' }] });
     return row ? this.view(row) : null;
   }
 
@@ -230,8 +249,15 @@ export class ExportService {
   async build(exportId: string): Promise<void> {
     const claimed = await runAsSystem(async () => {
       const row = await this.prisma.dataExport.findUnique({ where: { id: exportId } });
-      if (!row || row.status !== 'queued') return null;
-      const ok = await this.prisma.dataExport.updateMany({ where: { id: exportId, status: 'queued' }, data: { status: 'building', startedAt: this.now(), attempts: { increment: 1 } } });
+      if (!row) return null;
+      // A redelivered message may take over a build that was abandoned mid-way (the process stopped).
+      const stale = new Date(this.now().getTime() - EXPORT_STALE_BUILD_MS);
+      const claimable = row.status === 'queued' || (row.status === 'building' && row.startedAt !== null && row.startedAt < stale);
+      if (!claimable) return null;
+      const ok = await this.prisma.dataExport.updateMany({
+        where: { id: exportId, OR: [{ status: 'queued' }, { status: 'building', startedAt: { lt: stale } }] },
+        data: { status: 'building', startedAt: this.now(), attempts: { increment: 1 } },
+      });
       return ok.count === 1 ? row : null;
     });
     if (!claimed) return;
