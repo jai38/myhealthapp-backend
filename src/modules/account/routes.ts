@@ -3,9 +3,12 @@ import { z } from 'zod';
 import { fieldErrors } from '../../middleware/validation.js';
 import { sendAccountInactive } from '../../middleware/auth.js';
 import type { AccountLifecycle } from './lifecycle.js';
+import { ExportError, type ExportService } from './export/service.js';
 
 /** These calls take no body. Any key, `patientProfileId` included, is a 400 (rule 3). */
 const EmptyBodySchema = z.object({}).strict();
+/** D8: unknown keys, `patientProfileId` included, are a 400. */
+const ExportRequestSchema = z.object({ includeGenetic: z.boolean(), forDeletion: z.boolean().optional() }).strict();
 
 /**
  * Mounted at /account (Plan v2 Phase 10 D2, D3, D5). Identity is the token's; the calls carry no identifiers.
@@ -15,6 +18,7 @@ export function createAccountRouter(
   lifecycle: AccountLifecycle,
   authMiddleware: RequestHandler,
   patientGuard: RequestHandler[],
+  exports?: ExportService,
 ): Router {
   const router = Router();
 
@@ -68,6 +72,63 @@ export function createAccountRouter(
       next(err);
     }
   });
+
+  if (exports) {
+    const fail = (err: unknown, res: Response, next: NextFunction) => {
+      if (err instanceof ExportError) {
+        res.status(err.status).json({ error: { code: err.code, message: err.message } });
+        return;
+      }
+      next(err);
+    };
+
+    // D8: "About 180 MB · Wi-Fi recommended", and how many genetic records the switch would add.
+    router.get('/export/estimate', ...patientGuard, async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        res.status(200).json({ data: await exports.estimate(req.authContext!.patientProfileId) });
+      } catch (err) {
+        fail(err, res, next);
+      }
+    });
+
+    router.post('/exports', ...patientGuard, async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const parsed = ExportRequestSchema.safeParse(req.body ?? {});
+        if (!parsed.success) {
+          res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid request', fields: fieldErrors(parsed.error) } });
+          return;
+        }
+        const view = await exports.request(req.authContext!.userId, req.authContext!.patientProfileId, parsed.data);
+        res.status(202).json({ data: view });
+      } catch (err) {
+        fail(err, res, next);
+      }
+    });
+
+    router.get('/exports/latest', ...patientGuard, async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const view = await exports.latest(req.authContext!.patientProfileId);
+        if (!view) {
+          res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Not found' } });
+          return;
+        }
+        res.status(200).json({ data: view });
+      } catch (err) {
+        fail(err, res, next);
+      }
+    });
+
+    // A fresh link on every Save, signed for at most 900 seconds (rule 6). Never stored on the phone.
+    router.get('/exports/:id/download-url', ...patientGuard, async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const out = await exports.downloadUrl(req.authContext!.userId, req.authContext!.patientProfileId, String(req.params.id));
+        res.set('Cache-Control', 'no-store');
+        res.status(200).json({ data: out });
+      } catch (err) {
+        fail(err, res, next);
+      }
+    });
+  }
 
   return router;
 }

@@ -189,6 +189,7 @@ model User {
   updatedAt               DateTime     @updatedAt @map("updated_at")
 
   patientProfile         PatientProfile?
+  dataExports            DataExport[]
   confirmedPrescriptions Prescription[]          @relation("ConfirmedPrescriptions")
   refreshTokens          RefreshToken[]
   devices                Device[]
@@ -215,6 +216,36 @@ model AccountPause {
   @@map("account_pauses")
 }
 
+/// Plan v2 Phase 10 D8: one "Download my data" request. status: queued | building | ready | failed | expired.
+/// storageKey is exports/<patientProfileId>/<id> (D9, checked in the database too). The file expires 7 days after
+/// readyAt. forDeletion marks the file asked for on the way to deleting the account (D3).
+model DataExport {
+  id               String    @id @default(uuid()) @db.Uuid
+  patientProfileId String    @map("patient_profile_id") @db.Uuid
+  userId           String    @map("user_id") @db.Uuid
+  status           String    @default("queued")
+  includeGenetic   Boolean   @default(false) @map("include_genetic")
+  forDeletion      Boolean   @default(false) @map("for_deletion")
+  storageKey       String?   @map("storage_key")
+  sizeBytes        BigInt?   @map("size_bytes")
+  requestedAt      DateTime  @default(now()) @map("requested_at")
+  startedAt        DateTime? @map("started_at")
+  readyAt          DateTime? @map("ready_at")
+  expiresAt        DateTime? @map("expires_at")
+  failedAt         DateTime? @map("failed_at")
+  downloadedAt     DateTime? @map("downloaded_at")
+  attempts         Int       @default(0)
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  user           User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([patientProfileId, requestedAt])
+  @@index([status, expiresAt])
+  @@map("data_exports")
+}
+
 model PatientProfile {
   id                    String    @id @default(uuid()) @db.Uuid
   userId                String    @unique @map("user_id") @db.Uuid
@@ -233,6 +264,7 @@ model PatientProfile {
   user                User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
   access              PatientAccess[]
   accountPauses       AccountPause[]
+  dataExports         DataExport[]
   healthProfile       HealthProfile?
   allergies           Allergy[]
   implants            Implant[]

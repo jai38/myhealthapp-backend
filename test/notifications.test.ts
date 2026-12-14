@@ -406,6 +406,10 @@ describe('Phase 8 T1: notifications', () => {
     });
 
     it('Updates and Done items older than 90 days are dropped; unfinished Attention items stay', async () => {
+      // Items get createdAt from the database clock (real time), while this suite's clock is fixed at
+      // 2026-12-11. Without this line the 90-day cutoff moved past the real date and the test failed
+      // from 2026-12-12 10:00Z onward. Start the fake clock at real time so both agree.
+      c.clock.now = new Date();
       await createRecordItem(c);
       await post(c, c.a, '/notifications/read-all');
       const svc = new NotificationService(getPrismaClient(), { now: () => c.clock.now });

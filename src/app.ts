@@ -52,7 +52,7 @@ import {
 import { ReadingProvider, QueuedReadingProvider } from './modules/ai-extraction/provider.js';
 import { MockReadingProvider } from './modules/ai-extraction/mock-provider.js';
 import { ReadingDispatcher } from './modules/ai-extraction/messages.js';
-import { SqsMessageQueue } from './modules/ai-extraction/message-queue.js';
+import { SqsMessageQueue, type MessageQueue } from './modules/ai-extraction/message-queue.js';
 import { QueueReadingDispatcher } from './modules/ai-extraction/queue-dispatcher.js';
 import { GeminiReadingProvider, DEFAULT_GEMINI_MODEL } from './modules/ai-extraction/gemini-provider.js';
 import { DocumentService } from './modules/documents/document-service.js';
@@ -82,6 +82,8 @@ import {
 } from './modules/auth/auth-adapter.js';
 import { createAuthRouter } from './modules/auth/routes.js';
 import { createAccountRouter } from './modules/account/routes.js';
+import { ExportService } from './modules/account/export/service.js';
+import { MemoryExportStore, S3ExportStore, type ExportStore } from './modules/account/export/export-store.js';
 import { purgeAccount } from './modules/account/purge.js';
 import { getPrismaClient } from './modules/persistence/database.js';
 import { asSystem, runAsSystem } from './modules/persistence/patient-context.js';
@@ -132,6 +134,10 @@ export interface AppOptions {
   healthProfileStore?: HealthProfileStore;
   /** Phase 8 D9: the server push sender. Tests pass a fake; the default is off unless EXPO_ACCESS_TOKEN is set. */
   pushSender?: PushSender;
+  /** Phase 10 D8: where export ZIPs go. Tests pass a memory store; the default follows the storage provider. */
+  exportStore?: ExportStore;
+  /** Phase 10 D16: tests pass a queue to drive EXPORT_MODE=sqs by hand. */
+  exportQueue?: MessageQueue;
 }
 
 function smsSenderFromEnv(): SmsSender {
@@ -334,8 +340,23 @@ export const createApp = (options?: AppOptions): Express => {
   const timelineService =
     options?.timelineService ?? new TimelineService(timelineRepo, documentService);
 
+  // Plan v2 Phase 10 D8, D16: "Download my data". Memory storage (tests) keeps ZIPs in memory too.
+  const exportStore: ExportStore = options?.exportStore ?? (useMemoryStorage ? new MemoryExportStore() : new S3ExportStore());
+  const exportMode = options?.exportQueue ? 'sqs' : env.EXPORT_MODE;
+  const exportService = new ExportService({
+    prisma: getPrismaClient(),
+    store: exportStore,
+    documents: storageProvider,
+    mode: exportMode,
+    queue: options?.exportQueue ?? (exportMode === 'sqs' && env.EXPORTS_QUEUE_URL ? new SqsMessageQueue(env.EXPORTS_QUEUE_URL) : undefined),
+    now: options?.now,
+    log: isTest ? () => {} : undefined,
+  });
+  app.locals.exportService = exportService;
+  app.locals.exportStore = exportStore;
+
   app.use(`${env.API_PREFIX}/auth`, createPhoneAuthRouter(phoneAuth));
-  app.use(`${env.API_PREFIX}/auth`, createPhoneAccountRouter(phoneAuth, authMiddleware));
+  app.use(`${env.API_PREFIX}/auth`, createPhoneAccountRouter(phoneAuth, authMiddleware, (userId) => exportService.deletionWaiting(userId)));
   app.use(`${env.API_PREFIX}/auth/devices/current`, createDeviceSettingsRouter(notificationService, authMiddleware));
   app.use(
     `${env.API_PREFIX}/auth`,
@@ -349,11 +370,21 @@ export const createApp = (options?: AppOptions): Express => {
 
   // Plan v2 Phase 10 D6: what DELETE /auth/account did, as the purge's per-account step. Only the purge job calls it (T4).
   app.locals.purgeAccount = (userId: string) =>
-    purgeAccount({ prisma: getPrismaClient(), purgeStorage: (patientProfileId) => documentService.purgeByPatientProfile(patientProfileId) }, userId);
+    purgeAccount(
+      {
+        prisma: getPrismaClient(),
+        // D10: documents/<pid>/ then exports/<pid>/. Either failing leaves the account for the next run.
+        purgeStorage: async (patientProfileId) => {
+          await documentService.purgeByPatientProfile(patientProfileId);
+          await exportStore.deleteAll(patientProfileId);
+        },
+      },
+      userId,
+    );
 
   // Module routers mounted under API_PREFIX
   // Phase 10: deactivate, delete with a 30-day window, and the closed pauses.
-  app.use(`${env.API_PREFIX}/account`, createAccountRouter(phoneAuth.lifecycle, authMiddleware, patientGuard));
+  app.use(`${env.API_PREFIX}/account`, createAccountRouter(phoneAuth.lifecycle, authMiddleware, patientGuard, exportService));
   app.use(
     `${env.API_PREFIX}/documents`,
     ...patientGuard,

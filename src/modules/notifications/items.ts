@@ -17,6 +17,7 @@ export const ITEM_TYPES = [
   'schedule_back',
   'account_restored',
   'phone_changed',
+  'download_ready',
 ] as const;
 export type ItemType = (typeof ITEM_TYPES)[number];
 export type GroupKind = 'attention' | 'updates';
@@ -32,6 +33,7 @@ export const GROUP_OF: Record<ItemType, GroupKind> = {
   schedule_back: 'attention',
   account_restored: 'updates',
   phone_changed: 'updates',
+  download_ready: 'attention',
 };
 
 export type DoneReason =
@@ -43,7 +45,9 @@ export type DoneReason =
   | 'course_stopped'
   | 'this_was_me'
   | 'phone_reviewed'
-  | 'code_renewed';
+  | 'code_renewed'
+  | 'downloaded'
+  | 'expired';
 
 const DONE_LABEL: Record<DoneReason, string> = {
   record_checked: 'Record checked',
@@ -55,11 +59,13 @@ const DONE_LABEL: Record<DoneReason, string> = {
   this_was_me: 'Phone confirmed',
   phone_reviewed: 'Phones reviewed',
   code_renewed: 'New recovery code made',
+  downloaded: 'Downloaded',
+  expired: 'Expired',
 };
 export const doneLabel = (reason: string | null): string | null => (reason && reason in DONE_LABEL ? DONE_LABEL[reason as DoneReason] : reason ? 'Done' : null);
 
 /** Where the app opens the item (NB-01 section 3, "Opens"). */
-export type Opens = 'record_review' | 'record_check' | 'upload_retry' | 'course' | 'signed_in_phones' | 'recovery_code' | 'medications_scheduled' | 'profile';
+export type Opens = 'record_review' | 'record_check' | 'upload_retry' | 'course' | 'signed_in_phones' | 'recovery_code' | 'medications_scheduled' | 'profile' | 'download_data';
 const OPENS: Record<ItemType, Opens> = {
   record_ready: 'record_review',
   record_check_reminder: 'record_check',
@@ -71,6 +77,7 @@ const OPENS: Record<ItemType, Opens> = {
   schedule_back: 'medications_scheduled',
   account_restored: 'profile',
   phone_changed: 'profile',
+  download_ready: 'download_data',
 };
 export const opensOf = (type: ItemType): Opens => OPENS[type];
 
@@ -167,5 +174,8 @@ export function renderItem(type: ItemType, params: Params, ctx: RenderCtx): { ti
       return { title: 'Your account was restored', detail: null };
     case 'phone_changed':
       return { title: 'Phone number changed', detail: null };
+    // Phase 10 D8: no counts, names or sizes. There is no push for it (Phase 8 D9).
+    case 'download_ready':
+      return { title: 'Your Ayoreni file is ready', detail: null };
   }
 }
