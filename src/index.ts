@@ -6,6 +6,7 @@ import { runAsSystem } from './modules/persistence/patient-context.js';
 import type { ReadingService } from './modules/records/reading-service.js';
 import { SqsMessageQueue } from './modules/ai-extraction/message-queue.js';
 import { ReadingResultConsumer } from './modules/ai-extraction/result-consumer.js';
+import { startPurgeRunner } from './modules/account/purge-runner.js';
 import type { ExportService } from './modules/account/export/service.js';
 import { PhoneAuthService, startOtpPurge } from './modules/phone-auth/phone-auth-service.js';
 
@@ -44,12 +45,16 @@ function start(): void {
     console.log('Export consumer started');
   }
 
+  // Plan v2 Phase 10 D10 run 2: purge accounts whose 30 days have passed, on start and hourly.
+  const stopPurge = startPurgeRunner(app.locals.runPurge as () => Promise<unknown>);
+
   // Phone sign-in: delete code requests (with their numbers) older than a day, hourly.
   const stopOtpPurge = startOtpPurge(app.locals.phoneAuthService as PhoneAuthService);
 
   // ECS sends SIGTERM on deploy; stop taking new requests and let in-flight ones finish.
   process.on('SIGTERM', () => {
     stopOtpPurge();
+    stopPurge();
     stopConsumer?.();
     stopExports?.();
     server.close(() => process.exit(0));
