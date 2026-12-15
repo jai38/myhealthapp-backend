@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import AdmZip from 'adm-zip';
 import { generateWorld } from '../src/scripts/seed-dev/generate.js';
-import { renderFiles, writeSeedExports, writeWorld } from '../src/scripts/seed-dev/write.js';
+import { removeSeedUsers, renderFiles, writeSeedExports, writeWorld } from '../src/scripts/seed-dev/write.js';
 import { ACCOUNT_STATE_PHONES } from '../src/scripts/seed-dev/account-states.js';
 import { ASHA_TEST_PHONE } from '../src/scripts/seed-dev/asha-timeline.js';
 import { assertDevSeedTarget } from '../src/scripts/seed-dev/guard.js';
@@ -81,6 +81,22 @@ describe('dev seed account states (database)', () => {
   useDb('file');
   const prisma = getPrismaClient();
   const log = () => {};
+
+  it('a reset removes a phone sign-up made on a dev test number, so the seed can take the number back', { timeout: 120_000 }, async () => {
+    // Someone signed up on dev with the fixed-code test number the seed gives Nila Test: no seed email.
+    const signUp = await sys(() => prisma.user.create({ data: { phoneE164: ACCOUNT_STATE_PHONES.nila, authProvider: 'PHONE', patientProfile: { create: { fullName: 'Tester Signup' } } } as never }));
+    const world = generateWorld(opts);
+    await sys(() => writeWorld(prisma, world, { passwordHash: 'x', storage: null, images: null, reset: true, log }));
+    expect(await sys(() => prisma.user.findUnique({ where: { id: signUp.id } }))).toBeNull();
+    const nila = await sys(() => prisma.user.findUniqueOrThrow({ where: { phoneE164: ACCOUNT_STATE_PHONES.nila }, include: { patientProfile: true } }));
+    expect(nila.patientProfile?.fullName).toBe('Nila Test');
+    // A real-looking number outside the test block is never touched.
+    const other = await sys(() => prisma.user.create({ data: { phoneE164: '+919812300000', authProvider: 'PHONE' } as never }));
+    await sys(() => writeWorld(prisma, generateWorld(opts), { passwordHash: 'x', storage: null, images: null, reset: true, log }));
+    expect(await sys(() => prisma.user.findUnique({ where: { id: other.id } }))).not.toBeNull();
+    await sys(() => removeSeedUsers(prisma, null, log));
+    await sys(() => prisma.user.delete({ where: { id: other.id } }));
+  });
 
   it('writes twice cleanly, builds the ready export, and one purge run removes only Due Test', { timeout: 120_000 }, async () => {
     const world = generateWorld(opts);

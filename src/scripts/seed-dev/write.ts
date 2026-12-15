@@ -93,9 +93,15 @@ async function pool<T>(items: T[], size: number, fn: (item: T) => Promise<void>)
 }
 
 /** Deletes every seeded account (and its files). Real sign-ups in dev are left alone. */
+/** The synthetic block every seed and dev test number sits in: never a real person's number. */
+export const SEED_TEST_PHONE_PREFIX = '+91999990';
+
 export async function removeSeedUsers(prisma: PrismaClient, storage: SeedStorage | null, log: (l: string) => void): Promise<number> {
+  // Seed accounts, plus any account on the synthetic test-number block (+91 99999 0xxxx). Those are phone sign-ups made
+  // while testing dev with the fixed OTP numbers: they have no seed email, and left in place they would hold the
+  // numbers the seed's own accounts need (the phone is unique), so a reset could never restore them.
   const users = await prisma.user.findMany({
-    where: { email: { endsWith: `@${SEED_EMAIL_DOMAIN}` } },
+    where: { OR: [{ email: { endsWith: `@${SEED_EMAIL_DOMAIN}` } }, { phoneE164: { startsWith: SEED_TEST_PHONE_PREFIX } }] },
     select: { id: true, patientProfile: { select: { id: true } } },
   });
   if (users.length === 0) return 0;
@@ -153,7 +159,7 @@ export async function renderFiles(world: World, images: ImageSource | null, log:
 }
 
 export async function writeWorld(prisma: PrismaClient, world: World, opts: WriteOptions): Promise<void> {
-  const existing = await prisma.user.count({ where: { email: { endsWith: `@${SEED_EMAIL_DOMAIN}` } } });
+  const existing = await prisma.user.count({ where: { OR: [{ email: { endsWith: `@${SEED_EMAIL_DOMAIN}` } }, { phoneE164: { startsWith: SEED_TEST_PHONE_PREFIX } }] } });
   if (existing > 0 && !opts.reset) {
     throw new Error(`${existing} seeded accounts already exist. Re-run with --reset to replace them.`);
   }
