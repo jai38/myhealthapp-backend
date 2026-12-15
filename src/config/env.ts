@@ -27,6 +27,9 @@ export const envSchema = z.object({
   EXTRACTION_MODE: z.enum(['inline', 'sqs']).default('inline'),
   EXTRACTION_JOBS_QUEUE_URL: z.string().optional(),
   EXTRACTION_RESULTS_QUEUE_URL: z.string().optional(),
+  // Plan v2 Phase 10 D16: 'inline' builds data exports inside the API process (local, tests, dev); 'sqs' queues them.
+  EXPORT_MODE: z.enum(['inline', 'sqs']).default('inline'),
+  EXPORTS_QUEUE_URL: z.string().optional(),
   // Per-process Prisma pool size. Production defaults to 5 (see getPrismaClient); unset elsewhere.
   DB_CONNECTION_LIMIT: z
     .string()
@@ -240,6 +243,11 @@ export function validateProductionConfig(
         violations.push(`${name} must be an https Amazon SQS queue URL when EXTRACTION_MODE is "sqs".`);
       }
     }
+  }
+
+  // 8b. Phase 10 D16: queued data exports need a real AWS queue.
+  if (config.EXPORT_MODE === 'sqs' && (!config.EXPORTS_QUEUE_URL || !/^https:\/\/sqs\.[a-z0-9-]+\.amazonaws\.com\//.test(config.EXPORTS_QUEUE_URL))) {
+    violations.push('EXPORTS_QUEUE_URL must be an https Amazon SQS queue URL when EXPORT_MODE is "sqs".');
   }
 
   // 10. Phone sign-in: no fakes in production, and a real sender needs its settings.

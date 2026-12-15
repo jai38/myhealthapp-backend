@@ -506,6 +506,8 @@ export function createPhoneAuthRouter(service: PhoneAuthService): Router {
 export function createPhoneAccountRouter(
   service: PhoneAuthService,
   authMiddleware: (req: Request, res: Response, next: NextFunction) => void,
+  /** Phase 10 D3: the "Deletion waiting for your file" banner, from the export service. */
+  deletionWaiting?: (userId: string) => Promise<{ exportId: string } | null>,
 ): Router {
   const router = Router();
 
@@ -701,6 +703,7 @@ export function createPhoneAccountRouter(
       }
       const p = summary.profile;
       const placeholder = !summary.profileComplete;
+      const waiting = deletionWaiting ? await deletionWaiting(req.authContext!.userId) : null;
       res.status(200).json({
         data: {
           phone: summary.phone,
@@ -712,6 +715,7 @@ export function createPhoneAccountRouter(
           supportReference: summary.supportReference,
           ...(summary.healthDataConsent ? { healthDataConsent: summary.healthDataConsent } : {}),
           ...(summary.termsConsent ? { termsConsent: summary.termsConsent } : {}),
+          ...(waiting ? { deletionWaiting: waiting } : {}),
           ...(p && !placeholder
             ? {
                 fullName: p.fullName,

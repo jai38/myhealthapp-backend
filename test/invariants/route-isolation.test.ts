@@ -112,6 +112,11 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`POST ${API}/account/deletion`]: { kind: 'self', destructive: true },
   [`POST ${API}/account/deletion/cancel-waiting`]: { kind: 'self', destructive: true },
   [`GET ${API}/account/pauses`]: { kind: 'collection' },
+  // Phase 10 T3: Download my data.
+  [`GET ${API}/account/export/estimate`]: { kind: 'collection' },
+  [`POST ${API}/account/exports`]: { kind: 'collection', body: () => ({ includeGenetic: false }) },
+  [`GET ${API}/account/exports/latest`]: { kind: 'collection' },
+  [`GET ${API}/account/exports/:id/download-url`]: { kind: 'owned', params: { id: 'exportId' } },
 
   // ---- documents ----
   [`POST ${API}/documents/upload-intent`]: { kind: 'collection' },

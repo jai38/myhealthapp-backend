@@ -6,6 +6,7 @@ import { runAsSystem } from './modules/persistence/patient-context.js';
 import type { ReadingService } from './modules/records/reading-service.js';
 import { SqsMessageQueue } from './modules/ai-extraction/message-queue.js';
 import { ReadingResultConsumer } from './modules/ai-extraction/result-consumer.js';
+import type { ExportService } from './modules/account/export/service.js';
 import { PhoneAuthService, startOtpPurge } from './modules/phone-auth/phone-auth-service.js';
 
 /** Production: row-level security must bind the API's database role (Phase 6 task 3). */
@@ -36,6 +37,13 @@ function start(): void {
     console.log('Reading result consumer started');
   }
 
+  // Plan v2 Phase 10 D16: queued data exports are built by this process (it has the database; the worker has none).
+  let stopExports: (() => void) | undefined;
+  if (env.EXPORT_MODE === 'sqs' && env.EXPORTS_QUEUE_URL) {
+    stopExports = (app.locals.exportService as ExportService).startConsumer();
+    console.log('Export consumer started');
+  }
+
   // Phone sign-in: delete code requests (with their numbers) older than a day, hourly.
   const stopOtpPurge = startOtpPurge(app.locals.phoneAuthService as PhoneAuthService);
 
@@ -43,6 +51,7 @@ function start(): void {
   process.on('SIGTERM', () => {
     stopOtpPurge();
     stopConsumer?.();
+    stopExports?.();
     server.close(() => process.exit(0));
   });
 }

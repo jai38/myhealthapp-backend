@@ -7,6 +7,8 @@
  * looks the patient up from the user, exactly as for any other account.
  */
 import crypto from 'crypto';
+import { Readable } from 'node:stream';
+import { exportKey, type ExportStore } from '../../src/modules/account/export/export-store.js';
 import request from 'supertest';
 import { PDFDocument } from 'pdf-lib';
 import type { Express } from 'express';
@@ -127,6 +129,8 @@ export interface PatientAResources {
   measurementId: string;
   /** A medical-timeline entry of A's (Phase 9 T3): the Started event of A's course. */
   timelineEntryId: string;
+  /** A ready data export of A's (Phase 10 T3), stored in the app's export store. */
+  exportId: string;
 }
 
 /** Builds a full set of resources owned by Patient A. */
@@ -264,5 +268,21 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
     notificationId: note.id,
     conditionId: condition.body.data.id,
     measurementId: measurement.body.data.id,
+    exportId: await seedReadyExport(w, w.A),
   };
+}
+
+/** A ready export row and its stored ZIP bytes, as if the build had finished (Phase 10 T3). */
+async function seedReadyExport(w: World, who: TestPatient): Promise<string> {
+  const id = crypto.randomUUID();
+  const key = exportKey(who.patientProfileId, id);
+  // An hour old, so a request made in a test is always the newest.
+  const now = new Date(Date.now() - 3_600_000);
+  await sys(() =>
+    getPrismaClient().dataExport.create({
+      data: { id, patientProfileId: who.patientProfileId, userId: who.userId, status: 'ready', requestedAt: now, startedAt: now, storageKey: key, sizeBytes: BigInt(4), readyAt: now, expiresAt: new Date(now.getTime() + 7 * 86_400_000) },
+    }),
+  );
+  await (w.app.locals.exportStore as ExportStore).put(key, who.patientProfileId, Readable.from([Buffer.from('PK..')]));
+  return id;
 }

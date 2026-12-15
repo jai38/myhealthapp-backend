@@ -12,6 +12,7 @@ const LEAKS = /prisma|invalid `|SELECT |INSERT |UPDATE |FROM "|public\."|postgre
 
 /** Every route that takes a path parameter, as `METHOD /path`. Keep it in step with the routers: the test below fails when it drifts. */
 const ROUTES_WITH_PARAMS = [
+  'GET /api/v1/account/exports/:id/download-url',
   'DELETE /api/v1/patient/allergies/:id/reactions/:reactionId',
   'DELETE /api/v1/tasks/:id',
   'GET /api/v1/medical-timeline/entries/:entryId/preview',
