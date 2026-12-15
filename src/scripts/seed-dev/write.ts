@@ -9,6 +9,12 @@ import {
 import { resolveS3ClientConfig, validateStorageKey } from '../../modules/storage/storage-keys.js';
 import { PASSWORD_HASH_PLACEHOLDER, SEED_EMAIL_DOMAIN, World } from './builder.js';
 import { RenderedFile, inspectImage, renderPdf, renderPlaceholderPng, sha256 } from './files.js';
+import { runAsPatient } from '../../modules/persistence/patient-context.js';
+import { runTransaction } from '../../modules/persistence/database.js';
+import { createItem } from '../../modules/notifications/events.js';
+import { collectExport } from '../../modules/account/export/collect.js';
+import { buildExportZip } from '../../modules/account/export/builder.js';
+import { S3ExportStore } from '../../modules/account/export/export-store.js';
 
 /** Where generated prescription images live in the bucket, outside documents/ so no patient key can reach them. */
 export const SEED_ASSETS_PREFIX = 'seed-assets/';
@@ -28,8 +34,13 @@ export class SeedStorage {
     await this.client.send(new PutObjectCommand({ Bucket: this.bucket, Key: storageKey, Body: bytes, ContentType: mimeType }));
   }
 
+  /** Removes a seeded person's documents and Phase 10 export files. */
   async deletePatientFiles(patientProfileId: string): Promise<void> {
-    const prefix = `documents/${patientProfileId}/`;
+    await this.deletePrefix(`documents/${patientProfileId}/`);
+    await this.deletePrefix(`exports/${patientProfileId}/`);
+  }
+
+  private async deletePrefix(prefix: string): Promise<void> {
     let token: string | undefined;
     do {
       const list = await this.client.send(new ListObjectsV2Command({ Bucket: this.bucket, Prefix: prefix, ContinuationToken: token }));
@@ -179,6 +190,9 @@ export async function writeWorld(prisma: PrismaClient, world: World, opts: Write
     ['allergy reactions', () => inChunks(world.allergyReactions, (data) => prisma.allergyReaction.createMany({ data }))],
     ['health profiles', () => inChunks(world.healthProfiles, (data) => prisma.healthProfile.createMany({ data }))],
     ['emergency card settings', () => inChunks(world.emergencyCardSettings, (data) => prisma.emergencyCardSettings.createMany({ data }))],
+    ['account pauses', () => inChunks(world.accountPauses, (data) => prisma.accountPause.createMany({ data }))],
+    // A ready export needs its file: with --no-files there is none, so no export row is written either.
+    ['data exports', () => inChunks(opts.storage ? world.dataExports : [], (data) => prisma.dataExport.createMany({ data }))],
     ['timeline events', () => inChunks(world.timeline, (data) => prisma.timelineEvent.createMany({ data }))],
     ['audit events', () => inChunks(world.audits, (data) => prisma.auditEvent.createMany({ data }))],
   ];
@@ -198,7 +212,44 @@ export async function writeWorld(prisma: PrismaClient, world: World, opts: Write
       if (done % 500 === 0) opts.log(`  uploaded ${done}/${world.documents.length} files`);
     });
     opts.log(`Uploaded ${done} files to bucket ${storage.bucket}.`);
+    await writeSeedExports(prisma, world, files, opts.log);
   } else {
     opts.log('Files not uploaded (--no-files): documents will show as missing in the viewer.');
   }
+}
+
+/**
+ * Plan v2 Phase 10 T5: builds each seeded ready export the way the API does (same collector and ZIP builder), stores it
+ * at exports/<patientProfileId>/<id>, records its size and adds the "Your Ayoreni file is ready" item.
+ */
+export async function writeSeedExports(
+  prisma: PrismaClient,
+  world: World,
+  files: Map<string, RenderedFile>,
+  log: (l: string) => void,
+  store: Pick<S3ExportStore, 'put'> = new S3ExportStore(),
+): Promise<void> {
+  const byKey = new Map<string, Buffer>();
+  for (const d of world.documents) {
+    const f = files.get(d.id as string);
+    if (f) byKey.set(d.storageKey, f.bytes);
+  }
+  for (const e of world.dataExports) {
+    if (e.status !== 'ready' || !e.storageKey) continue;
+    const pid = e.patientProfileId;
+    const data = await collectExport(prisma, { userId: e.userId, patientProfileId: pid, includeGenetic: e.includeGenetic ?? false, now: e.readyAt as Date });
+    const zip = buildExportZip(data, async (f) => {
+      const bytes = byKey.get(f.storageKey);
+      if (!bytes) throw new Error('Seed file missing');
+      return bytes;
+    });
+    const bytes = await store.put(e.storageKey, pid, zip);
+    await runAsPatient(pid, () =>
+      runTransaction(prisma, async (tx) => {
+        await tx.dataExport.update({ where: { id: e.id as string }, data: { sizeBytes: BigInt(bytes) } });
+        await createItem(tx, { patientProfileId: pid, type: 'download_ready', dedupeKey: `download_ready:${e.id}` });
+      }),
+    );
+  }
+  if (world.dataExports.length > 0) log(`  wrote ${world.dataExports.length} export file(s)`);
 }

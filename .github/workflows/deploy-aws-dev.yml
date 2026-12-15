@@ -35,6 +35,7 @@ env:
   ECS_API_SERVICE: ${{ vars.DEV_ECS_API_SERVICE }}
   ECS_API_FAMILY: ${{ vars.DEV_ECS_API_FAMILY }}
   ECS_MIGRATE_FAMILY: ${{ vars.DEV_ECS_MIGRATE_FAMILY }}
+  ECS_PURGE_FAMILY: ${{ vars.DEV_ECS_PURGE_FAMILY }}
   ECS_SEED_FAMILY: ${{ vars.DEV_ECS_SEED_FAMILY }}
   SUBNETS: ${{ vars.MIGRATE_SUBNETS }}
   SECURITY_GROUP: ${{ vars.MIGRATE_SECURITY_GROUP }}
@@ -147,6 +148,8 @@ jobs:
           echo "migrate=$(register "$ECS_MIGRATE_FAMILY")" >> "$GITHUB_OUTPUT"
           echo "seed=$(register "$ECS_SEED_FAMILY")" >> "$GITHUB_OUTPUT"
           echo "api=$(register "$ECS_API_FAMILY")" >> "$GITHUB_OUTPUT"
+          # Phase 10 D10: the scheduled purge runs the family's latest revision, so it gets each new image too.
+          if [ -n "${ECS_PURGE_FAMILY:-}" ]; then register "$ECS_PURGE_FAMILY" > /dev/null; fi
 
       - name: Run a one-shot task and wait for it
         id: runner
