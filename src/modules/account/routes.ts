@@ -18,7 +18,7 @@ export function createAccountRouter(
   lifecycle: AccountLifecycle,
   authMiddleware: RequestHandler,
   patientGuard: RequestHandler[],
-  exports?: ExportService,
+  exportService?: ExportService,
 ): Router {
   const router = Router();
 
@@ -73,7 +73,7 @@ export function createAccountRouter(
     }
   });
 
-  if (exports) {
+  if (exportService) {
     const fail = (err: unknown, res: Response, next: NextFunction) => {
       if (err instanceof ExportError) {
         res.status(err.status).json({ error: { code: err.code, message: err.message } });
@@ -85,7 +85,7 @@ export function createAccountRouter(
     // D8: "About 180 MB · Wi-Fi recommended", and how many genetic records the switch would add.
     router.get('/export/estimate', ...patientGuard, async (req: Request, res: Response, next: NextFunction) => {
       try {
-        res.status(200).json({ data: await exports.estimate(req.authContext!.patientProfileId) });
+        res.status(200).json({ data: await exportService.estimate(req.authContext!.patientProfileId) });
       } catch (err) {
         fail(err, res, next);
       }
@@ -98,7 +98,7 @@ export function createAccountRouter(
           res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid request', fields: fieldErrors(parsed.error) } });
           return;
         }
-        const view = await exports.request(req.authContext!.userId, req.authContext!.patientProfileId, parsed.data);
+        const view = await exportService.request(req.authContext!.userId, req.authContext!.patientProfileId, parsed.data);
         res.status(202).json({ data: view });
       } catch (err) {
         fail(err, res, next);
@@ -107,7 +107,7 @@ export function createAccountRouter(
 
     router.get('/exports/latest', ...patientGuard, async (req: Request, res: Response, next: NextFunction) => {
       try {
-        const view = await exports.latest(req.authContext!.patientProfileId);
+        const view = await exportService.latest(req.authContext!.patientProfileId);
         if (!view) {
           res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Not found' } });
           return;
@@ -121,7 +121,7 @@ export function createAccountRouter(
     // A fresh link on every Save, signed for at most 900 seconds (rule 6). Never stored on the phone.
     router.get('/exports/:id/download-url', ...patientGuard, async (req: Request, res: Response, next: NextFunction) => {
       try {
-        const out = await exports.downloadUrl(req.authContext!.userId, req.authContext!.patientProfileId, String(req.params.id));
+        const out = await exportService.downloadUrl(req.authContext!.userId, req.authContext!.patientProfileId, String(req.params.id));
         res.set('Cache-Control', 'no-store');
         res.status(200).json({ data: out });
       } catch (err) {
