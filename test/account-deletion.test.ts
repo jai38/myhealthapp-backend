@@ -18,11 +18,16 @@ describe('purgeAccount: what DELETE /auth/account used to do (Plan v2 Phase 10 D
   let B: TestPatient;
 
   const newKey = (profile: string) => `documents/${profile}/${crypto.randomUUID()}`;
-  const purge = (userId: string, store: MemoryStorageProvider = storage) =>
-    purgeAccount(
+  // The purge only takes an account waiting for deletion whose date has passed (T4 claim), so each call makes it due first.
+  const purge = async (userId: string, store: MemoryStorageProvider = storage) => {
+    await runAsSystem(() =>
+      getPrismaClient().user.updateMany({ where: { id: userId }, data: { accountState: 'PENDING_DELETION', deletionRequestedAt: new Date(Date.now() - 31 * 86_400_000), purgeAfter: new Date(Date.now() - 1000) } }),
+    );
+    return purgeAccount(
       { prisma: getPrismaClient(), purgeStorage: (pid) => runAsSystem(() => new DocumentService(store, docRepo).purgeByPatientProfile(pid)) },
       userId,
     );
+  };
 
   async function seedDocument(profile: string): Promise<{ key: string; id: string }> {
     const key = newKey(profile);

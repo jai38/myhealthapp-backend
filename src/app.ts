@@ -83,6 +83,7 @@ import {
 import { createAuthRouter } from './modules/auth/routes.js';
 import { createAccountRouter } from './modules/account/routes.js';
 import { ExportService } from './modules/account/export/service.js';
+import { runPurge } from './modules/account/purge-runner.js';
 import { MemoryExportStore, S3ExportStore, type ExportStore } from './modules/account/export/export-store.js';
 import { purgeAccount } from './modules/account/purge.js';
 import { getPrismaClient } from './modules/persistence/database.js';
@@ -381,6 +382,21 @@ export const createApp = (options?: AppOptions): Express => {
       },
       userId,
     );
+  // D10 run 2: the whole purge (due accounts, then export expiry), for the API's start-and-hourly runner.
+  app.locals.runPurge = () =>
+    runPurge({
+      prisma: getPrismaClient(),
+      purgeStorage: async (patientProfileId) => {
+        await documentService.purgeByPatientProfile(patientProfileId);
+        await exportStore.deleteAll(patientProfileId);
+      },
+      expireExports: () => exportService.expireAllDue(),
+      now: options?.now,
+      // The normalised value: prod when NODE_ENV=production and DEPLOYMENT_ENV is unset.
+      environment: env.DEPLOYMENT_ENV,
+      log: isTest ? () => {} : undefined,
+      emit: isTest ? () => {} : undefined,
+    });
 
   // Module routers mounted under API_PREFIX
   // Phase 10: deactivate, delete with a 30-day window, and the closed pauses.
