@@ -142,7 +142,10 @@ jobs:
           echo "api=$(register "$ECS_API_FAMILY")" >> "$GITHUB_OUTPUT"
           echo "worker=$(register "$ECS_WORKER_FAMILY")" >> "$GITHUB_OUTPUT"
           # Phase 10 D10: the scheduled purge runs the family's latest revision, so it gets each new image too.
-          if [ -n "${ECS_PURGE_FAMILY:-}" ]; then register "$ECS_PURGE_FAMILY" > /dev/null; fi
+          # The purge family follows the API's name (<prefix>-api -> <prefix>-purge) when its variable is not set.
+          purge_family="${ECS_PURGE_FAMILY:-}"
+          if [ -z "$purge_family" ] && [ "${ECS_API_FAMILY%-api}" != "$ECS_API_FAMILY" ]; then purge_family="${ECS_API_FAMILY%-api}-purge"; fi
+          if [ -n "$purge_family" ]; then register "$purge_family" > /dev/null; fi
 
       # Opt-in and one-shot (reset_schema, default false; never set by a normal deploy). Wipes all prod
       # data, so it is only for the pre-launch move to the 0001_baseline migration.
