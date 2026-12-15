@@ -59,6 +59,9 @@ async function geneticRecord(c: Ctx): Promise<string> {
   const doc = await uploadDocument(c, c.A, 'genetic.pdf');
   const rec = await as(c, c.A.token).post('/records', { documentIds: [doc.documentId] });
   expect(rec.status).toBe(201);
+  // A new record starts its reading in the background. Wait for it, so it never writes while the next test resets
+  // the database (that overlap was a deadlock in CI).
+  await (c.app.locals.readingService as { idle(): Promise<void> }).idle();
   await sys(() => getPrismaClient().healthRecord.update({ where: { id: rec.body.data.id }, data: { isRestricted: true, documentType: 'genetic_report', title: 'Planted-GENETIC-title' } }));
   return rec.body.data.id;
 }
