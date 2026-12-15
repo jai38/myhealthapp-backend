@@ -1,0 +1,74 @@
+name: Sign-in load check (dev)
+
+# Manual and dev only (Phase 11 D8). Runs from the GitHub runner against the public dev API, the same network path
+# a phone uses (API Gateway in front), so the per-IP limits see one real client address. It needs no AWS credentials.
+# The script itself refuses to start unless /healthz reports deployment "dev", and it uses only the dev test numbers.
+# Expect the load numbers to lock for up to 24 hours: by default only +91 99999 00003 and 00006 are used, never Asha
+# or Nila. Results are not stored in the repo: read the job summary or the artifact, and copy them to the private docs.
+on:
+  workflow_dispatch:
+    inputs:
+      load_seconds:
+        description: "Seconds at 50 requests a second"
+        type: string
+        default: "120"
+      latency_seconds:
+        description: "Seconds at 20 requests a second (for p95)"
+        type: string
+        default: "60"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: load-check-dev
+  cancel-in-progress: false
+
+jobs:
+  load-check:
+    name: Sign-in load and abuse check (dev)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DEV_API_HEALTH_URL: ${{ vars.DEV_API_HEALTH_URL }}
+      OTP_FIXED_CODE: ${{ secrets.DEV_OTP_FIXED_CODE }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Check the inputs
+        run: |
+          case "${{ inputs.load_seconds }}${{ inputs.latency_seconds }}" in (''|*[!0-9]*) echo "Seconds must be whole numbers"; exit 1;; esac
+          [ -n "$DEV_API_HEALTH_URL" ] || { echo "DEV_API_HEALTH_URL is not set"; exit 1; }
+          [ -n "$OTP_FIXED_CODE" ] || { echo "Secret DEV_OTP_FIXED_CODE is not set"; exit 1; }
+
+      - run: npm ci
+
+      - name: Run the check
+        run: |
+          set -o pipefail
+          base="${DEV_API_HEALTH_URL%/healthz}"
+          # Exit 1 (a criterion failed) must still publish the report, so keep the code and exit after.
+          set +e
+          npx tsx src/scripts/load-check/index.ts --base-url "$base" \
+            --load-seconds "${{ inputs.load_seconds }}" --latency-seconds "${{ inputs.latency_seconds }}" \
+            > load-check.json
+          code=$?
+          set -e
+          {
+            echo "### Sign-in load check (dev), exit ${code}"
+            echo '```json'
+            [ -s load-check.json ] && jq '{checks, pass, totals, phases: [.phases[] | {phase, skipped, total, byStatus, rateLimited, p50, p95, p99, achievedRps}]}' load-check.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: load-check-report
+          path: load-check.json
+          if-no-files-found: ignore
