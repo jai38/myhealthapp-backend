@@ -36,7 +36,7 @@ export function buildAccountStates(b: WorldBuilder): void {
   const at = (days: number) => new Date(now.getTime() + days * DAY);
   const w = b.world;
   const pauses = w.accountPauses;
-  const exports = w.dataExports;
+  const dataExports = w.dataExports;
 
   // Active, to be deactivated in the dev check.
   const nila = b.addUser({
@@ -112,7 +112,7 @@ export function buildAccountStates(b: WorldBuilder): void {
     pauses.push({ id: b.rng.uuid(), patientProfileId: ashaProfile.id, startedAt: at(-24), endedAt: at(-21) });
     const exportId = b.rng.uuid();
     // The writer builds the real file from the written rows and fills sizeBytes (write.ts, writeSeedExports).
-    exports.push({
+    dataExports.push({
       id: exportId,
       patientProfileId: ashaProfile.id,
       userId: asha.id as string,

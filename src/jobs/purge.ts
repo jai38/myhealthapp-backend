@@ -37,7 +37,7 @@ async function main(): Promise<number> {
   const prisma = getPrismaClient();
   const storage = new S3StorageProvider(new PrismaUploadIntentRepository());
   const exportStore = new S3ExportStore();
-  const exports = new ExportService({ prisma, store: exportStore, documents: storage, mode: 'inline' });
+  const exportService = new ExportService({ prisma, store: exportStore, documents: storage, mode: 'inline' });
   await runAsSystem(() =>
     runPurge({
       prisma,
@@ -46,7 +46,7 @@ async function main(): Promise<number> {
         await storage.deleteByPrefix(`documents/${pid}/`, pid);
         await exportStore.deleteAll(pid);
       },
-      expireExports: () => exports.expireAllDue(),
+      expireExports: () => exportService.expireAllDue(),
     }),
   );
   return 0;
