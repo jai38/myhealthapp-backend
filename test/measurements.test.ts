@@ -682,7 +682,8 @@ describe('GET /records/summary: the measurements row (D20)', () => {
     await makeRecord(w.A, { type: 'laboratory_report', date: '2026-11-21', items: [labItem('Hidden', '6.1', { state: 'needs_check' })] });
     const m = (await get(w.A, '/records/summary')).body.data.measurements;
     expect(m).toEqual({ readings: 2, labResults: 1, latest: { type: 'BLOOD_PRESSURE', at: b.takenAt, timeKnown: true } });
-    const text = JSON.stringify(m);
+    // The date is checked above; left out here so its digits (".128Z", ":56.1") never look like a value.
+    const text = JSON.stringify({ ...m, latest: { ...m.latest, at: undefined } });
     for (const s of ['72.4', '128', '6.1', 'HbA1c', 'Testmed', 'Plantednote-Q', 'mmHg']) expect(text).not.toContain(s);
     // A newer checked lab result is the latest entry, dated at its day with no time.
     await makeRecord(w.A, { type: 'laboratory_report', date: new Date().toISOString().slice(0, 10), items: [labItem('LDL', '100')] });
