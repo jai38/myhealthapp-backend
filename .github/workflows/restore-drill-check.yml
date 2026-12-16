@@ -1,0 +1,76 @@
+# Restore drill check (Phase v2-11 D7). Run by hand once the infra restore drill instance exists.
+# Runs the dev migrate task once against the restored copy: `prisma migrate status` must say the schema is
+# up to date, and row counts in the core tables must match the live dev schema. The task's logs are not
+# readable from here, so it passes or fails by exit code; counts are never printed outside the task.
+name: Restore drill check
+
+on:
+  workflow_dispatch:
+    inputs:
+      drill_host:
+        description: "Host of the restore drill instance (the infra output restore_drill_address)"
+        required: true
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  AWS_DEPLOY_ROLE_ARN: ${{ vars.DEV_AWS_DEPLOY_ROLE_ARN }}
+  ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+  ECS_MIGRATE_FAMILY: ${{ vars.DEV_ECS_MIGRATE_FAMILY }}
+  SUBNETS: ${{ vars.MIGRATE_SUBNETS }}
+  SECURITY_GROUP: ${{ vars.MIGRATE_SECURITY_GROUP }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check the host input
+        env:
+          DRILL_HOST: ${{ inputs.drill_host }}
+        run: |
+          echo "$DRILL_HOST" | grep -Eq '^[a-z0-9-]+-restore-drill\.[a-z0-9.-]+\.rds\.amazonaws\.com$' || { echo "Not a restore drill host."; exit 1; }
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Run the check task against the drill copy
+        env:
+          DRILL_HOST: ${{ inputs.drill_host }}
+        run: |
+          set -euo pipefail
+          taskdef=$(aws ecs describe-task-definition --task-definition "$ECS_MIGRATE_FAMILY" --query 'taskDefinition.taskDefinitionArn' --output text)
+          name=$(aws ecs describe-task-definition --task-definition "$taskdef" --query 'taskDefinition.containerDefinitions[0].name' --output text)
+          read -r -d '' COUNT_JS <<'JS' || true
+          const { PrismaClient } = require('@prisma/client');
+          const models = ['user', 'patientProfile', 'document', 'healthRecord', 'course', 'timelineEvent', 'condition'];
+          (async () => {
+            const live = new PrismaClient({ datasources: { db: { url: process.env.LIVE_URL } } });
+            const copy = new PrismaClient({ datasources: { db: { url: process.env.DATABASE_URL } } });
+            let mismatched = 0, rows = 0;
+            for (const m of models) {
+              const [a, b] = [await live[m].count(), await copy[m].count()];
+              rows += b;
+              if (a !== b) { mismatched++; console.log(m + ' differs'); }
+            }
+            console.log('tables ' + models.length + ' rows ' + rows + ' mismatched ' + mismatched);
+            process.exit(mismatched > 0 || rows === 0 ? 1 : 0);
+          })().catch((e) => { console.error(e.constructor.name); process.exit(2); });
+          JS
+          cmd='export LIVE_URL="$DATABASE_URL"; export DATABASE_URL=$(printf %s "$DATABASE_URL" | sed -E "s#@[^/@]+/#@${DRILL_HOST}:5432/#"); prisma migrate status --schema prisma/schema.prisma && node -e "$COUNT_JS"'
+          overrides=$(jq -cn --arg name "$name" --arg cmd "$cmd" --arg host "$DRILL_HOST" --arg js "$COUNT_JS" \
+            '{containerOverrides:[{name:$name,command:["sh","-c",$cmd],environment:[{name:"DRILL_HOST",value:$host},{name:"COUNT_JS",value:$js}]}]}')
+          start=$(date +%s)
+          arn=$(aws ecs run-task --cluster "$ECS_CLUSTER" --launch-type FARGATE --task-definition "$taskdef" \
+            --network-configuration "awsvpcConfiguration={subnets=[${SUBNETS}],securityGroups=[${SECURITY_GROUP}],assignPublicIp=ENABLED}" \
+            --overrides "$overrides" --query 'tasks[0].taskArn' --output text)
+          aws ecs wait tasks-stopped --cluster "$ECS_CLUSTER" --tasks "$arn"
+          code=$(aws ecs describe-tasks --cluster "$ECS_CLUSTER" --tasks "$arn" --query 'tasks[0].containers[0].exitCode' --output text)
+          echo "Check task finished in $(( $(date +%s) - start ))s with exit code ${code}."
+          [ "$code" = "0" ] || { echo "Migrations not current on the copy, or row counts differ from live dev."; exit 1; }
+          echo "Restore drill check passed: migrations current, core table counts match live dev."
