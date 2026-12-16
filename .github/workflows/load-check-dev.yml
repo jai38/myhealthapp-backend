@@ -63,7 +63,7 @@ jobs:
             echo '```json'
             [ -s load-check.json ] && jq '{checks, pass, totals, phases: [.phases[] | {phase, skipped, total, byStatus, rateLimited, p50, p95, p99, achievedRps}]}' load-check.json
             echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$code"
 
       - uses: actions/upload-artifact@v4
