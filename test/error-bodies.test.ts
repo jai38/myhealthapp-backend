@@ -20,6 +20,7 @@ const ROUTES_WITH_PARAMS = [
   'GET /api/v1/records/:id/reconcile',
   'GET /api/v1/records/:id/reconcile/compare',
   'GET /api/v1/records/:id/tasks',
+  'GET /api/v1/records/:id/links',
   'PATCH /api/v1/patient/allergies/:id/reactions/:reactionId',
   'POST /api/v1/patient/allergies/:id/reactions',
   'POST /api/v1/patient/allergies/:id/restore',
