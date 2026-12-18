@@ -41,6 +41,7 @@ const ROUTES_WITH_PARAMS = [
   'POST /api/v1/courses/:id/complete',
   'POST /api/v1/courses/:id/extend',
   'POST /api/v1/courses/:id/new-course',
+  'POST /api/v1/courses/:id/start',
   'GET /api/v1/courses/:id/intakes',
   'POST /api/v1/courses/:id/intakes',
   'PATCH /api/v1/intakes/:id',

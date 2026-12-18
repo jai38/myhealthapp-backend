@@ -560,6 +560,66 @@ export class MedicineService {
     return course.id;
   }
 
+  /**
+   * Starts an INACTIVE "Prescribed, not started" course inside the caller's transaction: its first schedule version, status
+   * ACTIVE, and the STARTED event on that version's start date (Phase 9 D5). Shared by reconcile `track` and `POST /courses/:id/start`.
+   * It writes no intake entry and no dose: nothing exists before the start date (rule 15).
+   */
+  async activateInactiveIn(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    pid: string,
+    courseId: string,
+    s: NormalizedSchedule,
+    opts: { courseData?: Prisma.CourseUpdateInput; audit?: 'COURSE_CREATED' | 'COURSE_STARTED' } = {},
+  ): Promise<void> {
+    await tx.scheduleVersion.create({ data: { courseId, ...this.versionDataFor(pid, 1, s, null) } });
+    await tx.course.update({ where: { id: courseId }, data: { ...opts.courseData, status: 'ACTIVE', updatedAt: new Date() } });
+    await writeCourseEvent(tx, { pid, courseId, type: 'STARTED', on: s.startDate });
+    await recordMedicineAudit(tx, { userId, kind: opts.audit ?? 'COURSE_CREATED', resourceId: courseId });
+  }
+
+  /** M02 Start Taking: a "Prescribed, not started" course becomes ACTIVE with the schedule the person chose. The same course, not a new one. */
+  async startCourse(
+    userId: string,
+    pid: string,
+    id: string,
+    schedule: ScheduleInput,
+    patch: Partial<DetailsInput> & CourseExtras,
+    ifMatch?: IfMatch,
+  ) {
+    const now = this.clock();
+    const course = await this.loadCourse(pid, id);
+    checkIfMatch(ifMatch, course.updatedAt);
+    if (this.statusOf(course, now) !== 'INACTIVE') throw conflict('COURSE_NOT_INACTIVE', 'Only a medicine that is prescribed and not started can be started');
+    const s = this.normalizeSchedule(schedule, now, {});
+    const { takenFor, suggestedBy, route, systemOfMedicine, ...details } = patch;
+    const touchesDetails = Object.values(details).some((v) => v !== undefined);
+    try {
+      await runTransaction(this.prisma, async (tx) => {
+        await assertFresh(tx, 'courses', id, ifMatch);
+        // Checked again inside the transaction: a second start that got here first leaves this one a 409.
+        const fresh = await tx.course.findFirst({ where: { id, patientProfileId: pid }, select: { status: true } });
+        if (!fresh) throw notFound();
+        if (fresh.status !== 'INACTIVE') throw conflict('COURSE_NOT_INACTIVE', 'Only a medicine that is prescribed and not started can be started');
+        if (touchesDetails) {
+          await tx.courseDetailHistory.create({
+            data: { courseId: id, patientProfileId: pid, kind: course.kind, nameAsWritten: course.nameAsWritten, strength: course.strength, form: course.form, amountPerDose: course.amountPerDose, foodTiming: course.foodTiming, instructions: course.instructions, notes: course.notes },
+          });
+        }
+        const courseData: Prisma.CourseUpdateInput = {};
+        for (const [k, v] of Object.entries({ ...details, takenFor, suggestedBy, route, systemOfMedicine })) {
+          if (v !== undefined) (courseData as Record<string, unknown>)[k] = v;
+        }
+        await this.activateInactiveIn(tx, userId, pid, id, s, { courseData, audit: 'COURSE_STARTED' });
+      });
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') throw conflict('COURSE_NOT_INACTIVE', 'Only a medicine that is prescribed and not started can be started');
+      throw err;
+    }
+    return this.getCourse(pid, id, s.timeZone);
+  }
+
   versionDataFor(pid: string, version: number, s: NormalizedSchedule, effectiveFrom: Date | null) {
     return {
       patientProfileId: pid,

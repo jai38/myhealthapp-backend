@@ -191,6 +191,7 @@ const ROUTE_POLICY: Record<string, Policy> = {
   [`POST ${API}/courses/:id/complete`]: { kind: 'owned', params: { id: 'courseId' }, body: () => ({}) },
   [`POST ${API}/courses/:id/extend`]: { kind: 'owned', params: { id: 'courseId' }, body: () => ({ endDate: '2090-01-01' }) },
   [`POST ${API}/courses/:id/new-course`]: { kind: 'owned', params: { id: 'courseId' }, body: () => ({ schedule: { times: ['09:00'] } }) },
+  [`POST ${API}/courses/:id/start`]: { kind: 'owned', params: { id: 'courseId' }, body: () => ({ schedule: { times: ['09:00'] } }) },
   [`GET ${API}/courses/:id/intakes`]: { kind: 'owned', params: { id: 'courseId' } },
   [`POST ${API}/courses/:id/intakes`]: { kind: 'owned', params: { id: 'courseId' }, body: () => ({ status: 'taken' }) },
   [`PATCH ${API}/intakes/:id`]: { kind: 'owned', params: { id: 'intakeId' }, body: () => ({ status: 'taken' }) },

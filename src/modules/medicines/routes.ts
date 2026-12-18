@@ -86,6 +86,19 @@ const EditDetailsSchema = z
 const NewCourseSchema = z
   .object({ ...Object.fromEntries(Object.entries(detailFields).map(([k, v]) => [k, v.optional()])), ...extraFields, schedule: ScheduleSchema })
   .strict();
+/** M02 Start Taking: the schedule, and the setup sheet's detail fields. The name and kind are not changed here. */
+const StartSchema = z
+  .object({
+    schedule: ScheduleSchema,
+    strength: detailFields.strength,
+    form: detailFields.form,
+    amountPerDose: detailFields.amountPerDose,
+    foodTiming: detailFields.foodTiming,
+    instructions: detailFields.instructions,
+    notes: detailFields.notes,
+    ...extraFields,
+  })
+  .strict();
 const PauseSchema = z.object({ reason: optText(500) }).strict();
 const StopSchema = z.object({ stoppedOn: DATE.optional(), reason: optText(500) }).strict();
 const RemindersSchema = z
@@ -282,6 +295,14 @@ export function createMedicineRouters(service: MedicineService): { courses: Rout
     const { schedule, ...overrides } = parsed.data as { schedule: z.infer<typeof ScheduleSchema> } & Record<string, unknown>;
     const { userId, pid } = who(req);
     res.status(201).json({ data: await service.startNewCourse(userId, pid, String(req.params.id), schedule, stripUndefined(overrides)) });
+  }));
+
+  courses.post('/:id/start', handle(async (req, res) => {
+    const parsed = StartSchema.safeParse(req.body);
+    if (!parsed.success) return invalid(res, parsed.error);
+    const { schedule, ...patch } = parsed.data;
+    const { userId, pid } = who(req);
+    res.status(200).json({ data: await service.startCourse(userId, pid, String(req.params.id), schedule, stripUndefined(patch), readIfMatch(req)) });
   }));
 
   courses.delete('/:id', handle(async (req, res) => {
