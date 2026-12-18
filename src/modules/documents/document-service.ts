@@ -9,14 +9,22 @@ import {
   DocumentRecord,
   DocumentStatus,
 } from './document-repository.js';
+import type { DuplicateOf, ExactCopyFinder } from './exact-copy.js';
 
 export { DocumentRecord, DocumentStatus };
 
 export class DocumentService {
   constructor(
     private readonly storageProvider: StorageProvider,
-    private readonly docRepository: DocumentRepository
+    private readonly docRepository: DocumentRepository,
+    private readonly exactCopies?: ExactCopyFinder,
   ) {}
+
+  /** The patient's own saved record that already holds these exact bytes, if any (S-RX-02 section 7). Never blocks. */
+  async findExactCopy(patientProfileId: string, doc: DocumentRecord): Promise<DuplicateOf | null> {
+    if (!this.exactCopies || doc.kind === 'REPORT') return null;
+    return this.exactCopies.find(patientProfileId, doc);
+  }
 
   /**
    * Initializes a private pre-signed upload intent.

@@ -165,6 +165,7 @@ const ROUTE_POLICY: Record<string, Policy> = {
     body: () => ({ idempotencyKey: 'key-from-b-0001', decisions: [{ lineId: '00000000-0000-4000-8000-000000000001', decision: 'decide_later' }] }),
   },
   [`GET ${API}/records/:id/tasks`]: { kind: 'owned', params: { id: 'readRecordId' } },
+  [`GET ${API}/records/:id/links`]: { kind: 'owned', params: { id: 'readRecordId' } },
   [`GET ${API}/tasks/`]: { kind: 'collection' },
   [`DELETE ${API}/tasks/:id`]: { kind: 'owned', params: { id: 'taskId' } },
 

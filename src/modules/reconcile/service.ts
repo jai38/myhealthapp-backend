@@ -537,6 +537,17 @@ export class ReconcileService {
     const today = ctx ? localDate(ctx.now, DEFAULT_TIME_ZONE) : localDate(this.clock(), DEFAULT_TIME_ZONE);
     const taskByKey = await this.plannedTasks(pid, built.tests.map((t) => t.dedupeKey));
 
+    // The reminder switch of the course a line is tracked as: its current (latest) schedule version. A line with no
+    // course, or a course with no schedule yet ("Prescribed, not started"), carries no flag.
+    const courseIds = [...new Set(loaded.decisions.map((x) => x.courseId).filter((x): x is string => Boolean(x)))];
+    const remindersByCourse = new Map<string, boolean>();
+    if (courseIds.length > 0) {
+      const versions = await this.prisma.scheduleVersion.findMany({ where: { patientProfileId: pid, courseId: { in: courseIds } }, select: { courseId: true, version: true, remindersOn: true } });
+      const latest = new Map<string, { version: number; remindersOn: boolean }>();
+      for (const v of versions) if (!latest.has(v.courseId) || v.version > latest.get(v.courseId)!.version) latest.set(v.courseId, v);
+      for (const [id, v] of latest) remindersByCourse.set(id, v.remindersOn === true);
+    }
+
     const medView = (m: BuiltMedicine) => {
       const d = decisions.get(m.item.id);
       const alert = m.labels.some((l) => isSafety(l.code));
@@ -568,6 +579,7 @@ export class ReconcileService {
         currentUse: { needed: m.currentUseNeeded, answer: d?.currentUse ?? null, answeredAt: d?.currentUseAt ? d.currentUseAt.toISOString() : null },
         requires: { checkedWithDoctor: m.requiresDoctorCheck },
         decision: d ? decisionView(d) : null,
+        ...(d?.courseId && remindersByCourse.has(d.courseId) ? { remindersOn: remindersByCourse.get(d.courseId)! } : {}),
         basis: m.basis,
       };
     };

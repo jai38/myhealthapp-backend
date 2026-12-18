@@ -62,12 +62,14 @@ import { UploadIntentRepository, PrismaUploadIntentRepository } from './modules/
 import { PrescriptionRepository, PrismaPrescriptionRepository } from './modules/prescriptions/prescription-repository.js';
 import { TimelineRepository, PrismaTimelineRepository } from './modules/timeline/timeline-repository.js';
 import { PatientProfileRepository, PrismaPatientProfileRepository } from './modules/auth/patient-profile-repository.js';
+import { PrismaExactCopyFinder } from './modules/documents/exact-copy.js';
 import { createDocumentRouter } from './modules/documents/routes.js';
 import { RecordService } from './modules/records/records.js';
 import type { PdfPageRenderer } from './modules/records/page-render.js';
 import { ReadingService } from './modules/records/reading-service.js';
 import { ReviewService } from './modules/records/review-service.js';
 import { createRecordRouter } from './modules/records/routes.js';
+import { createRecordLinksRouter, RecordLinksService } from './modules/records/links.js';
 import { ReconcileService } from './modules/reconcile/service.js';
 import { createReconcileRouter, createTaskRouter } from './modules/reconcile/routes.js';
 import { createPrescriptionRouter } from './modules/prescriptions/routes.js';
@@ -321,7 +323,7 @@ export const createApp = (options?: AppOptions): Express => {
         : new MockReadingProvider());
 
   const documentService =
-    options?.documentService ?? new DocumentService(storageProvider, docRepo);
+    options?.documentService ?? new DocumentService(storageProvider, docRepo, new PrismaExactCopyFinder(getPrismaClient()));
 
   const readingService = new ReadingService(getPrismaClient(), storageProvider, {
     provider: readingProvider,
@@ -417,6 +419,7 @@ export const createApp = (options?: AppOptions): Express => {
     createRecordsSummaryRouter(getPrismaClient(), options?.now),
     createRecordRouter(new RecordService(getPrismaClient(), storageProvider, readingService, options?.pageRenderer), new ReviewService(getPrismaClient(), readingService)),
     createReconcileRouter(reconcileService),
+    createRecordLinksRouter(new RecordLinksService(getPrismaClient())),
     createCheckReminderRouter(notificationService),
   );
   app.use(`${env.API_PREFIX}/records`, ...patientGuard, recordsRouter);
