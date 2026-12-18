@@ -67,7 +67,8 @@ export function createDocumentRouter(documentService: DocumentService): Router {
         clientChecksum
       );
 
-      res.status(201).json({ data: record });
+      const duplicateOf = await documentService.findExactCopy(patientProfileId, record);
+      res.status(201).json({ data: duplicateOf ? { ...record, duplicateOf } : record });
       return;
     } catch (err: unknown) {
       // A malformed key or another patient's key gets one fixed 404, whether or not the object
