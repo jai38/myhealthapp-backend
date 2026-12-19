@@ -178,7 +178,7 @@ export class ReviewService {
       if (cur && (cur.status === 'queued' || cur.status === 'reading') && Date.now() - cur.updatedAt.getTime() < REREAD_AFTER_MS) {
         return fail(409, 'READING_IN_PROGRESS', 'Reading is still running');
       }
-      if (cur && !discardChecked && cur.items.some((i) => i.origin === 'you' || i.state !== 'needs_check')) {
+      if (cur && !discardChecked && cur.items.some((i) => i.origin === 'you' || i.state !== 'needs_check' || i.fields.some((x) => x.source !== 'read'))) {
         return fail(409, 'READING_HAS_CHECKED_ITEMS', 'Some items are already checked');
       }
       if (cur) await tx.recordReading.update({ where: { id: cur.id }, data: { supersededAt: new Date() } });
