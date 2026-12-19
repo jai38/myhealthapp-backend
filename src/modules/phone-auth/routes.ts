@@ -216,6 +216,7 @@ function signInBody(result: SignInResult) {
       needsSecondFactor: false,
       isNewUser: result.isNewUser,
       profileComplete: result.profileComplete,
+      ...(result.claimAvailable ? { claimAvailable: true } : {}),
       accessToken: result.session.accessToken,
       refreshToken: result.session.refreshToken,
       expiresAt: result.session.expiresAt,

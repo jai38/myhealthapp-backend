@@ -224,7 +224,7 @@ export class RecordService {
         await recordAudit(tx, { userId, kind: 'CREATED', resourceId: record.id });
         // D2: reading starts by itself. The job starts after this transaction commits. Phase 10 D7: with AI reading
         // off, no reading is queued at all (readingStatus stays 'not_read') and the person types the details.
-        const reading = (await this.readings.aiReadingOn(tx, userId))
+        const reading = (await this.readings.aiReadingOn(tx, userId, patientProfileId))
           ? await this.readings.createReading(tx, { recordId: record.id, patientProfileId, userId, requestedType: null })
           : null;
         const row = await tx.healthRecord.findUniqueOrThrow({ where: { id: record.id }, include: recordInclude });

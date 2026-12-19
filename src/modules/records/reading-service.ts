@@ -84,7 +84,14 @@ export class ReadingService {
    * Whether the person has AI reading on (Phase 10 D7). The latest AI_READING consent row decides; with no row, reading
    * counts as on, as built since Phase 5 (the lawyer decides whether launch needs a separate opt-in, O2).
    */
-  async aiReadingOn(tx: Pick<Tx, 'consentRecord'>, userId: string): Promise<boolean> {
+  async aiReadingOn(tx: Pick<Tx, 'consentRecord' | 'patientProfile'>, userId: string, patientProfileId?: string): Promise<boolean> {
+    // Phase 12: the switch that counts belongs to the profile's person. A dependent has no login, so its guardian's switch
+    // on the profile decides (off by default); a managed adult's own consent decides, not the manager's.
+    if (patientProfileId) {
+      const profile = await tx.patientProfile.findUnique({ where: { id: patientProfileId }, select: { userId: true, kind: true, aiReadingEnabled: true } });
+      if (profile?.kind === 'DEPENDENT' && !profile.userId) return profile.aiReadingEnabled;
+      if (profile?.userId) userId = profile.userId;
+    }
     const latest = await tx.consentRecord.findFirst({ where: { userId, kind: 'AI_READING' }, orderBy: { acceptedAt: 'desc' }, select: { action: true } });
     return latest?.action !== 'WITHDRAWN';
   }
@@ -94,7 +101,7 @@ export class ReadingService {
     const genetic = input.requestedType !== null && !typeDef(input.requestedType).contentRead;
     // D7: with AI reading off, nothing is queued. The reading is made already failed (AI_READING_OFF), which is the state
     // the existing "Save Without Reading" path works from: the person types the details themselves.
-    const off = !genetic && !(await this.aiReadingOn(tx, input.userId));
+    const off = !genetic && !(await this.aiReadingOn(tx, input.userId, input.patientProfileId));
     const now = new Date();
     await tx.recordReading.create({
       data: {
@@ -144,7 +151,7 @@ export class ReadingService {
         if (!record) return null;
         // D7: a job queued before AI reading was switched off must not start. Checked here, in the same transaction that
         // claims it, so nothing is dispatched and no provider is called (retries and the stale sweep come through here too).
-        if (!(await this.aiReadingOn(tx, reading.requestedByUserId))) {
+        if (!(await this.aiReadingOn(tx, reading.requestedByUserId, patientProfileId))) {
           await tx.recordReading.update({ where: { id: readingId }, data: { status: 'failed', failureCode: 'AI_READING_OFF', completedAt: new Date() } });
           await syncRecord(tx, record.id);
           return null;

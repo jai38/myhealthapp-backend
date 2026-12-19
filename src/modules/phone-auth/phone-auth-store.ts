@@ -4,7 +4,7 @@ export type ConsentKind = 'TERMS' | 'HEALTH_DATA' | 'AI_READING';
 export type ConsentAction = 'GRANTED' | 'WITHDRAWN';
 /** Phase 10 D1. Anything but ACTIVE answers 401 ACCOUNT_INACTIVE on every authenticated route. */
 export type AccountState = 'ACTIVE' | 'DEACTIVATED' | 'PENDING_DELETION';
-export type OtpPurpose = 'SIGN_IN' | 'PHONE_CHANGE' | 'CURRENT_NUMBER' | 'RECOVERY';
+export type OtpPurpose = 'SIGN_IN' | 'PHONE_CHANGE' | 'CURRENT_NUMBER' | 'RECOVERY' | 'GRANT_CONSENT' | 'GUARDIAN_CONSENT';
 export type OtpChannel = 'WHATSAPP' | 'SMS';
 
 export interface OtpRequestRow {
@@ -20,6 +20,8 @@ export interface OtpRequestRow {
   channel: OtpChannel;
   /** PHONE_CHANGE only: the account moving to this number. */
   userId: string | null;
+  /** GRANT_CONSENT and GUARDIAN_CONSENT (Phase 12): the one grant (or child creation) this code can confirm. */
+  subjectId?: string | null;
   expiresAt: Date;
   attempts: number;
   consumedAt: Date | null;
@@ -154,7 +156,7 @@ export interface PhoneAuthStore {
   // Codes
   createOtpRequest(
     row: Omit<OtpRequestRow, 'id' | 'createdAt' | 'attempts' | 'consumedAt' | 'cancelledAt' | 'delivery' | 'providerMessageId' | 'purpose' | 'userId'> &
-      Partial<Pick<OtpRequestRow, 'purpose' | 'userId' | 'channel'>>,
+      Partial<Pick<OtpRequestRow, 'purpose' | 'userId' | 'channel' | 'subjectId'>>,
     now: Date,
   ): Promise<OtpRequestRow>;
   cancelOpenOtpRequests(phoneHmac: string, now: Date): Promise<void>;

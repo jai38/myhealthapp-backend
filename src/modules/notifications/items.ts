@@ -18,6 +18,11 @@ export const ITEM_TYPES = [
   'account_restored',
   'phone_changed',
   'download_ready',
+  'family_request',
+  'family_access_removed',
+  'family_turns_18',
+  'family_claimed',
+  'family_not_confirmed',
 ] as const;
 export type ItemType = (typeof ITEM_TYPES)[number];
 export type GroupKind = 'attention' | 'updates';
@@ -34,6 +39,11 @@ export const GROUP_OF: Record<ItemType, GroupKind> = {
   account_restored: 'updates',
   phone_changed: 'updates',
   download_ready: 'attention',
+  family_request: 'attention',
+  family_access_removed: 'updates',
+  family_turns_18: 'attention',
+  family_claimed: 'updates',
+  family_not_confirmed: 'updates',
 };
 
 export type DoneReason =
@@ -47,7 +57,9 @@ export type DoneReason =
   | 'phone_reviewed'
   | 'code_renewed'
   | 'downloaded'
-  | 'expired';
+  | 'expired'
+  | 'answered'
+  | 'handed_over';
 
 const DONE_LABEL: Record<DoneReason, string> = {
   record_checked: 'Record checked',
@@ -61,11 +73,13 @@ const DONE_LABEL: Record<DoneReason, string> = {
   code_renewed: 'New recovery code made',
   downloaded: 'Downloaded',
   expired: 'Expired',
+  answered: 'Answered',
+  handed_over: 'Handed over',
 };
 export const doneLabel = (reason: string | null): string | null => (reason && reason in DONE_LABEL ? DONE_LABEL[reason as DoneReason] : reason ? 'Done' : null);
 
 /** Where the app opens the item (NB-01 section 3, "Opens"). */
-export type Opens = 'record_review' | 'record_check' | 'upload_retry' | 'course' | 'signed_in_phones' | 'recovery_code' | 'medications_scheduled' | 'profile' | 'download_data';
+export type Opens = 'record_review' | 'record_check' | 'upload_retry' | 'course' | 'signed_in_phones' | 'recovery_code' | 'medications_scheduled' | 'profile' | 'download_data' | 'family_request' | 'family_access' | 'family_handover' | 'today';
 const OPENS: Record<ItemType, Opens> = {
   record_ready: 'record_review',
   record_check_reminder: 'record_check',
@@ -78,12 +92,17 @@ const OPENS: Record<ItemType, Opens> = {
   account_restored: 'profile',
   phone_changed: 'profile',
   download_ready: 'download_data',
+  family_request: 'family_request',
+  family_access_removed: 'family_access',
+  family_turns_18: 'family_handover',
+  family_claimed: 'family_access',
+  family_not_confirmed: 'today',
 };
 export const opensOf = (type: ItemType): Opens => OPENS[type];
 
 /** The quick answers an item offers. "not_me" opens that phone's sign-out sheet in the app; the server does nothing for it. */
 export const actionsOf = (type: ItemType): string[] =>
-  type === 'new_phone' ? ['this_was_me', 'not_me'] : type === 'course_ended' ? ['extend', 'finished'] : [];
+  type === 'new_phone' ? ['this_was_me', 'not_me'] : type === 'course_ended' ? ['extend', 'finished'] : type === 'family_request' ? ['allow', 'decline'] : [];
 
 const NOUN: Record<string, string> = {
   prescription: 'prescription',
@@ -177,5 +196,31 @@ export function renderItem(type: ItemType, params: Params, ctx: RenderCtx): { ti
     // Phase 10 D8: no counts, names or sizes. There is no push for it (Phase 8 D9).
     case 'download_ready':
       return { title: 'Your Ayoreni file is ready', detail: null };
+    // Phase 12: names are plain names the person already sees in the app (never a medicine or a value); ids stay in params.
+    case 'family_request': {
+      const who = str(params.requesterName) ?? 'Someone';
+      const detail = params.accessLevel === 'VIEW' ? 'View only' : params.role === 'GUARDIAN' ? 'As a guardian' : 'Full access';
+      return { title: params.role === 'GUARDIAN' ? `${who} asks you to be a guardian` : `${who} wants to manage your profile`, detail };
+    }
+    case 'family_access_removed': {
+      const who = str(params.name) ?? 'Someone';
+      if (params.direction === 'you_were_removed') return { title: `Your access to ${who}'s profile was removed`, detail: null };
+      if (params.direction === 'declined') return { title: `${who} declined your request`, detail: null };
+      return { title: `${who} stopped managing your profile`, detail: null };
+    }
+    case 'family_turns_18': {
+      const who = str(params.name) ?? 'Your child';
+      return { title: `${who} turns 18`, detail: 'Hand over their profile' };
+    }
+    case 'family_claimed': {
+      const who = str(params.name) ?? 'Your child';
+      if (params.outcome === 'cancelled') return { title: `${who}'s handover was cancelled`, detail: 'Too many wrong tries' };
+      return { title: `${who} took over their profile`, detail: 'They decide who keeps access' };
+    }
+    case 'family_not_confirmed': {
+      const who = str(params.name) ?? 'A dose';
+      const at = str(params.timeLabel);
+      return { title: at ? `${who}'s ${at} dose is not confirmed yet` : `${who}: a dose is not confirmed yet`, detail: null };
+    }
   }
 }

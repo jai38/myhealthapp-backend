@@ -285,7 +285,7 @@ describe('Phase 12 B1: migration 0019 on a database with existing data', () => {
       fs.copyFileSync(path.resolve('prisma/schema.prisma'), path.join(root, 'schema.prisma'));
       fs.mkdirSync(path.join(root, 'migrations'));
       fs.copyFileSync(path.join(migrations, 'migration_lock.toml'), path.join(root, 'migrations/migration_lock.toml'));
-      const all = fs.readdirSync(migrations).filter((n) => /^\d{4}_/.test(n)).sort();
+      const all = fs.readdirSync(migrations).filter((n) => /^\d{4}_/.test(n) && n <= '0019_family_profiles').sort();
       expect(all[all.length - 1]).toBe('0019_family_profiles');
       for (const name of all.slice(0, -1)) fs.cpSync(path.join(migrations, name), path.join(root, 'migrations', name), { recursive: true });
       deploy();
