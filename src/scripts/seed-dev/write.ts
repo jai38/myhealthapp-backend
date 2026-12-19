@@ -175,7 +175,7 @@ export async function writeWorld(prisma: PrismaClient, world: World, opts: Write
     ['users', () => inChunks(world.users, (data) => prisma.user.createMany({ data }))],
     ['patient profiles', () => inChunks(world.profiles, (data) => prisma.patientProfile.createMany({ data }))],
     // Each seeded patient is owned by the account that created it (Phase 6 access table).
-    ['patient access', () => inChunks(world.profiles.map((p) => ({ userId: p.userId, patientProfileId: p.id!, role: 'OWNER' as const })), (data) => prisma.patientAccess.createMany({ data }))],
+    ['patient access', () => inChunks(world.profiles.filter((p) => p.userId).map((p) => ({ userId: p.userId!, patientProfileId: p.id!, role: 'OWNER' as const })), (data) => prisma.patientAccess.createMany({ data }))],
     ['documents', () => inChunks(world.documents, (data) => prisma.document.createMany({ data }))],
     ['upload intents', () => inChunks(world.uploadIntents, (data) => prisma.uploadIntent.createMany({ data }))],
     ['prescriptions', () => inChunks(world.prescriptions, (data) => prisma.prescription.createMany({ data }))],

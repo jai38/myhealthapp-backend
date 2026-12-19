@@ -225,7 +225,7 @@ describe('Plan v2 Phase 3 T1: implants and the emergency contact', () => {
       const text = JSON.stringify(rows);
       for (const planted of PLANTED) expect(text).not.toContain(planted);
       // Only these columns exist, so nothing else can carry a value.
-      expect(Object.keys(rows[0]!).sort()).toEqual(['action', 'createdAt', 'id', 'resourceId', 'resourceType', 'userId']);
+      expect(Object.keys(rows[0]!).sort()).toEqual(['action', 'createdAt', 'id', 'patientProfileId', 'resourceId', 'resourceType', 'userId']);
     });
 
     it('refused and not-found calls write no audit row', async () => {

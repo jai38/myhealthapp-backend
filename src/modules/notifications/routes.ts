@@ -4,7 +4,7 @@ import { fieldErrors } from '../../middleware/validation.js';
 import { requireUuidParams } from '../../middleware/ids.js';
 import { MedicineError, type MedicineService } from '../medicines/service.js';
 import { isExpoPushToken } from './push.js';
-import { NotificationError, type NotificationService } from './service.js';
+import { NotificationError, type NotificationService, type Viewer } from './service.js';
 
 function invalid(res: Response, error: z.ZodError): void {
   res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid request', fields: fieldErrors(error) } });
@@ -27,6 +27,8 @@ function handle(fn: (req: Request, res: Response) => Promise<void>): RequestHand
 }
 
 const who = (req: Request) => ({ userId: req.authContext!.userId, pid: req.authContext!.patientProfileId });
+/** Phase 12: on a profile managed through a grant, read and dismissed marks are the viewer's own. */
+const viewerOf = (req: Request): Viewer => ({ userId: req.authContext!.userId, managed: req.authContext!.access !== undefined && req.authContext!.access !== 'OWNER' });
 const noBody = (req: Request, res: Response): boolean => {
   if (req.body && Object.keys(req.body).length > 0) {
     invalid(res, new z.ZodError([{ code: 'custom', path: [], message: 'No fields are accepted' }]));
@@ -42,30 +44,30 @@ export function createNotificationRouter(service: NotificationService, medicines
 
   router.get('/', handle(async (req, res) => {
     const { userId, pid } = who(req);
-    res.status(200).json({ data: await service.feed(userId, pid) });
+    res.status(200).json({ data: await service.feed(userId, pid, viewerOf(req)) });
   }));
 
   router.post('/read-all', handle(async (req, res) => {
     if (!noBody(req, res)) return;
     const { userId, pid } = who(req);
-    res.status(200).json({ data: await service.readAll(userId, pid) });
+    res.status(200).json({ data: await service.readAll(userId, pid, viewerOf(req)) });
   }));
 
   router.post('/:id/read', handle(async (req, res) => {
     if (!noBody(req, res)) return;
-    res.status(200).json({ data: await service.markRead(who(req).pid, String(req.params.id)) });
+    res.status(200).json({ data: await service.markRead(who(req).pid, String(req.params.id), viewerOf(req)) });
   }));
 
   router.post('/:id/dismiss', handle(async (req, res) => {
     if (!noBody(req, res)) return;
     const { userId, pid } = who(req);
-    res.status(200).json({ data: await service.dismiss(userId, pid, String(req.params.id)) });
+    res.status(200).json({ data: await service.dismiss(userId, pid, String(req.params.id), viewerOf(req)) });
   }));
 
   router.post('/:id/undo-dismiss', handle(async (req, res) => {
     if (!noBody(req, res)) return;
     const { userId, pid } = who(req);
-    res.status(200).json({ data: await service.undoDismiss(userId, pid, String(req.params.id)) });
+    res.status(200).json({ data: await service.undoDismiss(userId, pid, String(req.params.id), viewerOf(req)) });
   }));
 
   router.post('/:id/this-was-me', handle(async (req, res) => {

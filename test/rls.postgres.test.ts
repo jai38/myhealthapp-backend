@@ -141,7 +141,8 @@ describe.skipIf(!ADMIN_URL)('row-level security on Postgres', () => {
       SELECT c.relname AS table, c.relrowsecurity AS rls, c.relforcerowsecurity AS forced
       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = current_schema() AND c.relkind = 'r'
-        AND (c.relname = 'prescription_items' OR c.relname = 'patient_profiles' OR EXISTS (
+        AND c.relname NOT IN ('audit_events', 'profile_invites', 'profile_claims') -- the acting-profile log and the two system-only tables (rls-coverage.test.ts)
+        AND (c.relname IN ('prescription_items', 'patient_profiles', 'notification_user_states') OR EXISTS (
           SELECT 1 FROM information_schema.columns col
           WHERE col.table_schema = n.nspname AND col.table_name = c.relname AND col.column_name = 'patient_profile_id'))`);
     expect(rows.length).toBeGreaterThanOrEqual(11);

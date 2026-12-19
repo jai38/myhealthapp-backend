@@ -8,18 +8,19 @@ import { rlsSettings, runAsPatient, runAsSystem, asSystem, currentPatientContext
 
 describe('Invariant: no patient context means no access', () => {
   it('outside any scope the settings carry no patient and no bypass', () => {
-    expect(rlsSettings()).toEqual({ patientId: '', bypass: 'off' });
+    expect(rlsSettings()).toEqual({ patientId: '', userId: '', bypass: 'off' });
   });
 
   it('a patient scope is bound to that patient with no bypass', () => {
     expect(runAsPatient('11111111-1111-4111-8111-111111111111', () => rlsSettings())).toEqual({
       patientId: '11111111-1111-4111-8111-111111111111',
+      userId: '',
       bypass: 'off',
     });
   });
 
   it('only runAsSystem turns the bypass on, and only inside its scope', async () => {
-    expect(runAsSystem(() => rlsSettings())).toEqual({ patientId: '', bypass: 'on' });
+    expect(runAsSystem(() => rlsSettings())).toEqual({ patientId: '', userId: '', bypass: 'on' });
     await runAsSystem(async () => {
       await new Promise((r) => setTimeout(r, 2));
       expect(rlsSettings().bypass).toBe('on');

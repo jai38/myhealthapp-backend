@@ -563,7 +563,7 @@ describe('Plan v2 Phase 5 T1: reading', () => {
       for (const code of ['HEALTH_RECORD_READING_QUEUED', 'HEALTH_RECORD_READ', 'HEALTH_RECORD_TYPE_CONFIRMED', 'HEALTH_RECORD_ITEM_EDITED', 'HEALTH_RECORD_ITEM_ADDED', 'HEALTH_RECORD_SAVED']) {
         expect(actions).toContain(code);
       }
-      for (const row of audit) expect(Object.keys(row).sort()).toEqual(['action', 'createdAt', 'id', 'resourceId', 'resourceType', 'userId']);
+      for (const row of audit) expect(Object.keys(row).sort()).toEqual(['action', 'createdAt', 'id', 'patientProfileId', 'resourceId', 'resourceType', 'userId']);
       const everything = JSON.stringify(audit) + lines.join('\n');
       for (const planted of Object.values(PLANTED)) expect(everything).not.toContain(planted);
       expect(everything).not.toContain('Asha Test');

@@ -333,7 +333,7 @@ describe('Plan v2 Phase 4 T1: health records', () => {
       for (const row of audit) {
         expect(row.userId).toBe(a.userId);
         expect(row.resourceId).toBe(rec.id);
-        expect(Object.keys(row).sort()).toEqual(['action', 'createdAt', 'id', 'resourceId', 'resourceType', 'userId']);
+        expect(Object.keys(row).sort()).toEqual(['action', 'createdAt', 'id', 'patientProfileId', 'resourceId', 'resourceType', 'userId']);
       }
       const everything = JSON.stringify(audit) + lines.join('\n');
       for (const planted of [PLANTED.filename, PLANTED.diagnosis]) expect(everything).not.toContain(planted);

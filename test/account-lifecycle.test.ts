@@ -150,7 +150,7 @@ describe('Phase 10 T1: deactivate and delete (D1, D2, D3)', () => {
     expect(await sys(() => getPrismaClient().patientProfile.count({ where: { userId: a.userId } }))).toBe(1);
     const audit = await db.audit(a.userId);
     expect(audit.filter((r) => r.action === 'ACCOUNT_DEACTIVATED')).toHaveLength(1);
-    for (const row of audit) expect(Object.keys(row).sort()).toEqual(['action', 'createdAt', 'id', 'resourceId', 'resourceType', 'userId']);
+    for (const row of audit) expect(Object.keys(row).sort()).toEqual(['action', 'createdAt', 'id', 'patientProfileId', 'resourceId', 'resourceType', 'userId']);
   });
 
   it('a deactivated account\'s access token gets 401 ACCOUNT_INACTIVE on a patient route, the account route and every other authenticated one', async () => {
@@ -585,7 +585,7 @@ describe('Phase 10 T1: coming back (D4, D5)', () => {
     const reply = await verify(c, P(40), a.dev);
     await publicPost(c, '/auth/account/reactivate', { actionToken: reply.actionToken });
     for (const row of await db.audit(a.userId)) {
-      expect(Object.keys(row).sort()).toEqual(['action', 'createdAt', 'id', 'resourceId', 'resourceType', 'userId']);
+      expect(Object.keys(row).sort()).toEqual(['action', 'createdAt', 'id', 'patientProfileId', 'resourceId', 'resourceType', 'userId']);
       expect(row.action).toMatch(/^[A-Z_]+$/);
     }
   });

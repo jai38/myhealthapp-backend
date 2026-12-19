@@ -12,7 +12,7 @@ import { exportKey, type ExportStore } from '../../src/modules/account/export/ex
 import request from 'supertest';
 import { PDFDocument } from 'pdf-lib';
 import type { Express } from 'express';
-import { createApp } from '../../src/app.js';
+import { createApp, type AppOptions } from '../../src/app.js';
 import { MemoryStorageProvider } from '../../src/modules/storage/storage-provider.js';
 import { MockReadingProvider } from '../../src/modules/ai-extraction/mock-provider.js';
 import { getPrismaClient } from '../../src/modules/persistence/database.js';
@@ -58,6 +58,8 @@ export async function buildWorld(
   readingProvider?: MockReadingProvider,
   /** Fixed patient ids, for suites that build key shapes at collection time. */
   ids: { A?: string; B?: string } = {},
+  /** Extra app options, such as `familyProfilesEnabled`. */
+  appOptions: Partial<AppOptions> = {},
 ): Promise<World> {
   const A = await createPatient({ patientProfileId: ids.A });
   const B = await createPatient({ patientProfileId: ids.B });
@@ -65,6 +67,7 @@ export async function buildWorld(
   const app = createApp({
     storageProvider: storage,
     readingProvider: readingProvider ?? new MockReadingProvider(),
+    ...appOptions,
   });
   return {
     app,

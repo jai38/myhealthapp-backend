@@ -34,16 +34,26 @@ function prismaInputError(err: unknown): { status: number; code: string; message
         return { status: 404, code: 'NOT_FOUND', message: 'Not found' };
       case 'P2000': // value too long for the column
         return { status: 400, code: 'VALIDATION_ERROR', message: 'A value in the request is not valid' };
-      case 'P2010': // raw query failed: only the NUL-byte case is the caller's fault
+      case 'P2010': // raw query failed: the scope lock or the NUL-byte case; anything else is a fault
+        if (scopeDenied(err.meta) || scopeDenied(err.message)) return { status: 404, code: 'NOT_FOUND', message: 'Not found' };
         return invalidText(err.meta?.code) ? validationError() : null;
       default:
         return null;
     }
   }
   if (err instanceof Prisma.PrismaClientUnknownRequestError) {
+    if (scopeDenied(err.message)) return { status: 404, code: 'NOT_FOUND', message: 'Not found' };
     return invalidText(err.message) ? validationError() : null;
   }
   return null;
+}
+
+/**
+ * Phase 12: app_set_scope refused the request's patient/user pair, because the user's access ended after the guard
+ * checked it (a revoke committed mid-request). That is the same answer as no access: 404 (rule 4).
+ */
+function scopeDenied(value: unknown): boolean {
+  return /app_set_scope_denied/.test(typeof value === 'string' ? value : JSON.stringify(value ?? ''));
 }
 
 function validationError() {

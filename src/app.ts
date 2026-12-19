@@ -4,11 +4,15 @@ import helmet from 'helmet';
 import { env } from './config/env.js';
 import { createAuthMiddleware, requireCompletedAccount, type AccountStateLookup } from './middleware/auth.js';
 import { isUuid } from './middleware/ids.js';
+import { PrismaPatientAccessRepository, type PatientAccessRepository } from './modules/access/patient-access.js';
 import {
-  PrismaPatientAccessRepository,
-  requirePatientAccess,
-  type PatientAccessRepository,
-} from './modules/access/patient-access.js';
+  PrismaGrantRepository,
+  enforceAccessLevel,
+  ownerOnly,
+  requireExportAccess,
+  resolveActingProfile,
+  type GrantRepository,
+} from './modules/access/acting-profile.js';
 import { PhoneAuthService } from './modules/phone-auth/phone-auth-service.js';
 import { HealthProfileService, type IdentityFacts } from './modules/health-profile/service.js';
 import {
@@ -61,7 +65,7 @@ import { DocumentRepository, PrismaDocumentRepository } from './modules/document
 import { UploadIntentRepository, PrismaUploadIntentRepository } from './modules/documents/upload-intent-repository.js';
 import { PrescriptionRepository, PrismaPrescriptionRepository } from './modules/prescriptions/prescription-repository.js';
 import { TimelineRepository, PrismaTimelineRepository } from './modules/timeline/timeline-repository.js';
-import { PatientProfileRepository, PrismaPatientProfileRepository } from './modules/auth/patient-profile-repository.js';
+import { PatientProfileRepository, PrismaPatientProfileRepository, patientNameOrNull } from './modules/auth/patient-profile-repository.js';
 import { PrismaExactCopyFinder } from './modules/documents/exact-copy.js';
 import { createDocumentRouter } from './modules/documents/routes.js';
 import { RecordService } from './modules/records/records.js';
@@ -133,6 +137,12 @@ export interface AppOptions {
   smsSender?: SmsSender;
   /** The single access guard's store (Phase 6). */
   patientAccessRepo?: PatientAccessRepository;
+  /** Phase 12: the guard's grant lookup. Tests pass a double; the default reads profile_grants. */
+  grantRepo?: GrantRepository;
+  /** Phase 12: overrides FAMILY_PROFILES_ENABLED (tests). Off: grants are ignored, only the caller's own profile can be named. */
+  familyProfilesEnabled?: boolean;
+  /** Phase 12: overrides FAMILY_APP_VERSION (tests). From this version a missing X-Profile-Id is 400 PROFILE_REQUIRED. */
+  familyAppVersion?: string;
   /** S04 health profile and allergies (Phase 6). */
   healthProfileStore?: HealthProfileStore;
   /** Phase 8 D9: the server push sender. Tests pass a fake; the default is off unless EXPO_ACCESS_TOKEN is set. */
@@ -197,6 +207,8 @@ export const createApp = (options?: AppOptions): Express => {
     cors({
       origin: env.CLIENT_URL === '*' ? true : env.CLIENT_URL,
       credentials: true,
+      // The web build checks the echoed profile before it writes to a profile's cache.
+      exposedHeaders: ['X-Profile-Id'],
     })
   );
 
@@ -275,7 +287,25 @@ export const createApp = (options?: AppOptions): Express => {
   const patientAccessRepo =
     options?.patientAccessRepo ??
     asSystem(new PrismaPatientAccessRepository(getPrismaClient()));
-  const patientGuard = [authMiddleware, requirePatientAccess(patientAccessRepo), requireCompletedAccount];
+  const grantRepo = options?.grantRepo ?? asSystem(new PrismaGrantRepository(getPrismaClient()));
+  const patientGuard = [
+    authMiddleware,
+    resolveActingProfile(patientAccessRepo, grantRepo, {
+      enabled: options?.familyProfilesEnabled ?? env.FAMILY_PROFILES_ENABLED,
+      requiredFromVersion: options?.familyAppVersion ?? env.FAMILY_APP_VERSION,
+    }),
+    enforceAccessLevel(env.API_PREFIX),
+    requireCompletedAccount,
+  ];
+  // Routes that act on the login (devices, phone, recovery code, account, consents) take no acting profile: an
+  // X-Profile-Id other than the caller's own is 404. Same signature as authMiddleware, so the routers need no change.
+  const ownerOnlyCheck = ownerOnly();
+  const ownerAuth: typeof authMiddleware = async (req, res, next) => {
+    await authMiddleware(req, res, (err?: unknown) => {
+      if (err) return next(err);
+      ownerOnlyCheck(req, res, next);
+    });
+  };
 
   // Repositories: every environment, tests included, uses the Prisma (PostgreSQL) ones.
   const patientProfileRepo: PatientProfileRepository =
@@ -359,11 +389,11 @@ export const createApp = (options?: AppOptions): Express => {
   app.locals.exportStore = exportStore;
 
   app.use(`${env.API_PREFIX}/auth`, createPhoneAuthRouter(phoneAuth));
-  app.use(`${env.API_PREFIX}/auth`, createPhoneAccountRouter(phoneAuth, authMiddleware, (userId) => exportService.deletionWaiting(userId)));
-  app.use(`${env.API_PREFIX}/auth/devices/current`, createDeviceSettingsRouter(notificationService, authMiddleware));
+  app.use(`${env.API_PREFIX}/auth`, createPhoneAccountRouter(phoneAuth, ownerAuth, (userId) => exportService.deletionWaiting(userId)));
+  app.use(`${env.API_PREFIX}/auth/devices/current`, createDeviceSettingsRouter(notificationService, ownerAuth));
   app.use(
     `${env.API_PREFIX}/auth`,
-    createAuthRouter(authAdapter, authMiddleware, {
+    createAuthRouter(authAdapter, ownerAuth, {
       // The account summary runs behind the sign-in token only, with no patient scope.
       // Plan v2 Phase 10 D6: DELETE /auth/account is gone; deletion is POST /account/deletion and the purge job.
       patientProfileRepo: asSystem(patientProfileRepo),
@@ -402,7 +432,7 @@ export const createApp = (options?: AppOptions): Express => {
 
   // Module routers mounted under API_PREFIX
   // Phase 10: deactivate, delete with a 30-day window, and the closed pauses.
-  app.use(`${env.API_PREFIX}/account`, createAccountRouter(phoneAuth.lifecycle, authMiddleware, patientGuard, exportService));
+  app.use(`${env.API_PREFIX}/account`, createAccountRouter(phoneAuth.lifecycle, ownerAuth, patientGuard, exportService, requireExportAccess));
   app.use(
     `${env.API_PREFIX}/documents`,
     ...patientGuard,
@@ -448,12 +478,20 @@ export const createApp = (options?: AppOptions): Express => {
   app.use(`${env.API_PREFIX}/medicine-records`, ...patientGuard, medicine.records);
 
   // S04 health profile and allergies (Phase 6 tasks 5 and 6), behind the access guard.
-  // The S03 facts for the signed-in account: shared by the health profile and the emergency card.
-  const identityFacts = async (userId: string, patientProfileId: string): Promise<IdentityFacts> => {
-    const phone = await phoneAuth.accountSummary(userId);
+  // The S03 facts of the ACTING profile (Phase 12): its own name, date of birth, gender and phone, never the signed-in
+  // user's. Shared by the health profile and the emergency card. Acting for Mom must never print the manager's identity.
+  const identityFacts = async (_userId: string, patientProfileId: string): Promise<IdentityFacts> => {
+    const profile = isUuid(patientProfileId)
+      ? await runAsSystem(async () => await getPrismaClient().patientProfile.findUnique({ where: { id: patientProfileId }, select: { userId: true, fullName: true, dateOfBirth: true, gender: true } }))
+      : null;
+    const phone = profile?.userId ? await phoneAuth.accountSummary(profile.userId) : null;
     if (phone) {
       const p = phone.profileComplete ? phone.profile : null;
       return { fullName: p?.fullName ?? null, dateOfBirth: p?.dateOfBirth ?? null, gender: p?.gender ?? null, phone: phone.phone };
+    }
+    if (profile && !profile.userId) {
+      // A dependent has no login and no phone; its name, date of birth and gender were all given at creation.
+      return { fullName: patientNameOrNull(profile.fullName), dateOfBirth: profile.dateOfBirth ? profile.dateOfBirth.toISOString().slice(0, 10) : null, gender: profile.gender ?? null, phone: null };
     }
     // Email accounts: the name only (no S03 date of birth or gender, and no verified phone).
     return { fullName: (await patientProfileRepo.findFullName(patientProfileId)) ?? null, dateOfBirth: null, gender: null, phone: null };

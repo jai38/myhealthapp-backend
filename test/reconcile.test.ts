@@ -834,7 +834,7 @@ describe('Plan v2 Phase 7 T1: reconcile, tasks and allergy detail', () => {
       expect(codes).toEqual(expect.arrayContaining(['RECONCILE_TRACKED', 'RECONCILE_STOPPED', 'TASK_ADDED', 'RECONCILE_CONFIRMED', 'RECONCILE_CURRENT_USE_ANSWERED']));
       const blob = JSON.stringify(rows);
       for (const secret of ['Secret', 'private', '09:00', '2027-02-02', 'Private follow-up']) expect(blob).not.toContain(secret);
-      for (const r of rows) expect(Object.keys(r).sort()).toEqual(['action', 'createdAt', 'id', 'resourceId', 'resourceType', 'userId']);
+      for (const r of rows) expect(Object.keys(r).sort()).toEqual(['action', 'createdAt', 'id', 'patientProfileId', 'resourceId', 'resourceType', 'userId']);
     });
   });
 

@@ -65,16 +65,28 @@ export function getPrismaClient(): PrismaClient {
   return prismaInstance;
 }
 
+/**
+ * Phase 12 audit: every audit row written inside a patient scope carries the acting profile, so no call site passes it by
+ * hand. The actor (`userId`) is already the verified token's user. An id set by the caller wins.
+ */
+function withActingProfile(model: string | undefined, operation: string, args: any): any {
+  if (model !== 'AuditEvent' || (operation !== 'create' && operation !== 'createMany')) return args;
+  const patientProfileId = currentPatientContext()?.patientProfileId;
+  if (!patientProfileId || !args?.data) return args;
+  const stamp = (row: Record<string, unknown>) => (row.patientProfileId === undefined ? { ...row, patientProfileId } : row);
+  return { ...args, data: Array.isArray(args.data) ? args.data.map(stamp) : stamp(args.data) };
+}
+
 export function withRowLevelSecurity(base: PrismaClient): PrismaClient {
   const scoped = base.$extends({
     query: {
       $allModels: {
-        async $allOperations({ args, query }) {
-          if (currentPatientContext()?.inTransaction) return query(args);
-          const { patientId, bypass } = rlsSettings();
+        async $allOperations({ model, operation, args, query }) {
+          if (currentPatientContext()?.inTransaction) return query(withActingProfile(model, operation, args));
+          const { patientId, userId, bypass } = rlsSettings();
           const [, result] = await base.$transaction([
-            base.$executeRaw`SELECT set_config('app.patient_id', ${patientId}, true), set_config('app.rls_bypass', ${bypass}, true)`,
-            query(args),
+            base.$executeRaw`SELECT app_set_scope(${patientId}, ${userId}, ${bypass})`,
+            query(withActingProfile(model, operation, args)),
           ]);
           return result;
         },
@@ -91,12 +103,12 @@ export function withRowLevelSecurity(base: PrismaClient): PrismaClient {
  * transaction. Test doubles without RLS just run the transaction.
  */
 export async function runTransaction<T>(prisma: PrismaClient, fn: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
-  const { patientId, bypass } = rlsSettings();
+  const { patientId, userId, bypass } = rlsSettings();
   const scoped = rlsClients.has(prisma);
   return runInTransactionScope(() =>
     prisma.$transaction(async (tx: Prisma.TransactionClient) => {
       if (scoped) {
-        await tx.$executeRaw`SELECT set_config('app.patient_id', ${patientId}, true), set_config('app.rls_bypass', ${bypass}, true)`;
+        await tx.$executeRaw`SELECT app_set_scope(${patientId}, ${userId}, ${bypass})`;
       }
       return fn(tx);
     }),

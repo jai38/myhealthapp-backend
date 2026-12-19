@@ -979,7 +979,7 @@ describe('Plan v2 T4: recovery and devices', () => {
         expect(actions, expected).toContain(expected);
       }
       for (const e of events) {
-        expect(Object.keys(e).sort()).toEqual(['action', 'createdAt', 'resourceId', 'resourceType', 'userId']);
+        expect(Object.keys(e).sort()).toEqual(['action', 'createdAt', 'patientProfileId', 'resourceId', 'resourceType', 'userId']);
         expect(e.action).toMatch(/^[A-Z_]+$/);
         const text = JSON.stringify(e);
         expect(text).not.toMatch(/\+?91987650|Asha|Testmodel|AAAA|BBBB/);

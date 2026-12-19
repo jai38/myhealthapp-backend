@@ -11,6 +11,12 @@ import { AsyncLocalStorage } from 'node:async_hooks';
  */
 export interface PatientContext {
   patientProfileId?: string;
+  /**
+   * The signed-in user the request acts as (from the verified token). With a patient, the database lock
+   * (app_set_scope) refuses the scope unless this user holds the patient's OWNER row or an ACTIVE grant.
+   * Without a patient it only feeds the read-only `grantee_self` policy on profile_grants.
+   */
+  userId?: string;
   /** Trusted system code, entered only through runAsSystem. */
   system?: boolean;
   /** Set inside an interactive transaction, which has already told Postgres the scope. */
@@ -19,8 +25,14 @@ export interface PatientContext {
 
 const storage = new AsyncLocalStorage<PatientContext>();
 
-export function runAsPatient<T>(patientProfileId: string, fn: () => T): T {
-  return storage.run({ patientProfileId }, fn);
+/** `userId` is passed by the access guard on every request. Workers and tests that carry no user leave it out. */
+export function runAsPatient<T>(patientProfileId: string, fn: () => T, userId?: string): T {
+  return storage.run({ patientProfileId, ...(userId ? { userId } : {}) }, fn);
+}
+
+/** A signed-in user with no patient scope: sees no patient rows, and only their own links in profile_grants. */
+export function runAsUser<T>(userId: string, fn: () => T): T {
+  return storage.run({ userId }, fn);
 }
 
 /** Explicit, auditable bypass for trusted code. Callers: sign-in stores, access guard lookup, result consumer, seed. */
@@ -47,10 +59,10 @@ export function runInTransactionScope<T>(fn: () => T): T {
   return storage.run({ ...(storage.getStore() ?? {}), inTransaction: true }, fn);
 }
 
-/** The two Postgres settings the RLS policies read, for the current context. */
-export function rlsSettings(): { patientId: string; bypass: 'on' | 'off' } {
+/** The three Postgres settings the RLS policies read, for the current context. */
+export function rlsSettings(): { patientId: string; userId: string; bypass: 'on' | 'off' } {
   const ctx = storage.getStore();
-  if (ctx?.patientProfileId) return { patientId: ctx.patientProfileId, bypass: 'off' };
+  if (ctx?.patientProfileId) return { patientId: ctx.patientProfileId, userId: ctx.userId ?? '', bypass: 'off' };
   // Only an explicit system scope bypasses RLS. No context means no access.
-  return { patientId: '', bypass: ctx?.system ? 'on' : 'off' };
+  return { patientId: '', userId: ctx?.system ? '' : (ctx?.userId ?? ''), bypass: ctx?.system ? 'on' : 'off' };
 }

@@ -48,6 +48,21 @@ export const envSchema = z.object({
     .refine((v) => v === 'true' || v === 'false', { message: 'APP_MAINTENANCE must be "true" or "false"' })
     .transform((v) => v === 'true'),
   APP_MAINTENANCE_MESSAGE: z.string().max(280).optional(),
+  // Phase 12: profiles managed by another user. Both switches default off; only "true" or "false" are accepted.
+  // Off: the access guard ignores grants (only the caller's own profile can be named), so every account acts as today.
+  FAMILY_PROFILES_ENABLED: z
+    .string()
+    .default('false')
+    .refine((v) => v === 'true' || v === 'false', { message: 'FAMILY_PROFILES_ENABLED must be "true" or "false"' })
+    .transform((v) => v === 'true'),
+  // Read by the family flows (B2): only new child profiles are blocked when off; existing children stay reachable.
+  FAMILY_CHILD_PROFILES_ENABLED: z
+    .string()
+    .default('false')
+    .refine((v) => v === 'true' || v === 'false', { message: 'FAMILY_CHILD_PROFILES_ENABLED must be "true" or "false"' })
+    .transform((v) => v === 'true'),
+  // From this app version a patient route without X-Profile-Id answers 400 PROFILE_REQUIRED. Unset: never required.
+  FAMILY_APP_VERSION: semver.optional(),
   // Which copy of the backend this is. dev and prod share one AWS account; validateProductionConfig
   // refuses a dev deployment wired to prod data or the reverse. Unset means prod in production, local elsewhere.
   DEPLOYMENT_ENV: z.enum(['local', 'dev', 'prod']).optional(),
