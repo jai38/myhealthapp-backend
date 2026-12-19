@@ -984,6 +984,42 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       expect(res.status).toBe(503);
       expect(res.body.error.code).toBe('OTP_UNAVAILABLE');
     });
+
+    it('says smsAvailable false in details when WhatsApp and SMS are both off', async () => {
+      const app = createApp({
+        phoneAuthService: new PhoneAuthService({
+          store: asSystem(new PrismaPhoneAuthStore(getPrismaClient())),
+          sender: new (await import('../src/modules/phone-auth/whatsapp-sender.js')).DisabledWhatsAppSender(),
+          hmacSecret: SECRET,
+          jwtSecret: env.JWT_SECRET,
+          dailyCap: 10,
+        }),
+      });
+      const res = await request(app).post(`${API}/auth/otp/request`).send({ phone: NUMBER, installId: crypto.randomUUID(), termsVersion: TERMS });
+      expect(res.status).toBe(503);
+      expect(res.body.error.code).toBe('OTP_UNAVAILABLE');
+      expect(res.body.error.details).toEqual({ smsAvailable: false });
+    });
+
+    it('says smsAvailable true in details when SMS is on for the number country', async () => {
+      const { MemorySmsSender } = await import('../src/modules/phone-auth/sms-sender.js');
+      const app = createApp({
+        phoneAuthService: new PhoneAuthService({
+          store: asSystem(new PrismaPhoneAuthStore(getPrismaClient())),
+          sender: new (await import('../src/modules/phone-auth/whatsapp-sender.js')).DisabledWhatsAppSender(),
+          smsSender: new MemorySmsSender(),
+          smsCountries: ['IN'],
+          hmacSecret: SECRET,
+          jwtSecret: env.JWT_SECRET,
+          dailyCap: 10,
+        }),
+      });
+      const res = await request(app).post(`${API}/auth/otp/request`).send({ phone: NUMBER, installId: crypto.randomUUID(), termsVersion: TERMS });
+      expect(res.status).toBe(503);
+      expect(res.body.error.code).toBe('OTP_UNAVAILABLE');
+      expect(res.body.error.details).toEqual({ smsAvailable: true });
+      expect(JSON.stringify(res.body)).not.toContain(NUMBER);
+    });
   });
 });
 
