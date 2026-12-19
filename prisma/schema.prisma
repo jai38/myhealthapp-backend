@@ -90,6 +90,79 @@ enum OtpPurpose {
   CURRENT_NUMBER
   /// P02: a code to the new number while recovering an account with the recovery code.
   RECOVERY
+  /// Phase 12: a code to the consenting adult's own number, bound to one grant (otp_requests.subject_id).
+  GRANT_CONSENT
+  /// Phase 12: a guardian's fresh proof of their own number, bound to one child creation or second-guardian grant.
+  GUARDIAN_CONSENT
+}
+
+/// Phase 12: a person with a login, or a dependent (a child) managed by guardians until they turn 18.
+enum ProfileKind {
+  SELF
+  DEPENDENT
+}
+
+enum GrantRole {
+  MANAGER
+  GUARDIAN
+}
+
+enum AccessLevel {
+  FULL
+  VIEW
+}
+
+enum GrantAlertLevel {
+  ALL
+  CRITICAL_ONLY
+  NONE
+}
+
+/// Only ACTIVE gives access. PENDING_OWNER_DECISION (turning-18 handover) gives none.
+enum GrantStatus {
+  PENDING
+  ACTIVE
+  PENDING_OWNER_DECISION
+  REVOKED
+  EXPIRED
+}
+
+enum GrantConsentMethod {
+  ADULT_OTP
+  GUARDIAN_DECLARATION_OTP
+  OWNER_KEPT_AT_CLAIM
+}
+
+enum ProfileGrantEventKind {
+  REQUESTED
+  CONSENTED
+  DECLINED
+  LEVEL_CHANGED
+  ALERTS_CHANGED
+  REVOKED
+  EXPIRED
+  KEPT_AT_CLAIM
+  REMOVED_AT_CLAIM
+}
+
+enum ProfileInviteKind {
+  ADULT_MANAGE
+  SECOND_GUARDIAN
+}
+
+enum ProfileInviteStatus {
+  PENDING
+  ACCEPTED
+  DECLINED
+  CANCELLED
+  EXPIRED
+}
+
+enum ProfileClaimStatus {
+  PENDING
+  CLAIMED
+  CANCELLED
+  EXPIRED
 }
 
 enum ConsentKind {
@@ -197,6 +270,9 @@ model User {
   patientAccess          PatientAccess[]
   secondFactorChallenges SecondFactorChallenge[]
   proofTokens            ProofToken[]
+  profileGrants          ProfileGrant[]
+  profileInvitesSent     ProfileInvite[]
+  notificationStates     NotificationUserState[]
 
   @@map("users")
 }
@@ -248,7 +324,8 @@ model DataExport {
 
 model PatientProfile {
   id                    String    @id @default(uuid()) @db.Uuid
-  userId                String    @unique @map("user_id") @db.Uuid
+  /// Null for a dependent (a child with no login) until the turning-18 handover.
+  userId                String?   @unique @map("user_id") @db.Uuid
   fullName              String    @map("full_name")
   dateOfBirth           DateTime? @map("date_of_birth") @db.Date
   gender                String?
@@ -258,11 +335,21 @@ model PatientProfile {
   contactEmail          String?   @map("contact_email")
   /// Set when S03 (name, date of birth, gender, health-data consent) is complete.
   profileCompletedAt    DateTime? @map("profile_completed_at")
+  /// Phase 12. A DEPENDENT needs a date of birth and has no login (both checked in the database).
+  kind                  ProfileKind @default(SELF)
+  /// Who made the profile. No foreign key, so it survives that account's purge.
+  createdByUserId       String?   @map("created_by_user_id") @db.Uuid
+  /// Set when a dependent is handed over to the young adult at 18.
+  claimedAt             DateTime? @map("claimed_at")
   createdAt             DateTime  @default(now()) @map("created_at")
   updatedAt             DateTime  @updatedAt @map("updated_at")
 
-  user                User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user                User?                 @relation(fields: [userId], references: [id], onDelete: Cascade)
   access              PatientAccess[]
+  grants              ProfileGrant[]
+  grantEvents         ProfileGrantEvent[]
+  profileInvites      ProfileInvite[]
+  profileClaims       ProfileClaim[]
   accountPauses       AccountPause[]
   dataExports         DataExport[]
   healthProfile       HealthProfile?
@@ -568,6 +655,8 @@ model IntakeEntry {
   rangeTo          DateTime? @map("range_to") @db.Date
   /// Phase 10 D14: the phone's id for this action, so a dose action sent again is one entry. Null for entries made without one.
   clientEntryId    String?   @map("client_entry_id") @db.Uuid
+  /// Phase 12: the signed-in user who recorded or last changed the dose (the manager, for a managed profile). No foreign key.
+  recordedByUserId String?   @map("recorded_by_user_id") @db.Uuid
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @updatedAt @map("updated_at")
 
@@ -617,6 +706,8 @@ model OtpRequest {
   channel           OtpChannel  @default(WHATSAPP)
   /// PHONE_CHANGE only: the signed-in account asking to move to this number.
   userId            String?     @map("user_id") @db.Uuid
+  /// Phase 12: binds a consent code to one grant (or one child creation), so it can't be replayed on another.
+  subjectId         String?     @map("subject_id") @db.Uuid
   expiresAt         DateTime    @map("expires_at")
   /// Tries used on this code, counted before the compare, so parallel guesses can't exceed the limit.
   attempts          Int         @default(0)
@@ -647,6 +738,8 @@ model Device {
   revokedAt     DateTime? @map("revoked_at")
   /// Phase 8 D7: "Reminders on this phone". The first phone where a reminder is turned on gets it on; any other phone starts off.
   remindersEnabled Boolean @default(false) @map("reminders_enabled")
+  /// Phase 12: with false (the default) the lock-screen text of a notification is generic and names nobody.
+  lockScreenNames  Boolean @default(false) @map("lock_screen_names")
 
   user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
   refreshTokens RefreshToken[]
@@ -747,9 +840,12 @@ model AuditEvent {
   action       String
   resourceType String   @map("resource_type")
   resourceId   String?  @map("resource_id")
+  /// Phase 12: the profile the actor acted on. Set from the request's scope; no foreign key.
+  patientProfileId String? @map("patient_profile_id") @db.Uuid
   createdAt    DateTime @default(now()) @map("created_at")
 
   @@index([userId])
+  @@index([patientProfileId, createdAt])
   @@map("audit_events")
 }
 
@@ -1203,6 +1299,7 @@ model Notification {
   record         HealthRecord?  @relation(fields: [recordId], references: [id], onDelete: Cascade)
   course         Course?        @relation(fields: [courseId], references: [id], onDelete: Cascade)
   device         Device?        @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  userStates     NotificationUserState[]
 
   @@unique([patientProfileId, dedupeKey])
   @@index([patientProfileId, createdAt])
@@ -1506,4 +1603,119 @@ model EmergencyCardSettings {
   patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
 
   @@map("emergency_card_settings")
+}
+
+/// Phase 12: a manager or guardian user -> a profile. Only status ACTIVE gives access, read from the database on every
+/// request. Partial indexes and the checks (guardian is FULL, guardian alerts never NONE, ACTIVE needs consent) live in
+/// migration 0019; the one live grant per pair is a partial unique index there.
+model ProfileGrant {
+  id                   String              @id @default(uuid()) @db.Uuid
+  patientProfileId     String              @map("patient_profile_id") @db.Uuid
+  granteeUserId        String              @map("grantee_user_id") @db.Uuid
+  role                 GrantRole
+  accessLevel          AccessLevel         @map("access_level")
+  alertLevel           GrantAlertLevel     @default(ALL) @map("alert_level")
+  status               GrantStatus         @default(PENDING)
+  endReason            String?             @map("end_reason")
+  consentMethod        GrantConsentMethod? @map("consent_method")
+  consentOtpVerifiedAt DateTime?           @map("consent_otp_verified_at")
+  consentNoticeVersion String?             @map("consent_notice_version")
+  consentedByUserId    String?             @map("consented_by_user_id") @db.Uuid
+  grantedByUserId      String              @map("granted_by_user_id") @db.Uuid
+  revokedByUserId      String?             @map("revoked_by_user_id") @db.Uuid
+  requestedAt          DateTime            @default(now()) @map("requested_at")
+  consentedAt          DateTime?           @map("consented_at")
+  expiresAt            DateTime?           @map("expires_at")
+  revokedAt            DateTime?           @map("revoked_at")
+  createdAt            DateTime            @default(now()) @map("created_at")
+  updatedAt            DateTime            @default(now()) @updatedAt @map("updated_at")
+
+  patientProfile PatientProfile      @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  grantee        User                @relation(fields: [granteeUserId], references: [id], onDelete: Cascade)
+  events         ProfileGrantEvent[]
+  invites        ProfileInvite[]
+
+  @@index([granteeUserId, status])
+  @@index([patientProfileId, status])
+  @@map("profile_grants")
+}
+
+/// Phase 12: add-only consent receipts for grants (a dated record of who agreed to what). Rows are never updated.
+model ProfileGrantEvent {
+  id               String                @id @default(uuid()) @db.Uuid
+  grantId          String                @map("grant_id") @db.Uuid
+  patientProfileId String                @map("patient_profile_id") @db.Uuid
+  actorUserId      String?               @map("actor_user_id") @db.Uuid
+  event            ProfileGrantEventKind
+  accessLevel      AccessLevel?          @map("access_level")
+  noticeVersion    String?               @map("notice_version")
+  otpVerifiedAt    DateTime?             @map("otp_verified_at")
+  createdAt        DateTime              @default(now()) @map("created_at")
+
+  grant          ProfileGrant   @relation(fields: [grantId], references: [id], onDelete: Cascade)
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+
+  @@index([grantId, createdAt])
+  @@index([patientProfileId])
+  @@map("profile_grant_events")
+}
+
+/// Phase 12: a request addressed to a phone number. Only the keyed hash and a masked form are stored. System-only RLS.
+model ProfileInvite {
+  id               String              @id @default(uuid()) @db.Uuid
+  kind             ProfileInviteKind
+  inviterUserId    String              @map("inviter_user_id") @db.Uuid
+  patientProfileId String?             @map("patient_profile_id") @db.Uuid
+  phoneHmac        String              @map("phone_hmac")
+  phoneMasked      String              @map("phone_masked")
+  accessLevel      AccessLevel         @map("access_level")
+  status           ProfileInviteStatus @default(PENDING)
+  grantId          String?             @map("grant_id") @db.Uuid
+  expiresAt        DateTime            @map("expires_at")
+  createdAt        DateTime            @default(now()) @map("created_at")
+  updatedAt        DateTime            @default(now()) @updatedAt @map("updated_at")
+
+  inviter        User            @relation(fields: [inviterUserId], references: [id], onDelete: Cascade)
+  patientProfile PatientProfile? @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  grant          ProfileGrant?   @relation(fields: [grantId], references: [id], onDelete: SetNull)
+
+  @@index([inviterUserId])
+  @@map("profile_invites")
+}
+
+/// Phase 12: the turning-18 handover of a dependent profile. System-only RLS.
+model ProfileClaim {
+  id                String             @id @default(uuid()) @db.Uuid
+  patientProfileId  String             @map("patient_profile_id") @db.Uuid
+  initiatedByUserId String             @map("initiated_by_user_id") @db.Uuid
+  phoneHmac         String             @map("phone_hmac")
+  phoneMasked       String             @map("phone_masked")
+  status            ProfileClaimStatus @default(PENDING)
+  dobCheckAttempts  Int                @default(0) @map("dob_check_attempts")
+  expiresAt         DateTime           @map("expires_at")
+  claimedByUserId   String?            @map("claimed_by_user_id") @db.Uuid
+  claimedAt         DateTime?          @map("claimed_at")
+  createdAt         DateTime           @default(now()) @map("created_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+
+  @@map("profile_claims")
+}
+
+/// Phase 12: a viewer's own read and dismissed marks on a bell item of a profile they manage, so a manager's tap never
+/// hides the item from the owner. `done_at` stays on the notification: done is a fact about the task.
+model NotificationUserState {
+  notificationId String    @map("notification_id") @db.Uuid
+  userId         String    @map("user_id") @db.Uuid
+  readAt         DateTime? @map("read_at")
+  dismissedAt    DateTime? @map("dismissed_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  notification Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([notificationId, userId])
+  @@index([userId])
+  @@map("notification_user_states")
 }
