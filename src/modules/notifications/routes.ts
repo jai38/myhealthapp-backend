@@ -149,6 +149,13 @@ export function createDeviceSettingsRouter(
     res.status(200).json({ data: await service.reminders(userId, deviceId) });
   }));
 
+  router.put('/lock-screen-names', authMiddleware, phoneOnly, handle(async (req, res) => {
+    const parsed = z.object({ enabled: z.boolean() }).strict().safeParse(req.body);
+    if (!parsed.success) return invalid(res, parsed.error);
+    const { userId, deviceId } = me(req);
+    res.status(200).json({ data: await service.setLockScreenNames(userId, deviceId, parsed.data.enabled) });
+  }));
+
   router.put('/reminders', authMiddleware, phoneOnly, handle(async (req, res) => {
     const parsed = RemindersSchema.safeParse(req.body);
     if (!parsed.success) return invalid(res, parsed.error);

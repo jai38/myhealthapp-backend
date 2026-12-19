@@ -1,13 +1,16 @@
 import { createApp } from './app.js';
 import { env } from './config/env.js';
 import { assertDatabaseRoleRespectsRls, READ_ROLE_SQL, type RoleAttributes } from './config/db-role-check.js';
-import { getBasePrismaClient } from './modules/persistence/database.js';
+import { getBasePrismaClient, getPrismaClient } from './modules/persistence/database.js';
 import { runAsSystem } from './modules/persistence/patient-context.js';
 import type { ReadingService } from './modules/records/reading-service.js';
 import { SqsMessageQueue } from './modules/ai-extraction/message-queue.js';
 import { ReadingResultConsumer } from './modules/ai-extraction/result-consumer.js';
 import { startPurgeRunner } from './modules/account/purge-runner.js';
 import type { ExportService } from './modules/account/export/service.js';
+import type { FamilyService } from './modules/family/service.js';
+import type { FamilyAlerts } from './modules/family/alerts.js';
+import { MedicineService } from './modules/medicines/service.js';
 import { PhoneAuthService, startOtpPurge } from './modules/phone-auth/phone-auth-service.js';
 
 /** Production: row-level security must bind the API's database role (Phase 6 task 3). */
@@ -48,6 +51,24 @@ function start(): void {
   // Plan v2 Phase 10 D10 run 2: purge accounts whose 30 days have passed, on start and hourly.
   const stopPurge = startPurgeRunner(app.locals.runPurge as () => Promise<unknown>);
 
+  // Phase 12: expiry of family requests, the "turns 18" items and the "not confirmed yet" follow-ups, every 10 minutes
+  // while the family switch is on. Idempotent.
+  let stopFamily: (() => void) | undefined;
+  if (env.FAMILY_PROFILES_ENABLED) {
+    const family = app.locals.familyService as FamilyService;
+    const alerts = app.locals.familyAlerts as FamilyAlerts;
+    const medicines = new MedicineService(getPrismaClient());
+    const tick = () =>
+      void (async () => {
+        await family.dailyChores();
+        await alerts.sweep(medicines);
+      })().catch(() => console.error(JSON.stringify({ level: 'warn', event: 'family_sweep_failed' })));
+    tick();
+    const timer = setInterval(tick, 10 * 60 * 1000);
+    timer.unref();
+    stopFamily = () => clearInterval(timer);
+  }
+
   // Phone sign-in: delete code requests (with their numbers) older than a day, hourly.
   const stopOtpPurge = startOtpPurge(app.locals.phoneAuthService as PhoneAuthService);
 
@@ -55,6 +76,7 @@ function start(): void {
   process.on('SIGTERM', () => {
     stopOtpPurge();
     stopPurge();
+    stopFamily?.();
     stopConsumer?.();
     stopExports?.();
     server.close(() => process.exit(0));

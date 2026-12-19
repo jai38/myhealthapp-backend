@@ -1,5 +1,6 @@
 import type { Prisma, PrismaClient, Notification } from '@prisma/client';
 import { runTransaction } from '../persistence/database.js';
+import { isUuid } from '../../middleware/ids.js';
 import { runAsPatient } from '../persistence/patient-context.js';
 import { effectiveStatus, type VersionFacts } from '../medicines/engine.js';
 import { dateToIso, localDate } from '../medicines/time.js';
@@ -67,6 +68,8 @@ interface ViewerMarks {
 
 export interface RemindersState {
   remindersEnabled: boolean;
+  /** Phase 12: whether this phone's lock screen may name the person a notification is about (default off). */
+  lockScreenNames: boolean;
   phonesSignedIn: number;
   /** The phone that rings: this one when it is on, else another that is on, else null. */
   ringsOn: { id: string; name: string; model: string | null; current: boolean } | null;
@@ -208,6 +211,19 @@ export class NotificationService {
         case 'recovery_code_used':
           if (user && user.recoveryCodeUsedAt === null) mark(n.id, 'code_renewed');
           break;
+        case 'family_request': {
+          // Done once the request is no longer waiting (allowed, declined, removed or expired). A grant that can't be
+          // read counts as gone.
+          const grantId = str(params.grantId);
+          const grant = grantId && isUuid(grantId) ? await p.profileGrant.findUnique({ where: { id: grantId }, select: { status: true } }) : null;
+          if (!grant || grant.status !== 'PENDING') mark(n.id, 'answered');
+          break;
+        }
+        case 'family_turns_18': {
+          const dep = await p.patientProfile.findUnique({ where: { id: pid }, select: { kind: true, claimedAt: true } });
+          if (!dep || dep.kind !== 'DEPENDENT' || dep.claimedAt) mark(n.id, 'handed_over');
+          break;
+        }
         default:
           break;
       }
@@ -438,15 +454,23 @@ export class NotificationService {
   }
 
   async reminders(userId: string, deviceId: string): Promise<RemindersState> {
-    const devices = await this.prisma.device.findMany({ where: { userId, revokedAt: null }, orderBy: { createdAt: 'asc' }, select: { id: true, name: true, model: true, remindersEnabled: true } });
+    const devices = await this.prisma.device.findMany({ where: { userId, revokedAt: null }, orderBy: { createdAt: 'asc' }, select: { id: true, name: true, model: true, remindersEnabled: true, lockScreenNames: true } });
     const me = devices.find((d) => d.id === deviceId);
     if (!me) throw notFound('Device');
     const ringing = me.remindersEnabled ? me : devices.find((d) => d.remindersEnabled);
     return {
       remindersEnabled: me.remindersEnabled,
+      lockScreenNames: me.lockScreenNames,
       phonesSignedIn: devices.length,
       ringsOn: ringing ? { id: ringing.id, name: ringing.name, model: ringing.model, current: ringing.id === deviceId } : null,
     };
+  }
+
+  /** Phase 12: this phone's lock screen names the person a notification is about (on) or stays generic (off, the default). */
+  async setLockScreenNames(userId: string, deviceId: string, enabled: boolean): Promise<RemindersState> {
+    const r = await this.prisma.device.updateMany({ where: { id: deviceId, userId, revokedAt: null }, data: { lockScreenNames: enabled } });
+    if (r.count !== 1) throw notFound('Device');
+    return this.reminders(userId, deviceId);
   }
 
   /**

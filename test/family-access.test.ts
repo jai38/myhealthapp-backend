@@ -30,7 +30,7 @@ function classOf(key: string, policy: Policy): RouteClass {
   if (policy.kind === 'public') return 'public';
   if (ACTING_UNDER_ACCOUNT.has(key)) return 'acting';
   const path = key.split(' ')[1]!;
-  return path.startsWith(`${API}/auth/`) || path.startsWith(`${API}/account/`) ? 'owner-only' : 'acting';
+  return path.startsWith(`${API}/auth/`) || path.startsWith(`${API}/account/`) || path.startsWith(`${API}/family/`) ? 'owner-only' : 'acting';
 }
 const routesOf = (cls: RouteClass) => Object.entries(ROUTE_POLICY).filter(([k, p]) => classOf(k, p) === cls);
 

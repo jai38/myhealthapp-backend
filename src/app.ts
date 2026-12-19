@@ -103,6 +103,9 @@ import { createMedicalTimelineRouter } from './modules/medical-timeline/routes.j
 import { EmergencyCardService } from './modules/emergency-card/service.js';
 import { createEmergencyCardRouter } from './modules/emergency-card/routes.js';
 import { pushSenderFromToken, type PushSender } from './modules/notifications/push.js';
+import { FamilyService } from './modules/family/service.js';
+import { FamilyAlerts } from './modules/family/alerts.js';
+import { createFamilyRouter } from './modules/family/routes.js';
 
 export interface AppOptions {
   /** Overrides the env-derived app-status values (tests). */
@@ -143,6 +146,8 @@ export interface AppOptions {
   familyProfilesEnabled?: boolean;
   /** Phase 12: overrides FAMILY_APP_VERSION (tests). From this version a missing X-Profile-Id is 400 PROFILE_REQUIRED. */
   familyAppVersion?: string;
+  /** Phase 12: overrides FAMILY_CHILD_PROFILES_ENABLED (tests). Off: only new child profiles are blocked. */
+  familyChildProfilesEnabled?: boolean;
   /** S04 health profile and allergies (Phase 6). */
   healthProfileStore?: HealthProfileStore;
   /** Phase 8 D9: the server push sender. Tests pass a fake; the default is off unless EXPO_ACCESS_TOKEN is set. */
@@ -241,6 +246,25 @@ export const createApp = (options?: AppOptions): Express => {
     });
 
   app.locals.phoneAuthService = phoneAuth;
+
+  // Phase 12: the flows for profiles managed by another user. Trusted code (it works across accounts after the token proved
+  // who is calling), so it runs as system. The switches are read per call so tests can pass them.
+  const familyEnabled = options?.familyProfilesEnabled ?? env.FAMILY_PROFILES_ENABLED;
+  const familyService = asSystem(
+    new FamilyService(getPrismaClient(), {
+      phoneAuth,
+      childProfilesEnabled: () => options?.familyChildProfilesEnabled ?? env.FAMILY_CHILD_PROFILES_ENABLED,
+      inviteUrl: env.FAMILY_INVITE_URL,
+      now: options?.now,
+    }),
+  );
+  const familyAlerts = asSystem(new FamilyAlerts(getPrismaClient(), { push: options?.pushSender ?? pushSenderFromToken(env.EXPO_ACCESS_TOKEN), now: options?.now }));
+  phoneAuth.attachFamily({
+    onNewUser: (user) => familyService.onNewUser(user),
+    claimAvailable: (user) => familyService.claimAvailable(user),
+  });
+  app.locals.familyService = familyService;
+  app.locals.familyAlerts = familyAlerts;
 
   // Meta's delivery webhook reads the raw body (its signature covers the bytes), so it sits before the JSON parser.
   app.use(
@@ -390,6 +414,9 @@ export const createApp = (options?: AppOptions): Express => {
 
   app.use(`${env.API_PREFIX}/auth`, createPhoneAuthRouter(phoneAuth));
   app.use(`${env.API_PREFIX}/auth`, createPhoneAccountRouter(phoneAuth, ownerAuth, (userId) => exportService.deletionWaiting(userId)));
+  const family = createFamilyRouter(familyService, ownerAuth, () => familyEnabled);
+  app.use(`${env.API_PREFIX}/auth`, family.claim);
+  app.use(`${env.API_PREFIX}/family`, family.family);
   app.use(`${env.API_PREFIX}/auth/devices/current`, createDeviceSettingsRouter(notificationService, ownerAuth));
   app.use(
     `${env.API_PREFIX}/auth`,
@@ -406,6 +433,7 @@ export const createApp = (options?: AppOptions): Express => {
     purgeAccount(
       {
         prisma: getPrismaClient(),
+        phoneHash: (e164) => phoneAuth.phoneHash(e164),
         // D10: documents/<pid>/ then exports/<pid>/. Either failing leaves the account for the next run.
         purgeStorage: async (patientProfileId) => {
           await documentService.purgeByPatientProfile(patientProfileId);
@@ -418,6 +446,7 @@ export const createApp = (options?: AppOptions): Express => {
   app.locals.runPurge = () =>
     runPurge({
       prisma: getPrismaClient(),
+      phoneHash: (e164) => phoneAuth.phoneHash(e164),
       purgeStorage: async (patientProfileId) => {
         await documentService.purgeByPatientProfile(patientProfileId);
         await exportStore.deleteAll(patientProfileId);

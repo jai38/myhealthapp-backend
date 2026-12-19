@@ -61,6 +61,8 @@ export const envSchema = z.object({
     .default('false')
     .refine((v) => v === 'true' || v === 'false', { message: 'FAMILY_CHILD_PROFILES_ENABLED must be "true" or "false"' })
     .transform((v) => v === 'true'),
+  // Optional link added to the invite texts the app shares (no SMS is sent by the server).
+  FAMILY_INVITE_URL: z.string().url().optional(),
   // From this app version a patient route without X-Profile-Id answers 400 PROFILE_REQUIRED. Unset: never required.
   FAMILY_APP_VERSION: semver.optional(),
   // Which copy of the backend this is. dev and prod share one AWS account; validateProductionConfig

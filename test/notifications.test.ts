@@ -526,7 +526,7 @@ describe('Phase 8 T1: notifications', () => {
     it('reminders on this phone: off by default; the first phone to ask gets them; another phone stays off and names the one that rings', async () => {
       const one = await phoneAccount(c, A, device('Old phone', 'Pixel 6'));
       const get = async (t: string) => (await request(c.app).get(`${API}/auth/devices/current/reminders`).set(bearer(t))).body.data;
-      expect(await get(one)).toEqual({ remindersEnabled: false, phonesSignedIn: 1, ringsOn: null });
+      expect(await get(one)).toEqual({ remindersEnabled: false, lockScreenNames: false, phonesSignedIn: 1, ringsOn: null });
       const claim = await request(c.app).put(`${API}/auth/devices/current/reminders`).set(bearer(one)).send({ useDefault: true });
       expect(claim.body.data).toMatchObject({ remindersEnabled: true, claimed: true, phonesSignedIn: 1 });
       expect(claim.body.data.ringsOn).toMatchObject({ name: 'Old phone', model: 'Pixel 6', current: true });

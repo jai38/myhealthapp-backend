@@ -18,6 +18,8 @@ export interface PurgeRunDeps {
   purgeStorage: (patientProfileId: string) => Promise<unknown>;
   /** Expires ready exports past their 7 days (ExportService.expireAllDue). */
   expireExports: () => Promise<number>;
+  /** Phase 12: the keyed hash of a number, to delete invites and claims addressed to a purged account. */
+  phoneHash?: (phoneE164: string) => string;
   now?: () => Date;
   log?: (line: string) => void;
   /** CloudWatch Embedded Metric Format lines; `Environment` is the dimension. */
@@ -62,7 +64,7 @@ export async function runPurge(deps: PurgeRunDeps): Promise<PurgeRunResult> {
       // during the run either wins outright or finds nothing.
       const still = await runAsSystem(() => deps.prisma.user.findFirst({ where: { id, accountState: 'PENDING_DELETION', purgeAfter: { lte: now } }, select: { id: true } }));
       if (!still) continue;
-      const out = await purgeAccount({ prisma: deps.prisma, purgeStorage: deps.purgeStorage, now: () => now }, id);
+      const out = await purgeAccount({ prisma: deps.prisma, purgeStorage: deps.purgeStorage, ...(deps.phoneHash ? { phoneHash: deps.phoneHash } : {}), now: () => now }, id);
       if (out.purged) {
         purged += 1;
         log(`purge user ${id} purged`);

@@ -87,7 +87,7 @@ export type RequestCodeResult =
     };
 
 export type SignInResult =
-  | { status: 'SIGNED_IN'; isNewUser: boolean; profileComplete: boolean; session: SessionTokens; recoveryCodeUsed?: boolean }
+  | { status: 'SIGNED_IN'; isNewUser: boolean; profileComplete: boolean; session: SessionTokens; recoveryCodeUsed?: boolean; claimAvailable?: boolean }
   | {
       status: 'SECOND_FACTOR_REQUIRED';
       secondFactorToken: string;
@@ -152,6 +152,13 @@ export interface PhoneAuthOptions {
   lifecycle?: AccountLifecycle;
   /** Phase 8: account events for the bell (new phone, recovery code used, number changed) and push cleanup. Never throws into a sign-in. */
   onAccountEvent?: (event: AccountEvent) => Promise<void> | void;
+  /** Phase 12: profiles managed by another user. Both are best effort: a sign-in never depends on them. */
+  family?: {
+    /** A new account was just made: waiting invites for its number become pending requests. */
+    onNewUser(user: PhoneUserRow): Promise<void>;
+    /** A turning-18 handover is waiting for this number. */
+    claimAvailable(user: PhoneUserRow): Promise<boolean>;
+  };
 }
 
 export class PhoneAuthService {
@@ -176,6 +183,11 @@ export class PhoneAuthService {
 
   get enabled(): boolean {
     return this.opts.sender.enabled;
+  }
+
+  /** Phase 12: the family flows' sign-in hooks, attached after construction (tests build the service themselves). */
+  attachFamily(hooks: NonNullable<PhoneAuthOptions['family']>): void {
+    this.opts.family = hooks;
   }
 
   private _lifecycle?: AccountLifecycle;
@@ -244,7 +256,7 @@ export class PhoneAuthService {
     phoneE164: string,
     country: string,
     input: { installId: string; ip: string },
-    meta: { purpose: OtpPurpose; termsVersion: string | null; userId: string | null; channel: OtpChannel },
+    meta: { purpose: OtpPurpose; termsVersion: string | null; userId: string | null; channel: OtpChannel; subjectId?: string | null },
   ): Promise<RequestCodeResult> {
     const { channel } = meta;
     // A configured test number never sends, so it works while the sender is disabled (dev before Meta approval).
@@ -289,6 +301,7 @@ export class PhoneAuthService {
         purpose: meta.purpose,
         channel,
         userId: meta.userId,
+        ...(meta.subjectId ? { subjectId: meta.subjectId } : {}),
         expiresAt: new Date(now.getTime() + L.codeTtlSeconds * 1000),
       },
       now,
@@ -463,6 +476,21 @@ export class PhoneAuthService {
   // -------------------------------------------------------------------------
 
   async verifyCode(input: { requestId: string; code: string; device: DeviceInfo }): Promise<VerifyCodeResult> {
+    const out = await this.verifyCodeInner(input);
+    // Phase 12: tell the app a turning-18 handover is waiting for this number (the claim itself is POST /auth/claim).
+    if (out.ok && out.result.status === 'SIGNED_IN' && this.opts.family) {
+      try {
+        const row = await this.opts.store.getOtpRequest(input.requestId);
+        const user = row ? await this.opts.store.findUserByPhone(row.phoneE164) : null;
+        if (user && (await this.opts.family.claimAvailable(user))) return { ok: true, result: { ...out.result, claimAvailable: true } };
+      } catch {
+        console.error(JSON.stringify({ level: 'warn', event: 'claim_available_failed' }));
+      }
+    }
+    return out;
+  }
+
+  private async verifyCodeInner(input: { requestId: string; code: string; device: DeviceInfo }): Promise<VerifyCodeResult> {
     const { store } = this.opts;
     const now = this.now();
     const row = await store.getOtpRequest(input.requestId);
@@ -502,6 +530,12 @@ export class PhoneAuthService {
 
     if (created) {
       await store.audit(user.id, 'USER_SIGNED_UP', 'USER', user.id);
+      // Phase 12: invites waiting for this number become pending requests. Never stops a sign-up.
+      try {
+        await this.opts.family?.onNewUser(user);
+      } catch {
+        console.error(JSON.stringify({ level: 'warn', event: 'family_invite_match_failed' }));
+      }
       return { ok: true, result: await this.signIn(user, installIdHmac, input.device, { isNewUser: true, now }) };
     }
 
@@ -545,6 +579,78 @@ export class PhoneAuthService {
       return { ok: true, result: { status: 'SUPPORT_REQUIRED' } };
     }
     return { ok: true, result: await this.finishSignIn(user, installIdHmac, input.device, { now }) };
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 12: consent codes. A code goes to the consenting person's OWN number and confirms one grant (or one child
+  // creation): `subject_id` ties it, so it can't be replayed on another. Every sign-in limit applies (issueCode).
+  // -------------------------------------------------------------------------
+
+  async requestConsentCode(input: {
+    userId: string;
+    purpose: 'GRANT_CONSENT' | 'GUARDIAN_CONSENT';
+    subjectId: string;
+    installId: string;
+    ip: string;
+    channel?: OtpChannel;
+  }): Promise<RequestCodeResult> {
+    const user = await this.opts.store.getUser(input.userId);
+    if (!user || user.accountState !== 'ACTIVE') return { ok: false, error: 'INVALID_PHONE' };
+    return this.issueCode(user.phoneE164, countryOf(user.phoneE164) ?? 'IN', input, {
+      purpose: input.purpose,
+      termsVersion: null,
+      userId: user.id,
+      channel: input.channel ?? 'WHATSAPP',
+      subjectId: input.subjectId,
+    });
+  }
+
+  /**
+   * Checks a consent code: the right account, the right purpose and the right subject (anything else is not found), three
+   * tries, ten minutes. It does NOT use the code up: the caller consumes it (`consumeConsentCode`) inside the transaction
+   * that records the consent, so the consent and the use of the code are one step and a code works once.
+   */
+  async checkConsentCode(input: { userId: string; purpose: 'GRANT_CONSENT' | 'GUARDIAN_CONSENT'; subjectId: string; requestId: string; code: string }): Promise<
+    | { ok: true; requestId: string; verifiedAt: Date }
+    | { ok: false; error: 'NOT_FOUND' | 'CODE_EXPIRED' }
+    | { ok: false; error: 'WRONG_CODE'; attemptsLeft: number }
+    | { ok: false; error: 'LOCKED'; retryAfterSeconds: number }
+  > {
+    const { store } = this.opts;
+    const now = this.now();
+    const row = await store.getOtpRequest(input.requestId);
+    if (!row || row.purpose !== input.purpose || row.userId !== input.userId || row.subjectId !== input.subjectId) return { ok: false, error: 'NOT_FOUND' };
+    if (row.consumedAt || row.cancelledAt || row.expiresAt.getTime() <= now.getTime()) return { ok: false, error: 'CODE_EXPIRED' };
+    const locked = async () => ({ ok: false as const, error: 'LOCKED' as const, retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now, row.phoneE164) });
+    if (row.attempts >= L.maxAttemptsPerCode) return locked();
+    const attempts = await store.reserveAttempt(row.id, now);
+    if (attempts === null) {
+      const fresh = await store.getOtpRequest(row.id);
+      return fresh && !fresh.consumedAt && !fresh.cancelledAt && fresh.attempts >= L.maxAttemptsPerCode ? locked() : { ok: false, error: 'CODE_EXPIRED' };
+    }
+    if (!this.hasher.matches('code', input.code, row.codeHmac)) {
+      if (attempts >= L.maxAttemptsPerCode) return locked();
+      return { ok: false, error: 'WRONG_CODE', attemptsLeft: L.maxAttemptsPerCode - attempts };
+    }
+    return { ok: true, requestId: row.id, verifiedAt: now };
+  }
+
+  /** The keyed hash of a number, as stored in otp_requests, invites and claims. */
+  phoneHash(phoneE164: string): string {
+    return this.hasher.hash('phone', phoneE164);
+  }
+
+  /** Normalises a number the way sign-in does (India only for now). */
+  parseNumber(phone: unknown): { ok: true; e164: string } | { ok: false; error: 'INVALID_PHONE' | 'UNSUPPORTED_COUNTRY' } {
+    const parsed = parsePhone(phone, this.allowedCountries);
+    return parsed.ok ? { ok: true, e164: parsed.phone.e164 } : { ok: false, error: parsed.error };
+  }
+
+  /** A fresh session after the turning-18 claim: the token's profile changed, so the old one stops working. */
+  async sessionAfterClaim(userId: string, deviceId: string): Promise<SessionTokens | null> {
+    const user = await this.opts.store.getUser(userId);
+    if (!user || user.accountState !== 'ACTIVE') return null;
+    return this.issueSession(user, deviceId, crypto.randomUUID(), this.now());
   }
 
   /** The phone an inactive account was on when it was deactivated or put up for deletion (signed out by that very change). */
