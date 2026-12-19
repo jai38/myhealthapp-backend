@@ -963,7 +963,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       const s = await signIn(w);
       await completeAccount(w, s.accessToken);
       for (const e of await db.auditEvents()) {
-        expect(Object.keys(e).sort()).toEqual(['action', 'createdAt', 'resourceId', 'resourceType', 'userId']);
+        expect(Object.keys(e).sort()).toEqual(['action', 'createdAt', 'patientProfileId', 'resourceId', 'resourceType', 'userId']);
         expect(JSON.stringify(e)).not.toMatch(/9876500001|Asha/);
       }
     });

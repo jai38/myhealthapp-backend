@@ -667,7 +667,7 @@ describe('Phase 8 T1: notifications', () => {
       );
       const text = JSON.stringify(audit) + logs.join('\n');
       expect(text).not.toMatch(/ExponentPushToken|Pixel|Testmed|Asha|98765/);
-      for (const e of audit) expect(Object.keys(e).sort()).toEqual(['action', 'createdAt', 'id', 'resourceId', 'resourceType', 'userId']);
+      for (const e of audit) expect(Object.keys(e).sort()).toEqual(['action', 'createdAt', 'id', 'patientProfileId', 'resourceId', 'resourceType', 'userId']);
     });
 
     it('no item text, for any type and any parameters, can hold a medicine, result or value', () => {

@@ -132,7 +132,7 @@ describe('Invariant: audit records hold IDs and action codes only', () => {
 
     const rows = await sys(() => getPrismaClient().auditEvent.findMany());
     expect(rows.length).toBeGreaterThanOrEqual(3);
-    const allowed = new Set(['id', 'userId', 'action', 'resourceType', 'resourceId', 'createdAt']);
+    const allowed = new Set(['id', 'userId', 'patientProfileId', 'action', 'resourceType', 'resourceId', 'createdAt']);
     for (const row of rows) {
       expect(Object.keys(row).filter((k) => !allowed.has(k))).toEqual([]);
       expect(row.action).toMatch(/^[A-Z][A-Z0-9_]+$/);
@@ -151,7 +151,7 @@ describe('Invariant: audit records hold IDs and action codes only', () => {
       .map((l) => l.trim())
       .filter((l) => l && !l.startsWith('@@') && !l.startsWith('//'))
       .map((l) => l.split(/\s+/)[0]);
-    expect(columns.sort()).toEqual(['action', 'createdAt', 'id', 'resourceId', 'resourceType', 'userId']);
+    expect(columns.sort()).toEqual(['action', 'createdAt', 'id', 'patientProfileId', 'resourceId', 'resourceType', 'userId']);
   });
 });
 
