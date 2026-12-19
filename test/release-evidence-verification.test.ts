@@ -4,7 +4,7 @@
  *
  * What these add to reading.test.ts, reconcile.test.ts, measurements.test.ts and emergency-card.test.ts:
  *  - bulk confirm, end to end: unclear and unable values are skipped, and only what it confirmed reaches trends;
- *  - what bulk confirm does with lab-flagged values (pinned as it is today; see the evidence report: a decision);
+ *  - bulk confirm leaves lab-flagged and critical-note values for one-by-one review (decision V01-a);
  *  - an edit after a check reopens the item and takes it out of trends again;
  *  - a track decision on an unchecked medicine line makes no course and no reminder;
  *  - re-reading: what is kept and what is dropped, and that nothing is silently lost;
@@ -78,7 +78,7 @@ describe('V01: bulk confirm, trends, reopen and re-read', () => {
     const res = await post(`/records/${id}/reading/groups/results/confirm`);
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     const smudged = byName(before, 'Smudged test');
-    expect(res.body.data.skippedItemIds).toEqual([smudged.id]);
+    expect(res.body.data.skippedItemIds).toContain(smudged.id);
     expect(res.body.data.confirmedItemIds).not.toContain(smudged.id);
 
     // Save, then look where trends read from.
@@ -103,17 +103,49 @@ describe('V01: bulk confirm, trends, reopen and re-read', () => {
     expect(await labNames()).not.toContain('Clear test');
   });
 
-  /**
-   * CURRENT BEHAVIOUR, pinned so a decision shows up as a failing test: bulk confirm does not treat a lab-flagged value
-   * (H, L, LL) or a critical note as needing its own look. It confirms them with the rest unless a value is unclear.
-   * Whether it should is a product decision (see the evidence report); if the answer is "skip them", flip these two lines.
-   */
-  it('PINNED, decision needed: bulk confirm also confirms lab-flagged and critical-note results', async () => {
+  // Decision V01-a: flagged (H, L, HH, LL, any abnormal flag) and critical-note values are confirmed one by one.
+  it('bulk confirm does not confirm a lab-flagged value', async () => {
+    const id = await newRecord('laboratory_report');
+    const list = await items(id);
+    const flagged = byName(list, 'Flagged low test');
+    const res = await post(`/records/${id}/reading/groups/results/confirm`);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.data.skippedItemIds).toContain(flagged.id);
+    expect(res.body.data.confirmedItemIds).not.toContain(flagged.id);
+    expect(byName(await items(id), 'Flagged low test').state).toBe('needs_check');
+  });
+
+  it('bulk confirm does not confirm a critical note, and skips exactly the unclear, flagged and critical ones', async () => {
     const id = await newRecord('laboratory_report');
     const list = await items(id);
     const res = await post(`/records/${id}/reading/groups/results/confirm`);
-    expect(res.body.data.confirmedItemIds).toEqual(expect.arrayContaining([byName(list, 'Flagged low test').id, byName(list, 'Critical test').id]));
-    expect(res.body.data.skippedItemIds).toEqual([byName(list, 'Smudged test').id]);
+    const critical = byName(list, 'Critical test');
+    expect(res.body.data.skippedItemIds).toContain(critical.id);
+    expect(res.body.data.confirmedItemIds).not.toContain(critical.id);
+    expect(byName(await items(id), 'Critical test').state).toBe('needs_check');
+    expect([...res.body.data.skippedItemIds].sort()).toEqual(
+      [byName(list, 'Smudged test').id, byName(list, 'Flagged low test').id, critical.id].sort(),
+    );
+  });
+
+  it('bulk confirm still confirms a clear, unflagged value', async () => {
+    const id = await newRecord('laboratory_report');
+    const list = await items(id);
+    const res = await post(`/records/${id}/reading/groups/results/confirm`);
+    expect(res.body.data.confirmedItemIds).toContain(byName(list, 'Clear test').id);
+    expect(byName(await items(id), 'Clear test').state).toBe('confirmed');
+  });
+
+  it('a flagged or critical value can still be confirmed one by one', async () => {
+    const id = await newRecord('laboratory_report');
+    await post(`/records/${id}/reading/groups/results/confirm`);
+    const list = await items(id);
+    for (const name of ['Flagged low test', 'Critical test']) {
+      const item = byName(list, name);
+      const one = await post(`/records/${id}/reading/items/${item.id}/confirm`);
+      expect(one.status, JSON.stringify(one.body)).toBe(200);
+      expect(byName(await items(id), name).state).toBe('confirmed');
+    }
   });
 
   it('a medicine group has no bulk confirm at all: each medicine is checked one by one', async () => {
