@@ -80,6 +80,24 @@ export interface SplitSegment {
 
 const readingInclude = { items: { include: { fields: true } } } as const;
 
+const NORMAL_FLAGS = new Set(['n', 'normal', 'wnl', 'within normal limits', '-', '--']);
+const textOf = (f: { userValue: string | null; readValue: string | null; asWritten: string | null }) => (f.userValue ?? f.readValue ?? f.asWritten ?? '').trim();
+
+/**
+ * A lab value with a flag (H, L, HH, LL or any other mark that is not "normal") or a critical note is never confirmed in
+ * bulk: the person confirms it one by one. Fails closed: any non-empty flag that is not a known "normal" marker counts.
+ */
+function needsOwnLook(fields: Array<{ key: string; userValue: string | null; readValue: string | null; asWritten: string | null }>): boolean {
+  for (const f of fields) {
+    if (f.key === 'criticalNote' && textOf(f) !== '') return true;
+    if (f.key === 'flag') {
+      const t = textOf(f);
+      if (t !== '' && !NORMAL_FLAGS.has(t.toLowerCase())) return true;
+    }
+  }
+  return false;
+}
+
 export class ReviewService {
   constructor(
     private readonly prisma: PrismaClient,
@@ -522,7 +540,7 @@ export class ReviewService {
       for (const item of active.filter((i) => gd.bulkKinds!.includes(i.kind))) {
         if (isChecked(item.state)) continue;
         const unclear = item.fields.some((f) => f.unclear || f.source === 'unable');
-        if (item.state !== 'needs_check' || unclear) {
+        if (item.state !== 'needs_check' || unclear || needsOwnLook(item.fields)) {
           skipped.push(item.id);
           continue;
         }
