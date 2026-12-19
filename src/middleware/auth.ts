@@ -10,6 +10,16 @@ export interface AuthenticatedContext {
   authMethod?: 'phone';
   deviceId?: string;
   profileComplete?: boolean;
+  /**
+   * Phase 12, set by resolveActingProfile on patient routes. `patientProfileId` above is then the ACTING profile (so every
+   * service keeps working unchanged) and `ownProfileId` is the signed-in user's own. `userId` is always the verified
+   * token's user, the actor. Before the guard runs, `patientProfileId` is the token's own profile.
+   */
+  actingUserId?: string;
+  ownProfileId?: string;
+  access?: 'OWNER' | 'FULL' | 'VIEW';
+  grantId?: string;
+  grantRole?: 'MANAGER' | 'GUARDIAN';
 }
 
 /** Checks phone-session tokens. Null means "not a phone token"; a throw means a bad phone token. */

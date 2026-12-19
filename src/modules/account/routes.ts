@@ -19,6 +19,8 @@ export function createAccountRouter(
   authMiddleware: RequestHandler,
   patientGuard: RequestHandler[],
   exportService?: ExportService,
+  /** Phase 12: who may export the acting profile (the owner, or a guardian of a dependent). Default: anyone past the guard. */
+  exportAccess: RequestHandler = (_req, _res, next) => next(),
 ): Router {
   const router = Router();
 
@@ -83,7 +85,7 @@ export function createAccountRouter(
     };
 
     // D8: "About 180 MB · Wi-Fi recommended", and how many genetic records the switch would add.
-    router.get('/export/estimate', ...patientGuard, async (req: Request, res: Response, next: NextFunction) => {
+    router.get('/export/estimate', ...patientGuard, exportAccess, async (req: Request, res: Response, next: NextFunction) => {
       try {
         res.status(200).json({ data: await exportService.estimate(req.authContext!.patientProfileId) });
       } catch (err) {
@@ -91,21 +93,23 @@ export function createAccountRouter(
       }
     });
 
-    router.post('/exports', ...patientGuard, async (req: Request, res: Response, next: NextFunction) => {
+    router.post('/exports', ...patientGuard, exportAccess, async (req: Request, res: Response, next: NextFunction) => {
       try {
         const parsed = ExportRequestSchema.safeParse(req.body ?? {});
         if (!parsed.success) {
           res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid request', fields: fieldErrors(parsed.error) } });
           return;
         }
-        const view = await exportService.request(req.authContext!.userId, req.authContext!.patientProfileId, parsed.data);
+        // A file asked for on the way to deleting an account is the owner's own; it is never set from a managed profile.
+        const forDeletion = parsed.data.forDeletion === true && req.authContext!.access === 'OWNER';
+        const view = await exportService.request(req.authContext!.userId, req.authContext!.patientProfileId, { ...parsed.data, forDeletion });
         res.status(202).json({ data: view });
       } catch (err) {
         fail(err, res, next);
       }
     });
 
-    router.get('/exports/latest', ...patientGuard, async (req: Request, res: Response, next: NextFunction) => {
+    router.get('/exports/latest', ...patientGuard, exportAccess, async (req: Request, res: Response, next: NextFunction) => {
       try {
         const view = await exportService.latest(req.authContext!.patientProfileId);
         if (!view) {
@@ -119,7 +123,7 @@ export function createAccountRouter(
     });
 
     // A fresh link on every Save, signed for at most 900 seconds (rule 6). Never stored on the phone.
-    router.get('/exports/:id/download-url', ...patientGuard, async (req: Request, res: Response, next: NextFunction) => {
+    router.get('/exports/:id/download-url', ...patientGuard, exportAccess, async (req: Request, res: Response, next: NextFunction) => {
       try {
         const out = await exportService.downloadUrl(req.authContext!.userId, req.authContext!.patientProfileId, String(req.params.id));
         res.set('Cache-Control', 'no-store');
