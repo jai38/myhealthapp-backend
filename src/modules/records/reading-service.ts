@@ -142,6 +142,13 @@ export class ReadingService {
           include: { pages: { orderBy: { position: 'asc' }, include: { document: true } } },
         });
         if (!record) return null;
+        // D7: a job queued before AI reading was switched off must not start. Checked here, in the same transaction that
+        // claims it, so nothing is dispatched and no provider is called (retries and the stale sweep come through here too).
+        if (!(await this.aiReadingOn(tx, reading.requestedByUserId))) {
+          await tx.recordReading.update({ where: { id: readingId }, data: { status: 'failed', failureCode: 'AI_READING_OFF', completedAt: new Date() } });
+          await syncRecord(tx, record.id);
+          return null;
+        }
         await tx.recordReading.update({
           where: { id: readingId },
           data: { status: 'reading', startedAt: new Date(), attempts: { increment: 1 }, providerName: this.providerName },
