@@ -98,9 +98,14 @@ function strip<T extends Record<string, unknown>>(row: T): Record<string, unknow
 }
 
 export async function collectExport(prisma: PrismaClient, input: { userId: string; patientProfileId: string; includeGenetic: boolean; now: Date }): Promise<ExportData> {
-  const { userId, patientProfileId: pid, includeGenetic } = input;
+  const { patientProfileId: pid, includeGenetic } = input;
 
+  // Phase 12: the account rows (login, consents, phones) are the ones of the profile's OWN login, not the requester's. A
+  // guardian exporting a dependent gets none of the guardian's account data; a dependent has no login, so none at all.
   const account = await runAsSystem(async () => {
+    const owner = await prisma.patientProfile.findUnique({ where: { id: pid }, select: { userId: true } });
+    const userId = owner?.userId ?? null;
+    if (!userId) return { user: null, consents: [] as unknown[], devices: [] as unknown[] };
     const user = await prisma.user.findUnique({
       where: { id: userId },
       select: {

@@ -1007,7 +1007,7 @@ export class MedicineService {
           source: 'RECORDED',
         },
       });
-      await tx.intakeEntry.createMany({ data: rows.map((r) => ({ courseId: course.id, patientProfileId: pid, status: 'taken', ...r })) });
+      await tx.intakeEntry.createMany({ data: rows.map((r) => ({ courseId: course.id, patientProfileId: pid, status: 'taken', recordedByUserId: userId, ...r })) });
       // D5: one "Took" event for the timeline, dated as the person gave it (a day, a span, or a month). Never a confirmed dose.
       const dayOf = (r: Row) => (r.rangeFrom ? dateToIso(r.rangeFrom) : localDate(r.actualAt!, tz));
       const endOf = (r: Row) => (r.rangeTo ? dateToIso(r.rangeTo) : dayOf(r));
@@ -1090,6 +1090,7 @@ export class MedicineService {
             occurredAt,
             skipReason: input.status === 'skipped' ? (input.skipReason ?? null) : null,
             clientEntryId: input.clientEntryId ?? null,
+            recordedByUserId: userId,
           },
         });
         await recordMedicineAudit(tx, { userId, kind: 'INTAKE_RECORDED', resourceId: created.id });
@@ -1146,7 +1147,7 @@ export class MedicineService {
       const entry = await runTransaction(this.prisma, async (tx) => {
         const updated = await tx.intakeEntry.update({
           where: { id },
-          data: { actualAt: at, occurredAt: at, precision: 'exact', approximate: false, approxLabel: null, rangeFrom: null, rangeTo: null },
+          data: { actualAt: at, occurredAt: at, precision: 'exact', approximate: false, approxLabel: null, rangeFrom: null, rangeTo: null, recordedByUserId: userId },
         });
         await recordMedicineAudit(tx, { userId, kind: 'INTAKE_EDITED', resourceId: id });
         return updated;
@@ -1171,7 +1172,7 @@ export class MedicineService {
       if (status === 'skipped') skipReason = patch.skipReason !== undefined ? patch.skipReason : old.status === 'skipped' ? old.skipReason : null;
     }
     const entry = await runTransaction(this.prisma, async (tx) => {
-      const updated = await tx.intakeEntry.update({ where: { id }, data: { status, actualAt, occurredAt, skipReason } });
+      const updated = await tx.intakeEntry.update({ where: { id }, data: { status, actualAt, occurredAt, skipReason, recordedByUserId: userId } });
       await recordMedicineAudit(tx, { userId, kind: 'INTAKE_EDITED', resourceId: id });
       return updated;
     });

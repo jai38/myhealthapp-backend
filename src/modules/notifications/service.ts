@@ -51,6 +51,20 @@ export type AccountEvent =
   | { type: 'device_revoked'; userId: string; deviceId: string }
   | { type: 'other_devices_revoked'; userId: string; currentDeviceId: string };
 
+/**
+ * Phase 12: who is looking at the bell. For a profile managed through a grant (`managed`), read and dismissed marks are the
+ * viewer's own (notification_user_states), so a manager's tap never hides an item from the owner. The owner's marks stay
+ * on the item, exactly as before. `done` is a fact about the task and stays on the item for everyone.
+ */
+export interface Viewer {
+  userId: string;
+  managed: boolean;
+}
+interface ViewerMarks {
+  readAt: Date | null;
+  dismissedAt: Date | null;
+}
+
 export interface RemindersState {
   remindersEnabled: boolean;
   phonesSignedIn: number;
@@ -74,19 +88,22 @@ export class NotificationService {
   // ---------------------------------------------------------------- the feed
 
   /** Works out what the feed needs from the current facts (course ended, reminder due, done tasks), then lists it. */
-  async feed(userId: string, pid: string) {
+  async feed(userId: string, pid: string, viewer?: Viewer) {
     const now = this.clock();
     await this.sync(userId, pid, now);
     const cutoff = new Date(now.getTime() - KEEP_MS);
+    const marks = viewer?.managed ? await this.marksFor(viewer.userId, pid) : undefined;
+    const dismissedByViewer = marks ? [...marks].filter(([, m]) => m.dismissedAt).map(([id]) => id) : [];
     const rows = await this.prisma.notification.findMany({
       where: {
         patientProfileId: pid,
-        dismissedAt: null,
+        // The owner's dismissal is the owner's own: a manager sees the item until the manager dismisses it.
+        ...(marks ? { id: { notIn: dismissedByViewer } } : { dismissedAt: null }),
         OR: [{ doneAt: null, groupKind: 'attention' }, { doneAt: null, createdAt: { gte: cutoff } }, { doneAt: { gte: cutoff } }],
       },
       orderBy: { createdAt: 'desc' },
     });
-    const views = await this.views(pid, rows, now);
+    const views = await this.views(pid, rows, now, marks);
     const attention = views.filter((v) => v.group === 'attention' && !v.done);
     const updates = views
       .filter((v) => v.group === 'updates' || v.done)
@@ -138,10 +155,13 @@ export class NotificationService {
   }
 
   /** Done automatically: an item whose task was done anywhere moves to Done (D11). */
-  private async completeFinished(userId: string, pid: string, now: Date): Promise<void> {
+  private async completeFinished(_userId: string, pid: string, now: Date): Promise<void> {
     const p = this.prisma;
     const open = await p.notification.findMany({ where: { patientProfileId: pid, doneAt: null, dismissedAt: null } });
     if (open.length === 0) return;
+    // Phone and recovery-code items are about the profile's own login. A manager reading the feed must not complete them
+    // from the manager's own phones or recovery code, so these checks use the profile's owner (a dependent has none).
+    const ownerId = (await p.patientProfile.findUnique({ where: { id: pid }, select: { userId: true } }))?.userId ?? null;
     const byReason = new Map<DoneReason, string[]>();
     const mark = (id: string, reason: DoneReason) => byReason.set(reason, [...(byReason.get(reason) ?? []), id]);
 
@@ -155,9 +175,9 @@ export class NotificationService {
     const courses = courseIds.length ? await p.course.findMany({ where: { id: { in: courseIds }, patientProfileId: pid }, include: { schedules: { orderBy: { version: 'desc' }, take: 1 } } }) : [];
     const courseMap = new Map(courses.map((c) => [c.id, c]));
     const deviceIds = [...new Set(open.map((n) => n.deviceId).filter((x): x is string => !!x))];
-    const devices = deviceIds.length ? await p.device.findMany({ where: { id: { in: deviceIds }, userId }, select: { id: true, revokedAt: true } }) : [];
+    const devices = deviceIds.length && ownerId ? await p.device.findMany({ where: { id: { in: deviceIds }, userId: ownerId }, select: { id: true, revokedAt: true } }) : [];
     const deviceMap = new Map(devices.map((d) => [d.id, d]));
-    const user = open.some((n) => n.type === 'recovery_code_used') ? await p.user.findUnique({ where: { id: userId }, select: { recoveryCodeUsedAt: true } }) : null;
+    const user = ownerId && open.some((n) => n.type === 'recovery_code_used') ? await p.user.findUnique({ where: { id: ownerId }, select: { recoveryCodeUsedAt: true } }) : null;
 
     for (const n of open) {
       const params = n.params as Prisma.JsonObject;
@@ -197,7 +217,13 @@ export class NotificationService {
     }
   }
 
-  private async views(pid: string, rows: Notification[], now: Date): Promise<NotificationView[]> {
+  /** The viewer's own marks on this profile's items. */
+  private async marksFor(userId: string, pid: string): Promise<Map<string, ViewerMarks>> {
+    const rows = await this.prisma.notificationUserState.findMany({ where: { userId, notification: { patientProfileId: pid } }, select: { notificationId: true, readAt: true, dismissedAt: true } });
+    return new Map(rows.map((r) => [r.notificationId, { readAt: r.readAt, dismissedAt: r.dismissedAt }]));
+  }
+
+  private async views(pid: string, rows: Notification[], now: Date, marks?: Map<string, ViewerMarks>): Promise<NotificationView[]> {
     const p = this.prisma;
     const recordIds = [...new Set(rows.map((n) => n.recordId).filter((x): x is string => !!x))];
     const records = recordIds.length ? await p.healthRecord.findMany({ where: { id: { in: recordIds }, patientProfileId: pid }, select: { id: true, title: true, createdAt: true, documentDate: true, documentType: true, deletedAt: true } }) : [];
@@ -215,6 +241,7 @@ export class NotificationService {
       const type = n.type as ItemType;
       const { title, detail } = renderItem(type, n.params as Prisma.JsonObject, ctx);
       const done = n.doneAt !== null;
+      const mine = marks ? (marks.get(n.id) ?? { readAt: null, dismissedAt: null }) : { readAt: n.readAt, dismissedAt: n.dismissedAt };
       out.push({
         id: n.id,
         type,
@@ -222,12 +249,12 @@ export class NotificationService {
         title,
         detail,
         createdAt: n.createdAt.toISOString(),
-        read: n.readAt !== null,
-        readAt: n.readAt ? n.readAt.toISOString() : null,
+        read: mine.readAt !== null,
+        readAt: mine.readAt ? mine.readAt.toISOString() : null,
         done,
         doneAt: n.doneAt ? n.doneAt.toISOString() : null,
         doneLabel: done ? doneLabel(n.doneReason) : null,
-        dismissed: n.dismissedAt !== null,
+        dismissed: mine.dismissedAt !== null,
         opens: opensOf(type),
         actions: done ? [] : actionsOf(type),
         recordId: n.recordId,
@@ -243,33 +270,68 @@ export class NotificationService {
     if (!row) throw notFound();
     return row;
   }
-  private async view(pid: string, row: Notification): Promise<NotificationView> {
-    const [v] = await this.views(pid, [row], this.clock());
+  private async view(pid: string, row: Notification, marks?: ViewerMarks): Promise<NotificationView> {
+    const [v] = await this.views(pid, [row], this.clock(), marks ? new Map([[row.id, marks]]) : undefined);
     if (!v) throw notFound();
     return v;
   }
 
   // ---------------------------------------------------------------- actions on items
 
-  async markRead(pid: string, id: string): Promise<NotificationView> {
+  async markRead(pid: string, id: string, viewer?: Viewer): Promise<NotificationView> {
     const row = await this.load(pid, id);
+    if (viewer?.managed) {
+      const now = this.clock();
+      const prior = await this.prisma.notificationUserState.findUnique({ where: { notificationId_userId: { notificationId: id, userId: viewer.userId } } });
+      const state = await this.prisma.notificationUserState.upsert({
+        where: { notificationId_userId: { notificationId: id, userId: viewer.userId } },
+        create: { notificationId: id, userId: viewer.userId, readAt: now },
+        update: { readAt: prior?.readAt ?? now },
+      });
+      return this.view(pid, row, state);
+    }
     const next = row.readAt ? row : await this.prisma.notification.update({ where: { id }, data: { readAt: this.clock() } });
     return this.view(pid, next);
   }
 
   /** Clears the unread dots only. It never completes or dismisses an Attention item, so the count stays. */
-  async readAll(userId: string, pid: string): Promise<{ marked: number }> {
+  async readAll(userId: string, pid: string, viewer?: Viewer): Promise<{ marked: number }> {
     const now = this.clock();
     const marked = await runTransaction(this.prisma, async (tx) => {
-      const r = await tx.notification.updateMany({ where: { patientProfileId: pid, readAt: null, dismissedAt: null }, data: { readAt: now } });
+      let count: number;
+      if (viewer?.managed) {
+        // The viewer's own marks only: items without a mark get one, unread marks are set. The items themselves are untouched.
+        const items = await tx.notification.findMany({ where: { patientProfileId: pid }, select: { id: true } });
+        const have = await tx.notificationUserState.findMany({ where: { userId: viewer.userId, notificationId: { in: items.map((i) => i.id) } }, select: { notificationId: true } });
+        const haveIds = new Set(have.map((h) => h.notificationId));
+        const created = await tx.notificationUserState.createMany({ data: items.filter((i) => !haveIds.has(i.id)).map((i) => ({ notificationId: i.id, userId: viewer.userId, readAt: now })), skipDuplicates: true });
+        const updated = await tx.notificationUserState.updateMany({ where: { userId: viewer.userId, notificationId: { in: items.map((i) => i.id) }, readAt: null, dismissedAt: null }, data: { readAt: now } });
+        count = created.count + updated.count;
+      } else {
+        count = (await tx.notification.updateMany({ where: { patientProfileId: pid, readAt: null, dismissedAt: null }, data: { readAt: now } })).count;
+      }
       await recordNotificationAudit(tx, { userId, kind: 'NOTIFICATIONS_READ_ALL' });
-      return r.count;
+      return count;
     });
     return { marked };
   }
 
-  async dismiss(userId: string, pid: string, id: string): Promise<NotificationView> {
+  async dismiss(userId: string, pid: string, id: string, viewer?: Viewer): Promise<NotificationView> {
     const row = await this.load(pid, id);
+    if (viewer?.managed) {
+      const now = this.clock();
+      const state = await runTransaction(this.prisma, async (tx) => {
+        const prior = await tx.notificationUserState.findUnique({ where: { notificationId_userId: { notificationId: id, userId: viewer.userId } } });
+        const u = await tx.notificationUserState.upsert({
+          where: { notificationId_userId: { notificationId: id, userId: viewer.userId } },
+          create: { notificationId: id, userId: viewer.userId, dismissedAt: now, readAt: now },
+          update: { dismissedAt: prior?.dismissedAt ?? now, readAt: prior?.readAt ?? now },
+        });
+        await recordNotificationAudit(tx, { userId, kind: 'NOTIFICATION_DISMISSED', resourceId: id });
+        return u;
+      });
+      return this.view(pid, row, state);
+    }
     const next = row.dismissedAt ? row : await runTransaction(this.prisma, async (tx) => {
       const u = await tx.notification.update({ where: { id }, data: { dismissedAt: this.clock(), readAt: row.readAt ?? this.clock() } });
       await recordNotificationAudit(tx, { userId, kind: 'NOTIFICATION_DISMISSED', resourceId: id });
@@ -278,8 +340,18 @@ export class NotificationService {
     return this.view(pid, next);
   }
 
-  async undoDismiss(userId: string, pid: string, id: string): Promise<NotificationView> {
+  async undoDismiss(userId: string, pid: string, id: string, viewer?: Viewer): Promise<NotificationView> {
     const row = await this.load(pid, id);
+    if (viewer?.managed) {
+      const state = await runTransaction(this.prisma, async (tx) => {
+        const prior = await tx.notificationUserState.findUnique({ where: { notificationId_userId: { notificationId: id, userId: viewer.userId } } });
+        if (!prior?.dismissedAt) return prior;
+        const u = await tx.notificationUserState.update({ where: { notificationId_userId: { notificationId: id, userId: viewer.userId } }, data: { dismissedAt: null } });
+        await recordNotificationAudit(tx, { userId, kind: 'NOTIFICATION_DISMISS_UNDONE', resourceId: id });
+        return u;
+      });
+      return this.view(pid, row, state ?? { readAt: null, dismissedAt: null });
+    }
     const next = !row.dismissedAt ? row : await runTransaction(this.prisma, async (tx) => {
       const u = await tx.notification.update({ where: { id }, data: { dismissedAt: null } });
       await recordNotificationAudit(tx, { userId, kind: 'NOTIFICATION_DISMISS_UNDONE', resourceId: id });
