@@ -69,7 +69,8 @@ export type RequestCodeResult =
   | { ok: false; error: 'INVALID_PHONE' }
   /** A valid number in a country we don't serve yet. */
   | { ok: false; error: 'UNSUPPORTED_COUNTRY' }
-  | { ok: false; error: 'OTP_UNAVAILABLE' }
+  /** WhatsApp is switched off. `smsAvailable` says whether SMS is on for the number's country (the backup). */
+  | { ok: false; error: 'OTP_UNAVAILABLE'; smsAvailable: boolean }
   /** WhatsApp said at once that the number has no WhatsApp. The request counts, and SMS may now be asked for. */
   | { ok: false; error: 'WHATSAPP_UNAVAILABLE'; smsAvailable: boolean }
   /** SMS asked for while it is off for the country, over the daily SMS cap, or before WhatsApp was tried. */
@@ -248,7 +249,9 @@ export class PhoneAuthService {
     const { channel } = meta;
     // A configured test number never sends, so it works while the sender is disabled (dev before Meta approval).
     const isTestNumber = this.isFixedCodeNumber(phoneE164);
-    if (channel === 'WHATSAPP' && !this.opts.sender.enabled && !isTestNumber) return { ok: false, error: 'OTP_UNAVAILABLE' };
+    if (channel === 'WHATSAPP' && !this.opts.sender.enabled && !isTestNumber) {
+      return { ok: false, error: 'OTP_UNAVAILABLE', smsAvailable: await this.smsAvailableFor(country, this.now()) };
+    }
 
     const now = this.now();
     const { store } = this.opts;

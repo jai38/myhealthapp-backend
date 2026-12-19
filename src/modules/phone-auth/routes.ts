@@ -139,7 +139,13 @@ function sendCodeFailure(res: Response, result: CodeRequestFailure): void {
       res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Not found' } });
       return;
     case 'OTP_UNAVAILABLE':
-      res.status(503).json({ error: { code: 'OTP_UNAVAILABLE', message: 'Sign-in codes are not available yet' } });
+      res.status(503).json({
+        error: {
+          code: 'OTP_UNAVAILABLE',
+          message: 'Sign-in codes are not available yet',
+          details: { smsAvailable: result.smsAvailable },
+        },
+      });
       return;
     case 'WHATSAPP_UNAVAILABLE':
       res.status(422).json({
