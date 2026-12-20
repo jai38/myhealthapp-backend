@@ -12,6 +12,7 @@ import { asSystem } from '../src/modules/persistence/patient-context.js';
 import { sys, useDb } from './support/db.js';
 import { DisabledWhatsAppSender, MemoryWhatsAppSender, MetaCloudWhatsAppSender, WhatsAppSendError } from '../src/modules/phone-auth/whatsapp-sender.js';
 import { normalizeIndianMobile } from '../src/modules/phone-auth/phone.js';
+import { inTestNumberRange, parseTestNumberRange } from '../src/config/test-number-range.js';
 import { KeyedHasher, generateRecoveryCode, normalizeRecoveryCode } from '../src/modules/phone-auth/keyed-hash.js';
 import { extractStatuses } from '../src/modules/phone-auth/routes.js';
 
@@ -53,7 +54,7 @@ interface World {
   clock: { now: Date };
 }
 
-function build(opts: { dailyCap?: number; fixedCode?: string; testNumbers?: string[] } = {}): World {
+function build(opts: { dailyCap?: number; fixedCode?: string; testNumbers?: string[]; testNumberRange?: { from: string; to: string } } = {}): World {
   const store = asSystem(new PrismaPhoneAuthStore(getPrismaClient()));
   const sender = new MemoryWhatsAppSender();
   const clock = { now: new Date('2026-11-22T10:00:00.000Z') };
@@ -65,6 +66,7 @@ function build(opts: { dailyCap?: number; fixedCode?: string; testNumbers?: stri
     dailyCap: opts.dailyCap ?? 1000,
     fixedCode: opts.fixedCode,
     testNumbers: opts.testNumbers,
+    testNumberRange: opts.testNumberRange,
     clock: () => clock.now,
   });
   return { app: createApp({ phoneAuthService: service }), sender, service, clock };
@@ -1128,5 +1130,103 @@ describe('dev test numbers (DEPLOYMENT_ENV=dev, WhatsApp sender disabled)', () =
     expect(other.status).toBe(503);
     expect(other.body.error.code).toBe('OTP_UNAVAILABLE');
     expect(spy).not.toHaveBeenCalled();
+  });
+});
+
+describe('dev test-number range (OTP_TEST_NUMBER_RANGE)', () => {
+  useDb();
+  // The dev code is never written in the repo: a fresh value per run stands in for the configured one.
+  const CODE = String(100000 + Math.floor(Math.random() * 900000));
+  const range = { from: '+919999900000', to: '+919999909999' };
+
+  it('parses "<from>-<to>" and rejects anything outside the reserved block', () => {
+    expect(parseTestNumberRange('+919999900000-+919999909999')).toEqual(range);
+    expect(parseTestNumberRange('')).toBeNull();
+    expect(parseTestNumberRange(undefined)).toBeNull();
+    for (const bad of ['+919999900000', '+919999909999-+919999900000', '+919999900000-+919999910000', '+919876500000-+919876509999', '+919999900000-+919999909999-+919999909999']) {
+      expect(parseTestNumberRange(bad)).toBeNull();
+    }
+    expect(inTestNumberRange(range, '+919999900000')).toBe(true);
+    expect(inTestNumberRange(range, '+919999909999')).toBe(true);
+    expect(inTestNumberRange(range, '+919999910000')).toBe(false);
+    expect(inTestNumberRange(null, '+919999900123')).toBe(false);
+  });
+
+  it('a number inside the range requests and verifies the configured code, and nothing is sent', async () => {
+    const t = build({ fixedCode: CODE, testNumberRange: range });
+    const req = await requestCode(t, '9999900123');
+    expect(req.status).toBe(200);
+    expect(t.sender.lastCodeFor('+919999900123')).toBeUndefined();
+    expect((await verify(t, req.body.data.requestId, CODE)).status).toBe(200);
+  });
+
+  it('the first and last numbers of the range work, and a test number is never locked out by the daily limit', async () => {
+    const t = build({ fixedCode: CODE, testNumberRange: range });
+    for (const n of ['9999900000', '9999909999']) {
+      const req = await requestCode(t, n, crypto.randomUUID(), `198.51.100.${n.slice(-2)}`);
+      expect(req.status).toBe(200);
+      expect((await verify(t, req.body.data.requestId, CODE)).status).toBe(200);
+      advance(t, 31);
+    }
+  });
+
+  it('a number outside the range gets a real code and the fixed code does not work for it', async () => {
+    const t = build({ fixedCode: CODE, testNumberRange: range });
+    const req = await requestCode(t, '9999910000');
+    expect(req.status).toBe(200);
+    const sent = t.sender.lastCodeFor('+919999910000');
+    expect(sent).toBeTruthy();
+    expect(sent).not.toBe(CODE);
+    expect((await verify(t, req.body.data.requestId, CODE)).status).not.toBe(200);
+  });
+
+  it('with no fixed code, the range gives no special treatment', async () => {
+    const t = build({ testNumberRange: range });
+    const req = await requestCode(t, '9999900123');
+    expect(req.status).toBe(200);
+    expect(t.sender.lastCodeFor('+919999900123')).toBeTruthy();
+  });
+
+  describe('validateProductionConfig', () => {
+    const dev = {
+      NODE_ENV: 'production',
+      DEPLOYMENT_ENV: 'dev',
+      DATABASE_URL: 'postgresql://produser:securepassword@dev-db.internal:5432/myhealthapp?schema=dev',
+      AUTH_PROVIDER: 'node-internal',
+      JWT_SECRET: 'a-very-long-production-jwt-secret-with-plenty-of-entropy-32chars',
+      EXTRACTION_MODE: 'inline',
+      AI_EXTRACTION_PROVIDER: 'auto',
+      AI_PROVIDER_APPROVED: false,
+      WHATSAPP_SENDER: 'disabled',
+      OTP_HMAC_SECRET: 'another-long-random-secret-for-keyed-hashes-32+',
+      OTP_FIXED_CODE: CODE,
+      OTP_TEST_NUMBER_RANGE: '+919999900000-+919999909999',
+    } as any;
+    const devStorage = { STORAGE_BUCKET: 'myhealth-dev-documents' };
+    const prodStorage = { STORAGE_BUCKET: 'myhealth-documents' };
+    const prodUrl = 'postgresql://produser:securepassword@prod-db.internal:5432/myhealthapp';
+
+    it('allows the range on the dev deployment with dev data', () => {
+      expect(() => validateProductionConfig(dev, devStorage)).not.toThrow();
+    });
+
+    it.each([
+      ['DEPLOYMENT_ENV=prod', { DEPLOYMENT_ENV: 'prod', DATABASE_URL: prodUrl }, prodStorage],
+      ['DEPLOYMENT_ENV unset', { DEPLOYMENT_ENV: undefined, DATABASE_URL: prodUrl }, prodStorage],
+      ['DEPLOYMENT_ENV=staging', { DEPLOYMENT_ENV: 'staging' }, devStorage],
+      ['dev with the prod schema', { DATABASE_URL: prodUrl }, devStorage],
+      ['dev with the prod bucket', {}, prodStorage],
+    ])('refuses to start with the range set on %s', (_label, change, storage) => {
+      expect(() => validateProductionConfig({ ...dev, ...change, OTP_FIXED_CODE: undefined }, storage)).toThrow(/OTP_TEST_NUMBER_RANGE/);
+    });
+
+    it.each(['+919999900000', '+919999909999-+919999900000', '+919876500000-+919876509999', '+919999900000-+919999910000', 'abc'])('refuses the malformed or out-of-block range %s on dev', (value) => {
+      expect(() => validateProductionConfig({ ...dev, OTP_TEST_NUMBER_RANGE: value }, devStorage)).toThrow(/OTP_TEST_NUMBER_RANGE/);
+    });
+
+    it('a blank range is no range', () => {
+      expect(() => validateProductionConfig({ ...dev, OTP_TEST_NUMBER_RANGE: '  ' }, prodStorage)).toThrow(/OTP_FIXED_CODE/);
+      expect(() => validateProductionConfig({ ...dev, OTP_TEST_NUMBER_RANGE: '  ', OTP_FIXED_CODE: undefined }, devStorage)).not.toThrow();
+    });
   });
 });

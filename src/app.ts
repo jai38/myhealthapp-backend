@@ -1,4 +1,5 @@
 import express, { Express, Request, Response } from 'express';
+import { parseTestNumberRange } from './config/test-number-range.js';
 import cors from 'cors';
 import helmet from 'helmet';
 import { env } from './config/env.js';
@@ -243,6 +244,7 @@ export const createApp = (options?: AppOptions): Express => {
       dailyCap: env.OTP_DAILY_CAP,
       fixedCode: env.OTP_FIXED_CODE,
       testNumbers: (env.OTP_TEST_NUMBERS ?? '').split(',').map((n) => n.trim()).filter(Boolean),
+      testNumberRange: parseTestNumberRange(env.OTP_TEST_NUMBER_RANGE),
       metric: emitOtpMetric,
       onAccountEvent: (event) => notificationService.onAccountEvent(event),
     });
