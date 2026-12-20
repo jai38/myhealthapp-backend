@@ -4,6 +4,7 @@ import { buildBulkUsers, buildPersonas } from './personas.js';
 import { buildAshaTimeline } from './asha-timeline.js';
 import { buildAccountStates } from './account-states.js';
 import { buildFamily } from './family.js';
+import { buildTestPersonas } from './test-personas.js';
 
 export const DEFAULT_SEED = 20261107;
 
@@ -15,6 +16,8 @@ export function generateWorld(opts: SeedOptions): World {
   buildAccountStates(builder);
   buildFamily(builder);
   buildBulkUsers(builder);
+  // After the bulk users, so their random draws (and so their data) are unchanged.
+  buildTestPersonas(builder);
   return builder.world;
 }
 
