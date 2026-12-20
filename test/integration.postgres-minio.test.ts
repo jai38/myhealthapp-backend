@@ -154,12 +154,18 @@ describe.skipIf(!isPostgresAvailable || !isMinioAvailable)(
       // 3. Client direct PUT to MinIO signed URL
       const putRes = await fetch(intent.uploadSignedUrl, {
         method: 'PUT',
-        headers: {
-          'Content-Type': 'application/pdf',
-        },
+        // M2: the headers the link was signed with (content type, and "only if the object does not exist yet").
+        headers: intent.uploadHeaders,
         body: pdfBuffer,
       });
       expect(putRes.ok).toBe(true);
+
+      // M2: the link is single-use. A second PUT to it, with other bytes, is refused and the stored file is untouched.
+      const again = await fetch(intent.uploadSignedUrl, { method: 'PUT', headers: intent.uploadHeaders, body: Buffer.from('swapped after upload') });
+      expect(again.status).toBe(412);
+      // And a PUT with a different content type does not match the signature.
+      const wrongType = await fetch(intent.uploadSignedUrl, { method: 'PUT', headers: { 'Content-Type': 'text/html', 'If-None-Match': '*' }, body: Buffer.from('<html>') });
+      expect(wrongType.ok).toBe(false);
 
       // 4. Server-side verification and finalize
       const metadata = await s3Provider.verifyAndFinalizeUpload(
