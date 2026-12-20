@@ -20,12 +20,14 @@ export interface Attribution {
   isProfileOwner: boolean;
 }
 
-function collect(node: unknown, ids: Set<string>): void {
-  if (Array.isArray(node)) return node.forEach((n) => collect(n, ids));
+function collect(node: unknown, ids: Set<string>, seen: { any: boolean }): void {
+  if (Array.isArray(node)) return node.forEach((n) => collect(n, ids, seen));
   if (!node || typeof node !== 'object') return;
   for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-    if (k in KEYS && typeof v === 'string' && isUuid(v)) ids.add(v);
-    else if (v && typeof v === 'object') collect(v, ids);
+    if (k in KEYS) {
+      seen.any = true;
+      if (typeof v === 'string' && isUuid(v)) ids.add(v);
+    } else if (v && typeof v === 'object') collect(v, ids, seen);
   }
 }
 
@@ -72,8 +74,9 @@ export function attributeActors(req: Request, res: Response, next: NextFunction)
     const data = body && typeof body === 'object' ? (body as { data?: unknown }).data : undefined;
     if (!ctx || data === undefined) return json(body);
     const ids = new Set<string>();
-    collect(data, ids);
-    if (ids.size === 0) return json(body);
+    const seen = { any: false };
+    collect(data, ids, seen);
+    if (!seen.any) return json(body);
     res.json = json as typeof res.json;
     resolveActors(ctx.patientProfileId, ctx.userId, [...ids])
       .then((who) => json({ ...(body as object), data: apply(data, who) }))
