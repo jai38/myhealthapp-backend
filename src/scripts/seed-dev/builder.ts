@@ -70,6 +70,8 @@ export interface World {
   grantEvents: Prisma.ProfileGrantEventCreateManyInput[];
   profileInvites: Prisma.ProfileInviteCreateManyInput[];
   emergencyContacts: Prisma.EmergencyContactCreateManyInput[];
+  /** Consent receipts (terms, health data). Only the random-account tool writes them. */
+  consents: Prisma.ConsentRecordCreateManyInput[];
   files: Map<string, DocFile>;
   personas: PersonaSummary[];
   future: Record<string, FutureData>;
@@ -197,7 +199,7 @@ export class WorldBuilder {
     items: [], timeline: [], courses: [], schedules: [], intakes: [], audits: [], files: new Map(), personas: [], future: {},
     healthRecords: [], healthRecordPages: [], readings: [], readingItems: [], readingFields: [], courseEvents: [], conditions: [],
     conditionRecordLinks: [], measurements: [], allergies: [], allergyReactions: [], healthProfiles: [], emergencyCardSettings: [],
-    accountPauses: [], dataExports: [], grants: [], grantEvents: [], profileInvites: [], emergencyContacts: [],
+    accountPauses: [], dataExports: [], grants: [], grantEvents: [], profileInvites: [], emergencyContacts: [], consents: [],
   };
 
   constructor(readonly rng: Rng, readonly opts: SeedOptions) {}

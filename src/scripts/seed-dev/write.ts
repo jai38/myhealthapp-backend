@@ -1,4 +1,4 @@
-import type { PrismaClient } from '@prisma/client';
+import type { Prisma, PrismaClient } from '@prisma/client';
 import {
   S3Client,
   PutObjectCommand,
@@ -73,6 +73,8 @@ export interface WriteOptions {
   storage: SeedStorage | null;
   images: ImageSource | null;
   reset: boolean;
+  /** Add to what exists: skip the "already seeded" refusal and remove nothing. Used by --add-random and --reset-number. */
+  append?: boolean;
   log: (line: string) => void;
 }
 
@@ -97,11 +99,21 @@ async function pool<T>(items: T[], size: number, fn: (item: T) => Promise<void>)
 export const SEED_TEST_PHONE_PREFIX = '+91999990';
 
 export async function removeSeedUsers(prisma: PrismaClient, storage: SeedStorage | null, log: (l: string) => void): Promise<number> {
+  return removeUsersWhere(prisma, storage, log, { OR: [{ email: { endsWith: `@${SEED_EMAIL_DOMAIN}` } }, { phoneE164: { startsWith: SEED_TEST_PHONE_PREFIX } }] });
+}
+
+/** Removes the account on one reserved test number (and the dependents it created, and their files). Returns 0 or 1. */
+export async function removeUserOnPhone(prisma: PrismaClient, storage: SeedStorage | null, log: (l: string) => void, phone: string): Promise<number> {
+  if (!/^\+91999990\d{4}$/.test(phone)) throw new Error('Only a number in the reserved block +91 99999 0xxxx can be reset.');
+  return removeUsersWhere(prisma, storage, log, { phoneE164: phone });
+}
+
+async function removeUsersWhere(prisma: PrismaClient, storage: SeedStorage | null, log: (l: string) => void, where: Prisma.UserWhereInput): Promise<number> {
   // Seed accounts, plus any account on the synthetic test-number block (+91 99999 0xxxx). Those are phone sign-ups made
   // while testing dev with the fixed OTP numbers: they have no seed email, and left in place they would hold the
   // numbers the seed's own accounts need (the phone is unique), so a reset could never restore them.
   const users = await prisma.user.findMany({
-    where: { OR: [{ email: { endsWith: `@${SEED_EMAIL_DOMAIN}` } }, { phoneE164: { startsWith: SEED_TEST_PHONE_PREFIX } }] },
+    where,
     select: { id: true, patientProfile: { select: { id: true } } },
   });
   if (users.length === 0) return 0;
@@ -162,7 +174,7 @@ export async function renderFiles(world: World, images: ImageSource | null, log:
 
 export async function writeWorld(prisma: PrismaClient, world: World, opts: WriteOptions): Promise<void> {
   const existing = await prisma.user.count({ where: { OR: [{ email: { endsWith: `@${SEED_EMAIL_DOMAIN}` } }, { phoneE164: { startsWith: SEED_TEST_PHONE_PREFIX } }] } });
-  if (existing > 0 && !opts.reset) {
+  if (existing > 0 && !opts.reset && !opts.append) {
     throw new Error(`${existing} seeded accounts already exist. Re-run with --reset to replace them.`);
   }
   if (opts.reset) await removeSeedUsers(prisma, opts.storage, opts.log);
@@ -175,6 +187,7 @@ export async function writeWorld(prisma: PrismaClient, world: World, opts: Write
 
   const steps: Array<[string, () => Promise<void>]> = [
     ['users', () => inChunks(world.users, (data) => prisma.user.createMany({ data }))],
+    ['consents', () => inChunks(world.consents, (data) => prisma.consentRecord.createMany({ data }))],
     ['patient profiles', () => inChunks(world.profiles, (data) => prisma.patientProfile.createMany({ data }))],
     // Each seeded patient is owned by the account that created it (Phase 6 access table).
     ['patient access', () => inChunks(world.profiles.filter((p) => p.userId).map((p) => ({ userId: p.userId!, patientProfileId: p.id!, role: 'OWNER' as const })), (data) => prisma.patientAccess.createMany({ data }))],

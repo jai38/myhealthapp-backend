@@ -19,6 +19,11 @@
  *                          Without it, images are read from the bucket's seed-assets/ prefix when present.
  *   --export DIR           also write the world as JSON (personas, counts, future-phase data); no DB needed with --dry-run
  *   --dry-run              generate and report only; touch no database or bucket
+ *
+ * Data tools (dev only, same --target dev guard; nothing else is touched)
+ *   --add-random N         add N random synthetic accounts on the lowest free numbers from +91 99999 00100 up (taken ones are
+ *                          skipped), same --seed gives the same people. Nothing is removed. AI reading is not granted.
+ *   --reset-number PHONE   remove the account on one reserved number (+91 99999 0xxxx) and, if it is a seeded persona, re-create it
  */
 import 'dotenv/config';
 import fs from 'fs';
@@ -27,8 +32,9 @@ import bcrypt from 'bcryptjs';
 import { PrismaClient } from '@prisma/client';
 import { DEFAULT_SEED, generateWorld, worldCounts } from './generate.js';
 import { assertDevSeedTarget } from './guard.js';
-import { ImageSource, SeedStorage, removeSeedUsers, writeWorld } from './write.js';
+import { ImageSource, SeedStorage, removeSeedUsers, removeUserOnPhone, writeWorld } from './write.js';
 import { SEED_EMAIL_DOMAIN } from './builder.js';
+import { RANDOM_MAX_COUNT, buildRandomUsers, isReservedNumber, subsetWorldForPhone } from './random-users.js';
 import { withRowLevelSecurity } from '../../modules/persistence/database.js';
 import { runAsSystem } from '../../modules/persistence/patient-context.js';
 
@@ -48,6 +54,8 @@ interface Args {
   images?: string;
   exportDir?: string;
   dryRun: boolean;
+  addRandom?: number;
+  resetNumber?: string;
 }
 
 function parseArgs(argv: string[]): Args {
@@ -77,9 +85,14 @@ function parseArgs(argv: string[]): Args {
       case '--images': a.images = value(); break;
       case '--export': a.exportDir = value(); break;
       case '--dry-run': a.dryRun = true; break;
+      case '--add-random': a.addRandom = int(1, RANDOM_MAX_COUNT); break;
+      case '--reset-number': a.resetNumber = value(); break;
       default: throw new Error(`Unknown flag ${flag}`);
     }
   }
+  if (a.addRandom !== undefined && a.resetNumber !== undefined) throw new Error('Use --add-random or --reset-number, not both.');
+  if ((a.addRandom !== undefined || a.resetNumber !== undefined) && (a.reset || a.remove)) throw new Error('--add-random and --reset-number cannot be combined with --reset or --remove.');
+  if (a.resetNumber !== undefined && !isReservedNumber(a.resetNumber)) throw new Error('--reset-number must be a number in the reserved block +91 99999 0xxxx, for example +919999900011.');
   return a;
 }
 
@@ -100,9 +113,12 @@ async function main(): Promise<void> {
   const now = args.now ? new Date(args.now) : new Date();
   if (Number.isNaN(now.getTime())) throw new Error('--now is not a valid date');
 
+  const toolMode = args.addRandom !== undefined || args.resetNumber !== undefined;
   const world = generateWorld({ seed: args.seed, bulkUsers: args.users, maxRxPerUser: args.maxRx, now, doseHistoryDays: args.doseDays });
-  log(`Generated world (seed ${args.seed}, now ${now.toISOString()}):`);
-  for (const [k, v] of Object.entries(worldCounts(world))) log(`  ${k.padEnd(18)} ${v}`);
+  if (!toolMode) {
+    log(`Generated world (seed ${args.seed}, now ${now.toISOString()}):`);
+    for (const [k, v] of Object.entries(worldCounts(world))) log(`  ${k.padEnd(18)} ${v}`);
+  }
 
   if (args.exportDir) {
     fs.mkdirSync(args.exportDir, { recursive: true });
@@ -140,6 +156,25 @@ async function main(): Promise<void> {
   const prisma = withRowLevelSecurity(new PrismaClient());
   try {
     await runAsSystem(async () => {
+      if (args.addRandom !== undefined) {
+        const taken = new Set((await prisma.user.findMany({ where: { phoneE164: { not: null } }, select: { phoneE164: true } })).map((u) => u.phoneE164 as string));
+        const { world: added, phones } = buildRandomUsers({ seed: args.seed, now, doseHistoryDays: args.doseDays }, args.addRandom, taken);
+        await writeWorld(prisma, added, { passwordHash: await bcrypt.hash(password, 10), storage, images, reset: false, append: true, log });
+        log(`Added ${phones.length} random accounts, ${phones[0]} to ${phones[phones.length - 1]} (seed ${args.seed}). AI reading is off for each.`);
+        return;
+      }
+      if (args.resetNumber !== undefined) {
+        const phone = args.resetNumber;
+        const removed = await removeUserOnPhone(prisma, storage, log, phone);
+        const persona = subsetWorldForPhone(world, phone);
+        if (!persona) {
+          log(`${phone} is not a seeded persona${removed ? ': the account was removed and the number is free again.' : ' and has no account: nothing to do.'}`);
+          return;
+        }
+        await writeWorld(prisma, persona, { passwordHash: await bcrypt.hash(password, 10), storage, images, reset: false, append: true, log });
+        log(`Re-created the persona on ${phone}.`);
+        return;
+      }
       if (args.remove) {
         await removeSeedUsers(prisma, storage, log);
         return;
