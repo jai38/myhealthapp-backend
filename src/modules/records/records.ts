@@ -352,7 +352,7 @@ export class RecordService {
         const png = await this.renderer.render(pdf, pdfPage);
         await this.storage.putObject(key, patientProfileId, png, 'image/png');
       }
-      const signedUrl = await this.storage.getDownloadSignedUrl(key, patientProfileId);
+      const signedUrl = await this.storage.getDownloadSignedUrl(key, patientProfileId, 'image/png');
       return { ok: true, value: { signedUrl, expiresInSeconds: SIGNED_URL_SECONDS, mimeType: 'image/png', page: pdfPage } };
     } catch (err) {
       if (err instanceof RenderUnavailableError) return { ok: false, status: 503, code: 'RENDER_UNAVAILABLE', message: 'This page could not be drawn right now' };
@@ -372,7 +372,7 @@ export class RecordService {
     });
     if (!page) return { ok: false, status: 404, code: 'NOT_FOUND', message: 'Page not found' };
     try {
-      const signedUrl = await this.storage.getDownloadSignedUrl(page.document.storageKey, patientProfileId);
+      const signedUrl = await this.storage.getDownloadSignedUrl(page.document.storageKey, patientProfileId, page.document.mimeType);
       return { ok: true, value: { signedUrl, expiresInSeconds: SIGNED_URL_SECONDS, mimeType: page.document.mimeType } };
     } catch (err) {
       if (err instanceof Error && /not found/i.test(err.message)) {

@@ -15,7 +15,7 @@ export const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   API_PREFIX: z.string().default('/api/v1'),
   DATABASE_URL: z.string().default('postgresql://healthuser:healthpassword@localhost:5433/myhealthapp_dev?schema=public'),
-  AUTH_PROVIDER: z.enum(['mock', 'supabase', 'node-internal']).default(
+  AUTH_PROVIDER: z.enum(['mock', 'node-internal']).default(
     process.env.NODE_ENV === 'production' ? 'node-internal' : 'mock'
   ),
   JWT_SECRET: z.string().min(16).default('dev-insecure-jwt-secret-replace-in-production-min-32-chars-long'),
@@ -153,6 +153,9 @@ if (!parsed.success) {
 
 export const env = parsed.data;
 
+/** Variables only an AWS task or deployment sets. Present with a non-production NODE_ENV, startup is refused. */
+const CLOUD_MARKERS = ['ECS_CONTAINER_METADATA_URI_V4', 'ECS_CONTAINER_METADATA_URI', 'AWS_EXECUTION_ENV'];
+
 const LOCAL_ENDPOINT_PATTERN = /(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])/i;
 
 /**
@@ -180,15 +183,26 @@ export function validateProductionConfig(
   config: typeof env = env,
   processEnv: Record<string, string | undefined> = process.env,
 ): void {
+  // H2 (December 2026 review): a task that runs in AWS (ECS metadata, a DEPLOYMENT_ENV or a Lambda/ECS execution
+  // environment) is production whatever NODE_ENV says. A missing or wrong NODE_ENV there used to skip every check below
+  // and silently run the mock sign-in adapter. It now refuses to start.
+  const inCloud =
+    CLOUD_MARKERS.some((name) => Boolean(processEnv[name]?.trim())) || ['dev', 'prod'].includes(processEnv.DEPLOYMENT_ENV?.trim() ?? '');
   if (config.NODE_ENV !== 'production') {
+    if (inCloud) {
+      throw new Error(
+        '[FATAL] Production startup refused due to security configuration violations:\n  - NODE_ENV must be "production" when running in AWS (an ECS or DEPLOYMENT_ENV marker is set).',
+      );
+    }
     return;
   }
 
   const violations: string[] = [];
 
-  // 1. Refuse mock authentication in production
-  if (config.AUTH_PROVIDER === 'mock') {
-    violations.push('AUTH_PROVIDER cannot be set to "mock" in production. Secure authentication must be configured.');
+  // 1. Production signs users in only through the real adapter. Every other provider (mock, or any value added later)
+  // is refused, so the check fails closed instead of naming the one bad value.
+  if (config.AUTH_PROVIDER !== 'node-internal') {
+    violations.push('AUTH_PROVIDER must be "node-internal" in production. Mock or any other provider is refused.');
   }
 
   // 2. Refuse development-only secrets
@@ -387,8 +401,6 @@ export function validateProductionConfig(
   }
 }
 
-// Automatically enforce production config validation if NODE_ENV is production
-if (env.NODE_ENV === 'production') {
-  validateProductionConfig(env);
-}
+// Always run: it returns at once outside production, unless AWS markers are present with another NODE_ENV (H2).
+validateProductionConfig(env);
 

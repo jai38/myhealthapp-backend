@@ -483,7 +483,7 @@ describe('Storage, Document Upload Security & Integrity', () => {
         JWT_EXPIRES_IN: '15m',
         CLIENT_URL: 'https://myhealthapp.com',
       } as any);
-    }).toThrow(/AUTH_PROVIDER cannot be set to "mock" in production/);
+    }).toThrow(/AUTH_PROVIDER must be "node-internal" in production/);
 
     // 2. Refuse dev-insecure JWT secrets
     expect(() => {
@@ -492,7 +492,7 @@ describe('Storage, Document Upload Security & Integrity', () => {
         NODE_ENV: 'production',
         API_PREFIX: '/api/v1',
         DATABASE_URL: 'postgresql://produser:securepassword@prod-db.internal:5432/myhealthapp_prod',
-        AUTH_PROVIDER: 'supabase',
+        AUTH_PROVIDER: 'node-internal',
         JWT_SECRET: 'dev-insecure-jwt-secret-replace-in-production-min-32-chars-long',
         JWT_EXPIRES_IN: '15m',
         CLIENT_URL: 'https://myhealthapp.com',
@@ -506,7 +506,7 @@ describe('Storage, Document Upload Security & Integrity', () => {
         NODE_ENV: 'production',
         API_PREFIX: '/api/v1',
         DATABASE_URL: 'postgresql://healthuser:healthpassword@localhost:5432/myhealthapp_dev?schema=public',
-        AUTH_PROVIDER: 'supabase',
+        AUTH_PROVIDER: 'node-internal',
         JWT_SECRET: 'a-very-long-production-jwt-secret-with-plenty-of-entropy-32chars',
         JWT_EXPIRES_IN: '15m',
         CLIENT_URL: 'https://myhealthapp.com',
@@ -520,7 +520,7 @@ describe('Storage, Document Upload Security & Integrity', () => {
         NODE_ENV: 'production',
         API_PREFIX: '/api/v1',
         DATABASE_URL: 'postgresql://someuser:somepassword@localhost:5433/somedb',
-        AUTH_PROVIDER: 'supabase',
+        AUTH_PROVIDER: 'node-internal',
         JWT_SECRET: 'a-very-long-production-jwt-secret-with-plenty-of-entropy-32chars',
         JWT_EXPIRES_IN: '15m',
         CLIENT_URL: 'https://myhealthapp.com',

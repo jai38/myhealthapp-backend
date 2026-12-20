@@ -1,3 +1,4 @@
+import { findNotice } from '../legal/notices.js';
 import crypto from 'node:crypto';
 import type { PrismaClient } from '@prisma/client';
 import { PHONE_AUTH_LIMITS } from './limits.js';
@@ -99,9 +100,9 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
     return (await this.prisma.otpRequest.create({ data: { ...row, createdAt: now } })) as OtpRequestRow;
   }
 
-  async cancelOpenOtpRequests(phoneHmac: string, now: Date): Promise<void> {
+  async cancelOpenOtpRequests(phoneHmac: string, installIdHmac: string, now: Date): Promise<void> {
     await this.prisma.otpRequest.updateMany({
-      where: { phoneHmac, consumedAt: null, cancelledAt: null },
+      where: { phoneHmac, installIdHmac, consumedAt: null, cancelledAt: null },
       data: { cancelledAt: now },
     });
   }
@@ -142,13 +143,13 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
     return rows[0]?.attempts ?? null;
   }
 
-  async lockedOtpRequestTimes(phoneHmac: string, since: Date): Promise<Date[]> {
+  async lockedOtpRequests(phoneHmac: string, since: Date): Promise<Array<{ createdAt: Date; installIdHmac: string; ipHmac: string }>> {
     const rows = await this.prisma.otpRequest.findMany({
       where: { phoneHmac, createdAt: { gte: since }, consumedAt: null, attempts: { gte: PHONE_AUTH_LIMITS.maxAttemptsPerCode } },
-      select: { createdAt: true },
+      select: { createdAt: true, installIdHmac: true, ipHmac: true },
       orderBy: { createdAt: 'asc' },
     });
-    return rows.map((r) => r.createdAt);
+    return rows;
   }
 
   async consumeOtpRequest(id: string, now: Date): Promise<boolean> {
@@ -399,6 +400,11 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
 
   // -- proofs ------------------------------------------------------------------
 
+  async consumeProof(proofId: string, userId: string, now: Date): Promise<boolean> {
+    const done = await this.prisma.proofToken.updateMany({ where: { id: proofId, userId, consumedAt: null, expiresAt: { gt: now } }, data: { consumedAt: now } });
+    return done.count === 1;
+  }
+
   async createProof(row: Omit<ProofRow, 'id' | 'consumedAt'>, now: Date): Promise<ProofRow> {
     return (await this.prisma.proofToken.create({ data: { ...row, createdAt: now } })) as ProofRow;
   }
@@ -483,7 +489,9 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
   // -- consent ---------------------------------------------------------------
 
   async addConsent(userId: string, kind: ConsentKind, version: string, now: Date, action: ConsentAction = 'GRANTED'): Promise<void> {
-    await this.prisma.consentRecord.create({ data: { userId, kind, version, action, acceptedAt: now } });
+    // EG-04: the receipt binds to the registered text (hash and language) of the version accepted.
+    const notice = findNotice(kind, version);
+    await this.prisma.consentRecord.create({ data: { userId, kind, version, action, acceptedAt: now, textSha256: notice?.textSha256 ?? null, language: notice?.language ?? null } });
   }
 
   async latestConsent(userId: string, kind: ConsentKind): Promise<{ version: string; acceptedAt: Date; action: ConsentAction } | null> {

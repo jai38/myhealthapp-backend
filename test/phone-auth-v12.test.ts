@@ -17,7 +17,7 @@ import { parsePhone, parseCountryList } from '../src/modules/phone-auth/phone.js
 // Synthetic numbers only; no provider is ever called (MemorySmsSender).
 
 const API = '/api/v1';
-const TERMS = 'terms-2026-11';
+const TERMS = '2026-11-terms-privacy-v1';
 const IN1 = '+919876500001';
 const IN2 = '+919876500002';
 const IN3 = '+919876500003';

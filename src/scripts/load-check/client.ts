@@ -53,7 +53,7 @@ export function makeClient(opts: ClientOptions) {
 
   return {
     requestCode: (phone: string, installId: string = crypto.randomUUID()) =>
-      call('POST', '/auth/otp/request', { phone, installId, termsVersion: 'load-check' }),
+      call('POST', '/auth/otp/request', { phone, installId, termsVersion: '2026-11-terms-privacy-v1' }),
     verify: (requestId: string, code: string, installId: string = crypto.randomUUID()) =>
       call('POST', '/auth/otp/verify', { requestId, code, device: device(installId) }),
     secondFactor: (secondFactorToken: string, recoveryCode: string) =>

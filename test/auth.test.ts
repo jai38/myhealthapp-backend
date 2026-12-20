@@ -11,7 +11,7 @@ describe('Authentication Endpoints & Provider Integration', () => {
     const res = await request(app)
       .post('/api/v1/auth/signup')
       .send({
-        email: 'testuser@example.com',
+        termsVersion: '2026-11-terms-privacy-v1', healthDataConsentVersion: '2026-11-health-data-v1', email: 'testuser@example.com',
         password: 'securePassword123!',
         fullName: 'Jane Doe',
       });
@@ -27,7 +27,7 @@ describe('Authentication Endpoints & Provider Integration', () => {
     const res = await request(app)
       .post('/api/v1/auth/signup')
       .send({
-        email: 'not-an-email',
+        termsVersion: '2026-11-terms-privacy-v1', healthDataConsentVersion: '2026-11-health-data-v1', email: 'not-an-email',
         password: 'securePassword123!',
       });
 
@@ -39,7 +39,7 @@ describe('Authentication Endpoints & Provider Integration', () => {
     const res = await request(app)
       .post('/api/v1/auth/signup')
       .send({
-        email: 'shortpass@example.com',
+        termsVersion: '2026-11-terms-privacy-v1', healthDataConsentVersion: '2026-11-health-data-v1', email: 'shortpass@example.com',
         password: '123',
       });
 
@@ -64,7 +64,7 @@ describe('Authentication Endpoints & Provider Integration', () => {
     const signupRes = await request(app)
       .post('/api/v1/auth/signup')
       .send({
-        email: 'me-test@example.com',
+        termsVersion: '2026-11-terms-privacy-v1', healthDataConsentVersion: '2026-11-health-data-v1', email: 'me-test@example.com',
         password: 'securePassword123!',
       });
 

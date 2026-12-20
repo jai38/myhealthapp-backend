@@ -74,6 +74,13 @@ export class MockAuthProviderAdapter implements AuthProviderAdapter {
   private users: Map<string, { email: string; passwordHash: string; isVerified: boolean }> = new Map();
   private sessions: Map<string, AuthSession> = new Map();
 
+  constructor() {
+    // H2: this adapter accepts `mock-access-jwt-<userId>` as that user. It can never be built in production.
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('MockAuthProviderAdapter cannot be used in production');
+    }
+  }
+
   async signUpWithEmail(email: string, _password: string, _fullName?: string): Promise<SignUpResult> {
     const userId = `usr_mock_${Buffer.from(email).toString('hex').slice(0, 12)}`;
     const patientProfileId = `pat_${userId}`;

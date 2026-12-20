@@ -3,7 +3,7 @@ import { parseTestNumberRange } from './config/test-number-range.js';
 import cors from 'cors';
 import helmet from 'helmet';
 import { env } from './config/env.js';
-import { createAuthMiddleware, requireCompletedAccount, type AccountStateLookup } from './middleware/auth.js';
+import { createAuthMiddleware, createRequireCompletedAccount, type AccountStateLookup } from './middleware/auth.js';
 import { isUuid } from './middleware/ids.js';
 import { PrismaPatientAccessRepository, type PatientAccessRepository } from './modules/access/patient-access.js';
 import {
@@ -87,6 +87,7 @@ import {
   MockAuthProviderAdapter,
   DatabaseAuthProviderAdapter,
 } from './modules/auth/auth-adapter.js';
+import { publicNotices } from './modules/legal/notices.js';
 import { createAuthRouter } from './modules/auth/routes.js';
 import { createAccountRouter } from './modules/account/routes.js';
 import { ExportService } from './modules/account/export/service.js';
@@ -279,7 +280,7 @@ export const createApp = (options?: AppOptions): Express => {
 
   // Security Rule: Production JSON requests only carry lightweight metadata (intents, review forms).
   // Heavy binary uploads use direct pre-signed storage URLs, eliminating 15MB+ JSON base64 payloads.
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '1mb', inflate: false }));
 
   // Liveness & Readiness probe
   app.get('/healthz', (_req: Request, res: Response) => {
@@ -294,6 +295,10 @@ export const createApp = (options?: AppOptions): Express => {
 
   // Public and unauthenticated: no user data, only release/maintenance metadata.
   app.get(`${env.API_PREFIX}/app-status`, createAppStatusHandler(appStatusConfig));
+  // EG-04: the notice versions the server accepts, with their text hashes. Public, no user data.
+  app.get(`${env.API_PREFIX}/legal/notices`, (_req: Request, res: Response) => {
+    res.status(200).json({ data: { notices: publicNotices() } });
+  });
 
   const authAdapter =
     options?.authAdapter ??
@@ -324,7 +329,8 @@ export const createApp = (options?: AppOptions): Express => {
       requiredFromVersion: options?.familyAppVersion ?? env.FAMILY_APP_VERSION,
     }),
     enforceAccessLevel(env.API_PREFIX),
-    requireCompletedAccount,
+    // H3: phone sessions need S03 done; any other session needs recorded terms and health-data consent.
+    createRequireCompletedAccount((userId) => phoneAuth.hasRequiredConsents(userId), !(authAdapter instanceof MockAuthProviderAdapter)),
     // Phase 12 B3: ids of who recorded, added or checked something become names, for people who may see them.
     attributeActors,
   ];

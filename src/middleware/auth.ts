@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
+import { isUuid } from './ids.js';
 import { AuthProviderAdapter, MockAuthProviderAdapter } from '../modules/auth/auth-adapter.js';
 
 export interface AuthenticatedContext {
@@ -174,4 +175,26 @@ export const requireCompletedAccount = (req: Request, res: Response, next: NextF
     return;
   }
   next();
+};
+
+/**
+ * H3: the same gate for sessions that are not phone sessions (email accounts). Their account must have a recorded
+ * terms and health-data consent, as every phone account does by the end of S03. `enforce` is false only for the mock
+ * adapter (local runs and tests), whose sessions are not database accounts and which can't be built in production.
+ */
+export type ConsentLookup = (userId: string) => Promise<boolean>;
+export const createRequireCompletedAccount = (hasConsents: ConsentLookup, enforce = true) => {
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const ctx = req.authContext;
+      if (enforce && ctx && ctx.authMethod !== 'phone' && isUuid(ctx.userId) && !(await hasConsents(ctx.userId))) {
+        res.status(403).json({ error: { code: 'CONSENT_REQUIRED', message: 'Accept the terms and health-data consent first' } });
+        return;
+      }
+    } catch {
+      res.status(403).json({ error: { code: 'CONSENT_REQUIRED', message: 'Accept the terms and health-data consent first' } });
+      return;
+    }
+    requireCompletedAccount(req, res, next);
+  };
 };

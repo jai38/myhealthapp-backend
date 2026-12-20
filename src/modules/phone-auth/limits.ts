@@ -14,8 +14,14 @@ export const PHONE_AUTH_LIMITS = {
   numberWindowSeconds: 10 * 60,
   /** Codes per number in any 24 hours, however many installs and IPs ask (review of PR #12). */
   maxCodesPerNumberPerDay: 10,
-  /** Two locked codes in 24 hours lock the number for 24 hours after the latest one. */
+  /**
+   * M1: two locked codes in 24 hours lock the number for 24 hours after the latest one, FOR THE ASKER (same install or
+   * same IP as the locked codes). A stranger who locks codes can therefore only lock themselves out of that number.
+   */
   maxLockedCodesPerNumberPerDay: 2,
+  /** M1: locked codes from this many different IPs within an hour lock the number for everyone (a spread-out guessing attack) for an hour. */
+  maxLockedIpsPerNumberPerHour: 3,
+  numberWideLockSeconds: 60 * 60,
   numberDayWindowSeconds: 24 * 60 * 60,
   maxCodesPerInstallPerHour: 10,
   maxCodesPerIpPerHour: 20,
@@ -47,6 +53,8 @@ export const PHONE_AUTH_LIMITS = {
   recoveryWideLockSeconds: 60 * 60,
   /** P01: the proof that opens a change of number. P02: the recovery token. Single use, 10 minutes. */
   proofTtlSeconds: 10 * 60,
+  /** H1: a recovery code made less than this long ago is not accepted as the proof for a change of number. */
+  recoveryCodeProofAfterSeconds: 24 * 60 * 60,
   /** The phone model label (PR-04): control characters removed, then cut to this many characters. */
   maxDeviceModelLength: 64,
 

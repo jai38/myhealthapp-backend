@@ -93,7 +93,7 @@ export const ReadingOutputSchema = z.object({
   segments: z.array(z.object({ fromPage: z.number().int().min(1), toPage: z.number().int().min(1), type: z.enum(DOCUMENT_TYPES) })).max(10).nullable(),
   extractedType: z.enum(DOCUMENT_TYPES).nullable(),
   contentRead: z.boolean(),
-  sections: z.record(z.enum(['found', 'none', 'unreadable'])),
+  sections: z.record(z.string(), z.enum(['found', 'none', 'unreadable'])),
   items: z.array(ItemSchema).max(MAX_ITEMS),
 });
 

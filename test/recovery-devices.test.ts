@@ -18,7 +18,7 @@ import { PHONE_AUTH_LIMITS as L } from '../src/modules/phone-auth/limits.js';
 // state, device model, sign out other devices). Synthetic numbers and names only.
 
 const API = '/api/v1';
-const TERMS = 'terms-2026-11';
+const TERMS = '2026-11-terms-privacy-v1';
 const A = '+919876500011';
 const B = '+919876500012';
 const C = '+919876500013';
@@ -80,10 +80,26 @@ async function signIn(w: World, phone: string, dev = device()) {
   return v.body.data;
 }
 
-async function makeRecoveryCode(w: World, token: string): Promise<string> {
-  const r = await request(w.app).post(`${API}/auth/recovery-code`).set(bearer(token));
-  expect(r.status).toBe(201);
+/**
+ * Makes a recovery code. `aged` (the default) backdates it by 25 hours: since the December 2026 review a code made in the last
+ * 24 hours is not accepted as a change-of-number proof, and these suites test the long-saved case.
+ */
+async function makeRecoveryCode(w: World, token: string, opts: { aged?: boolean; changeToken?: string } = {}): Promise<string> {
+  const r = await request(w.app).post(`${API}/auth/recovery-code`).set(bearer(token)).send(opts.changeToken ? { changeToken: opts.changeToken } : {});
+  expect(r.status, JSON.stringify(r.body)).toBe(201);
+  if (opts.aged !== false) {
+    await sys(() => getPrismaClient().user.updateMany({ where: { recoveryCodeHmac: { not: null } }, data: { recoveryCodeCreatedAt: new Date(w.clock.now.getTime() - 25 * 3600 * 1000) } }));
+  }
   return r.body.data.recoveryCode;
+}
+
+/** A change token from a code sent to the current number, for replacing a recovery code (H1). */
+async function proofFromNumber(w: World, token: string, phone: string): Promise<string> {
+  const ask = await request(w.app).post(`${API}/auth/phone-change/current/request`).set(bearer(token)).set('X-Forwarded-For', freshIp()).send({ installId: crypto.randomUUID() });
+  const v = await request(w.app).post(`${API}/auth/phone-change/current/verify`).set(bearer(token)).send({ requestId: ask.body.data.requestId, code: w.wa.lastCodeFor(phone) });
+  expect(v.status).toBe(200);
+  advance(w, 31);
+  return v.body.data.changeToken;
 }
 
 const account = async (w: World, token: string) => (await request(w.app).get(`${API}/auth/account`).set(bearer(token))).body.data;
@@ -139,7 +155,7 @@ describe('Plan v2 T4: recovery and devices', () => {
       const s = await signIn(w, A);
       const oldCode = await makeRecoveryCode(w, s.accessToken);
       await request(w.app).post(`${API}/auth/recovery-code/confirm`).set(bearer(s.accessToken));
-      const newCode = await makeRecoveryCode(w, s.accessToken);
+      const newCode = await makeRecoveryCode(w, s.accessToken, { changeToken: await proofFromNumber(w, s.accessToken, A) });
       expect(newCode).not.toBe(oldCode);
       expect((await account(w, s.accessToken)).recoveryCode.state).toBe('unconfirmed');
       // The old code no longer proves anything.
@@ -462,6 +478,10 @@ describe('Plan v2 T4: recovery and devices', () => {
 
         // The old code stops working; the new one is unconfirmed until the tick, and is stored hashed only.
         expect((await account(w, here.accessToken)).recoveryCode).toEqual({ state: 'unconfirmed', madeAt: expect.any(String) });
+        // Made just now, the new code isn't a change-of-number proof for 24 hours (H1); age it to test the old code's retirement.
+        const tooNew = await recoveryProof(here.accessToken, newCode);
+        expect(tooNew.status).toBe(409);
+        await sys(() => getPrismaClient().user.updateMany({ where: { recoveryCodeHmac: { not: null } }, data: { recoveryCodeCreatedAt: new Date(w.clock.now.getTime() - 25 * 3600 * 1000) } }));
         const reuse = await recoveryProof(here.accessToken, oldCode);
         expect(reuse.status).toBe(400);
         expect((await recoveryProof(here.accessToken, newCode)).status).toBe(200);
@@ -497,7 +517,7 @@ describe('Plan v2 T4: recovery and devices', () => {
         const oldCode = await makeRecoveryCode(w, here.accessToken);
         const p = await recoveryProof(here.accessToken, oldCode);
         const a = await ask(here.accessToken, p.body.data.changeToken);
-        const fresh = await makeRecoveryCode(w, here.accessToken);
+        const fresh = await makeRecoveryCode(w, here.accessToken, { changeToken: await proofFromNumber(w, here.accessToken, A) });
         const done = await confirm(here.accessToken, p.body.data.changeToken, a.body.data.requestId, w.wa.lastCodeFor(NEW1)!);
         expect(done.status).toBe(410);
         expect(done.body.error.code).toBe('CHANGE_TOKEN_EXPIRED');
@@ -611,7 +631,7 @@ describe('Plan v2 T4: recovery and devices', () => {
 
     it('moves the account to the new number, signs out every phone, issues a new code and signs this phone in', async () => {
       const { one, two, code } = await lostAccount();
-      const profile = await request(w.app).put(`${API}/auth/account`).set(bearer(one.accessToken)).send({ fullName: 'Asha Test', dateOfBirth: '1990-05-01', gender: 'FEMALE', healthDataConsentVersion: 'health-2026-11' });
+      const profile = await request(w.app).put(`${API}/auth/account`).set(bearer(one.accessToken)).send({ fullName: 'Asha Test', dateOfBirth: '1990-05-01', gender: 'FEMALE', healthDataConsentVersion: '2026-11-health-data-v1' });
       expect(profile.status).toBe(200);
       const userBefore = (await db.users())[0]!;
 

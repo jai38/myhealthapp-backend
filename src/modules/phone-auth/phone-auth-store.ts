@@ -159,7 +159,8 @@ export interface PhoneAuthStore {
       Partial<Pick<OtpRequestRow, 'purpose' | 'userId' | 'channel' | 'subjectId'>>,
     now: Date,
   ): Promise<OtpRequestRow>;
-  cancelOpenOtpRequests(phoneHmac: string, now: Date): Promise<void>;
+  /** M1: cancels this number's open codes that were asked for by the same install only; another phone's open code stays valid. */
+  cancelOpenOtpRequests(phoneHmac: string, installIdHmac: string, now: Date): Promise<void>;
   /** Without `channel`, counts codes on both channels. */
   countOtpRequests(key: CountKey, since: Date, channel?: OtpChannel): Promise<number>;
   /** Creation times of this number's requests since `since`, oldest first. Without `channel`, both channels. */
@@ -176,7 +177,8 @@ export interface PhoneAuthStore {
   /** Marks the code used. True only for the single caller that consumed it. */
   consumeOtpRequest(id: string, now: Date): Promise<boolean>;
   /** Creation times of this number's codes since `since` that were locked (every try used, never consumed). */
-  lockedOtpRequestTimes(phoneHmac: string, since: Date): Promise<Date[]>;
+  /** Codes of this number that ended locked (3 wrong tries), oldest first, with who asked for each (keyed hashes). */
+  lockedOtpRequests(phoneHmac: string, since: Date): Promise<Array<{ createdAt: Date; installIdHmac: string; ipHmac: string }>>;
   setDelivery(id: string, delivery: OtpDelivery, providerMessageId?: string): Promise<void>;
   /** Webhook update. Never moves a request back from a final state to an earlier one. */
   setDeliveryByProviderId(providerMessageId: string, delivery: OtpDelivery): Promise<void>;
@@ -241,6 +243,8 @@ export interface PhoneAuthStore {
   // Proofs
   createProof(row: Omit<ProofRow, 'id' | 'consumedAt'>, now: Date): Promise<ProofRow>;
   findProof(tokenHash: string): Promise<ProofRow | null>;
+  /** Uses a proof up once (single use). False when it was already used, expired or is not this user's. */
+  consumeProof(proofId: string, userId: string, now: Date): Promise<boolean>;
   purgeProofsBefore(cutoff: Date): Promise<void>;
   getProfile(userId: string): Promise<ProfileView | null>;
   updateProfile(userId: string, update: ProfileUpdate): Promise<void>;

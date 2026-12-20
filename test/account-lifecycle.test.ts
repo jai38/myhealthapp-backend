@@ -19,7 +19,7 @@ import { uploadDocument, type World } from './invariants/helpers.js';
 
 const API = '/api/v1';
 const DAY = 86_400_000;
-const CONSENT = 'health-2026-11';
+const CONSENT = '2026-11-health-data-v1';
 
 interface Ctx {
   app: Express;
@@ -57,7 +57,7 @@ type Dev = ReturnType<typeof device>;
 
 /** Asks for a code and answers it. Returns the verify reply's data. */
 async function verify(c: Ctx, phone: string, dev: Dev) {
-  const r = await request(c.app).post(`${API}/auth/otp/request`).set('X-Forwarded-For', freshIp()).send({ phone, installId: dev.installId, termsVersion: 'terms-2026-11' });
+  const r = await request(c.app).post(`${API}/auth/otp/request`).set('X-Forwarded-For', freshIp()).send({ phone, installId: dev.installId, termsVersion: '2026-11-terms-privacy-v1' });
   expect(r.status).toBe(200);
   const v = await request(c.app).post(`${API}/auth/otp/verify`).send({ requestId: r.body.data.requestId, code: c.wa.lastCodeFor(phone), device: dev });
   expect(v.status, JSON.stringify(v.body)).toBe(200);
@@ -574,7 +574,7 @@ describe('Phase 10 T1: coming back (D4, D5)', () => {
 
   it('a wrong code gives nothing for an inactive account either', async () => {
     const a = await deactivated(P(39));
-    const r = await request(c.app).post(`${API}/auth/otp/request`).set('X-Forwarded-For', freshIp()).send({ phone: P(39), installId: a.dev.installId, termsVersion: 'terms-2026-11' });
+    const r = await request(c.app).post(`${API}/auth/otp/request`).set('X-Forwarded-For', freshIp()).send({ phone: P(39), installId: a.dev.installId, termsVersion: '2026-11-terms-privacy-v1' });
     const v = await request(c.app).post(`${API}/auth/otp/verify`).send({ requestId: r.body.data.requestId, code: '000000', device: a.dev });
     expect(v.status).toBe(400);
     expect((await db.proofs(a.userId)).length).toBe(0);
@@ -652,7 +652,7 @@ describe('Phase 10 T1: personal details, the account summary and consents (D7)',
     expect(d.accountState).toBe('ACTIVE');
         expect(d.healthDataConsent.version).toBe(CONSENT);
     expect(new Date(d.healthDataConsent.recordedAt).toString()).not.toBe('Invalid Date');
-    expect(d.termsConsent.version).toBe('terms-2026-11');
+    expect(d.termsConsent.version).toBe('2026-11-terms-privacy-v1');
     expect(d.aiReading).toEqual({ enabled: true });
     expect(d.supportReference).toMatch(/^AYR-[2-9A-HJKMNP-Z]{6}$/);
     expect(d.deletionWaiting).toBeUndefined();
@@ -669,7 +669,7 @@ describe('Phase 10 T1: personal details, the account summary and consents (D7)',
     expect(res.status).toBe(200);
     expect(res.body.data.healthDataConsent).toBeUndefined();
     expect(res.body.data.profileComplete).toBe(false);
-    expect(res.body.data.termsConsent.version).toBe('terms-2026-11');
+    expect(res.body.data.termsConsent.version).toBe('2026-11-terms-privacy-v1');
   });
 
   describe('PATCH /auth/account/profile', () => {
@@ -775,12 +775,12 @@ describe('Phase 10 T1: personal details, the account summary and consents (D7)',
     it('POST /auth/account/consents/health-data adds a row and shows in the summary', async () => {
       const a = await account(c, P(63));
       advance(c, 1000);
-      const res = await as(c, a.token).post('/auth/account/consents/health-data', { version: 'health-2026-12' });
+      const res = await as(c, a.token).post('/auth/account/consents/health-data', { version: CONSENT });
       expect(res.status).toBe(200);
-      expect(res.body.data.healthDataConsent.version).toBe('health-2026-12');
+      expect(res.body.data.healthDataConsent.version).toBe(CONSENT);
       const rows = await db.consents(a.userId);
-      expect(rows.filter((r) => r.kind === 'HEALTH_DATA').map((r) => [r.version, r.action])).toEqual([[CONSENT, 'GRANTED'], ['health-2026-12', 'GRANTED']]);
-      expect((await as(c, a.token).get('/auth/account')).body.data.healthDataConsent.version).toBe('health-2026-12');
+      expect(rows.filter((r) => r.kind === 'HEALTH_DATA').map((r) => [r.version, r.action])).toEqual([[CONSENT, 'GRANTED'], [CONSENT, 'GRANTED']]);
+      expect((await as(c, a.token).get('/auth/account')).body.data.healthDataConsent.version).toBe(CONSENT);
       expect((await as(c, a.token).post('/auth/account/consents/health-data', {})).status).toBe(400);
       expect((await as(c, a.token).post('/auth/account/consents/health-data', { version: 'v', patientProfileId: a.pid })).status).toBe(400);
     });

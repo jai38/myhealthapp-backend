@@ -6,6 +6,7 @@ import { PHONE_AUTH_LIMITS as L } from './limits.js';
 import type { PhoneAuthService, SignInResult } from './phone-auth-service.js';
 import type { OtpDelivery } from './phone-auth-store.js';
 import { isUuid, sendIdNotFound } from '../../middleware/ids.js';
+import { isKnownNotice, type NoticeKind } from '../legal/notices.js';
 import { readIfMatch } from '../../middleware/if-match.js';
 
 const uuid = z.string().uuid();
@@ -69,6 +70,9 @@ const SecondFactorSchema = z.object({
   secondFactorToken: z.string().min(1).max(200),
   recoveryCode: z.string().min(1).max(64),
 });
+
+/** H1: replacing a recovery code needs the `changeToken` from a code sent to the current number. */
+const RecoveryCodeCreateSchema = z.object({ changeToken: z.string().min(1).max(200).optional() }).strict();
 
 export const GENDERS = ['MALE', 'FEMALE', 'OTHER', 'SELF_DESCRIBE', 'PREFER_NOT_TO_SAY'] as const;
 
@@ -248,6 +252,13 @@ function signInBody(result: SignInResult) {
   return { status: result.status, needsSecondFactor: false };
 }
 
+/** EG-04: a version the server's notice registry doesn't list is refused, so a receipt never names a text we can't show. */
+export function unknownNoticeVersion(res: Response, kind: NoticeKind, version: string): boolean {
+  if (isKnownNotice(kind, version)) return false;
+  res.status(400).json({ error: { code: 'UNKNOWN_NOTICE_VERSION', message: 'That notice version is not recognised. Update the app.', fields: [{ path: 'version', message: 'Unknown notice version' }] } });
+  return true;
+}
+
 /** Public routes under /auth: request and verify a code, check delivery, complete the second factor. */
 export function createPhoneAuthRouter(service: PhoneAuthService): Router {
   const router = Router();
@@ -256,6 +267,7 @@ export function createPhoneAuthRouter(service: PhoneAuthService): Router {
     try {
       const parsed = RequestSchema.safeParse(req.body);
       if (!parsed.success) return validationError(res, parsed.error);
+      if (unknownNoticeVersion(res, 'TERMS', parsed.data.termsVersion)) return;
 
       const result = await service.requestCode({ ...parsed.data, ip: clientIp(req) });
       if (!result.ok) return sendCodeFailure(res, result);
@@ -611,6 +623,10 @@ export function createPhoneAccountRouter(
         res.status(409).json({ error: { code: 'NO_RECOVERY_CODE', message: 'This account has no recovery code' } });
         return;
       }
+      if (result.error === 'RECOVERY_CODE_TOO_NEW') {
+        res.status(409).json({ error: { code: 'RECOVERY_CODE_TOO_NEW', message: 'A recovery code made in the last 24 hours can’t be used here yet. Use a code sent to your number.' } });
+        return;
+      }
       if (result.error === 'LOCKED') return sendLocked(res, result.retryAfterSeconds);
       res.status(400).json({
         error: { code: 'WRONG_RECOVERY_CODE', message: 'That recovery code doesn’t match', details: { attemptsLeft: result.attemptsLeft } },
@@ -679,9 +695,19 @@ export function createPhoneAccountRouter(
 
   router.post('/recovery-code', authMiddleware, phoneOnly, async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const code = await service.createRecoveryCode(req.authContext!.userId);
+      const parsed = RecoveryCodeCreateSchema.safeParse(req.body ?? {});
+      if (!parsed.success) return validationError(res, parsed.error);
+      const ctx = req.authContext!;
+      const made = await service.createRecoveryCode(ctx.userId, ctx.deviceId!, parsed.data.changeToken);
+      if (!made.ok) {
+        if (made.error === 'PROOF_REQUIRED') {
+          res.status(403).json({ error: { code: 'FRESH_PROOF_REQUIRED', message: 'Confirm a code sent to your current number first' } });
+          return;
+        }
+        return sendCodeAnswerFailure(res, made as { ok: false; error: 'PROOF_NOT_FOUND' | 'PROOF_EXPIRED' });
+      }
       res.setHeader('Cache-Control', 'no-store');
-      res.status(201).json({ data: { recoveryCode: code } });
+      res.status(201).json({ data: { recoveryCode: made.code } });
     } catch (err) {
       next(err);
     }
@@ -744,6 +770,7 @@ export function createPhoneAccountRouter(
     try {
       const parsed = AccountSchema.safeParse(req.body);
       if (!parsed.success) return validationError(res, parsed.error);
+      if (unknownNoticeVersion(res, 'HEALTH_DATA', parsed.data.healthDataConsentVersion)) return;
       const outcome = await service.completeAccount(req.authContext!.userId, parsed.data);
       if (!outcome.ok && outcome.error === 'UNDER_18') {
         res.status(422).json({ error: { code: 'UNDER_18', message: 'You need to be 18 or older to create an account' } });
@@ -815,6 +842,7 @@ export function createPhoneAccountRouter(
     try {
       const parsed = HealthConsentSchema.safeParse(req.body);
       if (!parsed.success) return validationError(res, parsed.error);
+      if (unknownNoticeVersion(res, 'HEALTH_DATA', parsed.data.version)) return;
       res.status(200).json({ data: { healthDataConsent: await service.grantHealthDataConsent(req.authContext!.userId, parsed.data.version) } });
     } catch (err) {
       next(err);

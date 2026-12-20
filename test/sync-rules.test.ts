@@ -150,7 +150,7 @@ describe('Phase 10 T2 D5: a paused period makes no doses (rules 14 and 15)', () 
 
 describe('Phase 10 T2 D5: coming back from a deactivation leaves the paused hours empty', () => {
   useDb();
-  const CONSENT = 'health-2026-11';
+  const CONSENT = '2026-11-health-data-v1';
   let ip = 0;
   const freshIp = () => `10.9.${Math.floor(ip / 250)}.${(ip++ % 250) + 1}`;
 
@@ -170,7 +170,7 @@ describe('Phase 10 T2 D5: coming back from a deactivation leaves the paused hour
     const phone = '+919876520077';
     const bearer = (t: string) => ({ Authorization: `Bearer ${t}` });
     const signIn = async () => {
-      const r = await request(app).post(`${API}/auth/otp/request`).set('X-Forwarded-For', freshIp()).send({ phone, installId: dev.installId, termsVersion: 'terms-2026-11' });
+      const r = await request(app).post(`${API}/auth/otp/request`).set('X-Forwarded-For', freshIp()).send({ phone, installId: dev.installId, termsVersion: '2026-11-terms-privacy-v1' });
       const v = await request(app).post(`${API}/auth/otp/verify`).send({ requestId: r.body.data.requestId, code: wa.lastCodeFor(phone), device: dev });
       expect(v.status, JSON.stringify(v.body)).toBe(200);
       clock.now = new Date(clock.now.getTime() + 200_000);
@@ -676,7 +676,7 @@ describe('Phase 10 T2 D15: If-Match and CHANGED_ELSEWHERE', () => {
   });
 
   describe('PATCH /auth/account/profile (a phone session)', () => {
-    const CONSENT = 'health-2026-11';
+    const CONSENT = '2026-11-health-data-v1';
     it('exposes updatedAt on the account and the reply, and a stale header writes nothing', async () => {
       const clock = { now: new Date('2026-12-12T10:00:00.000Z') };
       const wa = new MemoryWhatsAppSender();
@@ -691,7 +691,7 @@ describe('Phase 10 T2 D15: If-Match and CHANGED_ELSEWHERE', () => {
       const phoneApp = createApp({ phoneAuthService: service, storageProvider: storage });
       const dev = { installId: crypto.randomUUID(), name: 'Test phone', platform: 'android' as const };
       const phone = '+919876520088';
-      const r = await request(phoneApp).post(`${API}/auth/otp/request`).set('X-Forwarded-For', '10.7.0.1').send({ phone, installId: dev.installId, termsVersion: 'terms-2026-11' });
+      const r = await request(phoneApp).post(`${API}/auth/otp/request`).set('X-Forwarded-For', '10.7.0.1').send({ phone, installId: dev.installId, termsVersion: '2026-11-terms-privacy-v1' });
       const v = await request(phoneApp).post(`${API}/auth/otp/verify`).send({ requestId: r.body.data.requestId, code: wa.lastCodeFor(phone), device: dev });
       const token = { Authorization: `Bearer ${v.body.data.accessToken}` };
       clock.now = new Date(clock.now.getTime() + 200_000);

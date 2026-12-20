@@ -23,6 +23,7 @@ export const ROUTE_POLICY: Record<string, Policy> = {
   // ---- public by design ----
   'GET /healthz': { kind: 'public' },
   [`GET ${API}/app-status`]: { kind: 'public' },
+  [`GET ${API}/legal/notices`]: { kind: 'public' },
   [`POST ${API}/auth/signup`]: { kind: 'public' },
   [`POST ${API}/auth/login`]: { kind: 'public' },
   [`POST ${API}/auth/refresh`]: { kind: 'public' },

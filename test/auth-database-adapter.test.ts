@@ -38,7 +38,7 @@ describe('DatabaseAuthProviderAdapter (auth flows, on Postgres)', () => {
   let app: ReturnType<typeof createApp>;
 
   async function registerVerified(email: string) {
-    const signup = await request(app).post('/api/v1/auth/signup').send({ email, password: PASSWORD });
+    const signup = await request(app).post('/api/v1/auth/signup').send({ termsVersion: '2026-11-terms-privacy-v1', healthDataConsentVersion: '2026-11-health-data-v1', email, password: PASSWORD });
     expect(signup.status).toBe(201);
   }
 
@@ -71,7 +71,7 @@ describe('DatabaseAuthProviderAdapter (auth flows, on Postgres)', () => {
 
   describe('email sign-up (the email token tables are gone)', () => {
     it('signup returns a session and the account can log in at once', async () => {
-      const signup = await request(app).post('/api/v1/auth/signup').send({ email: 'new@example.com', password: PASSWORD });
+      const signup = await request(app).post('/api/v1/auth/signup').send({ termsVersion: '2026-11-terms-privacy-v1', healthDataConsentVersion: '2026-11-health-data-v1', email: 'new@example.com', password: PASSWORD });
       expect(signup.status).toBe(201);
       expect(signup.body.data.requiresVerification).toBe(false);
       expect(signup.body.data.session.accessToken).toBeTruthy();
@@ -103,8 +103,8 @@ describe('DatabaseAuthProviderAdapter (auth flows, on Postgres)', () => {
     });
 
     it('signup for an existing email creates nothing and returns no session', async () => {
-      await request(app).post('/api/v1/auth/signup').send({ email: 'dup@example.com', password: PASSWORD });
-      const second = await request(app).post('/api/v1/auth/signup').send({ email: 'dup@example.com', password: 'another long password' });
+      await request(app).post('/api/v1/auth/signup').send({ termsVersion: '2026-11-terms-privacy-v1', healthDataConsentVersion: '2026-11-health-data-v1', email: 'dup@example.com', password: PASSWORD });
+      const second = await request(app).post('/api/v1/auth/signup').send({ termsVersion: '2026-11-terms-privacy-v1', healthDataConsentVersion: '2026-11-health-data-v1', email: 'dup@example.com', password: 'another long password' });
       expect(second.status).toBe(201);
       expect(second.body.data.session).toBeUndefined();
       expect((await snap()).user).toHaveLength(1);

@@ -216,7 +216,17 @@ describe('Phase 10 T4: the scheduled job entry point', () => {
     const root = path.resolve(__dirname, '..');
     const r = spawnSync(process.execPath, ['--import', 'tsx', 'src/jobs/purge.ts'], {
       cwd: root,
-      env: { ...process.env, NODE_ENV: 'test', DATABASE_URL: 'postgresql://nobody:nothing@127.0.0.1:1/none', DEPLOYMENT_ENV: 'dev' },
+      // H2: a task with a DEPLOYMENT_ENV is production, so this runs with a valid dev-deployment configuration whose database host does not exist.
+      env: {
+        ...process.env,
+        NODE_ENV: 'production',
+        DEPLOYMENT_ENV: 'dev',
+        DATABASE_URL: 'postgresql://nobody:nothing@database.invalid:5432/none?schema=dev',
+        JWT_SECRET: 'a-test-only-secret-that-is-long-enough-for-the-production-check-0001',
+        OTP_HMAC_SECRET: 'a-test-only-hmac-secret-that-is-long-enough-for-the-production-check',
+        STORAGE_PROVIDER: 's3',
+        STORAGE_BUCKET: 'ayoreni-documents-dev',
+      },
       encoding: 'utf8',
       timeout: 60_000,
     });

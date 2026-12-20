@@ -143,11 +143,11 @@ function buildPhoneApp(): Ctx {
 
 let ipCounter = 0;
 const freshIp = () => `10.9.${Math.floor(ipCounter / 250)}.${(ipCounter++ % 250) + 1}`;
-const CONSENT = 'health-2026-11';
+const CONSENT = '2026-11-health-data-v1';
 
 async function signIn(c: Ctx, phone: string, name: string) {
   const dev = { installId: crypto.randomUUID(), name, platform: 'android' as const };
-  const r = await request(c.app).post(`${API}/auth/otp/request`).set('X-Forwarded-For', freshIp()).send({ phone, installId: dev.installId, termsVersion: 'terms-2026-11' });
+  const r = await request(c.app).post(`${API}/auth/otp/request`).set('X-Forwarded-For', freshIp()).send({ phone, installId: dev.installId, termsVersion: '2026-11-terms-privacy-v1' });
   expect(r.status).toBe(200);
   const v = await request(c.app).post(`${API}/auth/otp/verify`).send({ requestId: r.body.data.requestId, code: c.wa.lastCodeFor(phone), device: dev });
   expect(v.status, JSON.stringify(v.body)).toBe(200);
@@ -243,7 +243,7 @@ describe('N02: every signed link in the code is measured at 900 seconds or less'
         if (entry.isDirectory()) visit(full);
         else if (entry.name.endsWith('.ts')) {
           const text = fs.readFileSync(full, 'utf8');
-          const measured = /getSignedUrl\([^)]*?\{\s*expiresIn:\s*([A-Za-z0-9_.]+),?\s*\}\s*\)/g;
+          const measured = /getSignedUrl\([^)]*?\{\s*expiresIn:\s*([A-Za-z0-9_.]+),?[^}]*\}\s*\)/g;
           for (const m of text.matchAll(measured)) {
             const raw = m[1]!;
             let value = Number(raw);

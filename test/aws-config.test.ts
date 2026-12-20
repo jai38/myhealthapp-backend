@@ -113,11 +113,38 @@ describe('production config guard: queues', () => {
   });
 
   it('keeps the existing database, secret and mock-auth refusals', () => {
-    expect(() => validateProductionConfig({ ...goodConfig, AUTH_PROVIDER: 'mock' }, goodStorage)).toThrow(/mock/);
+    expect(() => validateProductionConfig({ ...goodConfig, AUTH_PROVIDER: 'mock' }, goodStorage)).toThrow(/Mock or any other provider is refused/);
     expect(() =>
       validateProductionConfig({ ...goodConfig, DATABASE_URL: 'postgresql://a:b@localhost:5432/db' }, goodStorage),
     ).toThrow(/DATABASE_URL/);
     expect(() => validateProductionConfig({ ...goodConfig, JWT_SECRET: 'short' }, goodStorage)).toThrow(/JWT_SECRET/);
+  });
+
+  it('H2: production accepts only node-internal sign-in, whatever else is configured', () => {
+    for (const provider of ['supabase', 'mock', 'anything-else']) {
+      expect(() => validateProductionConfig({ ...goodConfig, AUTH_PROVIDER: provider }, goodStorage)).toThrow(/AUTH_PROVIDER must be "node-internal"/);
+    }
+  });
+
+  it('H2: a task running in AWS refuses to start when NODE_ENV is not production', () => {
+    for (const nodeEnv of ['development', 'test']) {
+      for (const marker of [{ ECS_CONTAINER_METADATA_URI_V4: 'http://169.254.170.2/v4/x' }, { DEPLOYMENT_ENV: 'prod' }, { DEPLOYMENT_ENV: 'dev' }, { AWS_EXECUTION_ENV: 'AWS_ECS_FARGATE' }]) {
+        expect(() => validateProductionConfig({ ...goodConfig, NODE_ENV: nodeEnv, AUTH_PROVIDER: 'mock' }, { ...goodStorage, ...marker })).toThrow(/NODE_ENV must be "production"/);
+      }
+    }
+    // Local runs (no AWS marker, or DEPLOYMENT_ENV=local) are unaffected.
+    expect(() => validateProductionConfig({ ...goodConfig, NODE_ENV: 'development', AUTH_PROVIDER: 'mock' }, { DEPLOYMENT_ENV: 'local' })).not.toThrow();
+  });
+
+  it('H2: the mock sign-in adapter cannot be built in production', async () => {
+    const { MockAuthProviderAdapter } = await import('../src/modules/auth/auth-adapter.js');
+    const before = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      expect(() => new MockAuthProviderAdapter()).toThrow(/production/);
+    } finally {
+      process.env.NODE_ENV = before;
+    }
   });
 
   it('keeps requiring the AI approval flag for Gemini', () => {
