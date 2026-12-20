@@ -254,6 +254,10 @@ model User {
   deletionRequestedAt     DateTime?    @map("deletion_requested_at")
   /// PENDING_DELETION only: from this moment the purge may remove the account.
   purgeAfter              DateTime?    @map("purge_after")
+  /// EG-03: set when the person withdraws health-data consent (now + 30 days). Cleared when they give consent again; the purge job removes the account once it passes.
+  healthConsentPurgeAfter DateTime?    @map("health_consent_purge_after")
+  /// EG-03: when the notice that a deactivated account is about to be removed (12 months' hold) was delivered. Cleared on reactivation.
+  deactivationNoticeAt    DateTime?    @map("deactivation_notice_at")
   /// Phase 10 D3: "Cancel Deletion" on the waiting-for-file banner. A for-deletion export made before this no longer waits.
   deletionWaitingCancelledAt DateTime? @map("deletion_waiting_cancelled_at")
   /// Phase 10 D7: AYR- plus 6 characters, random, shown in Help and in the support email. Holds no health data.

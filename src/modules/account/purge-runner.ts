@@ -1,6 +1,9 @@
 import type { PrismaClient } from '@prisma/client';
 import { runAsSystem } from '../persistence/patient-context.js';
-import { purgeAccount } from './purge.js';
+import { purgeAccount, purgeDueWhere, DEACTIVATION_HOLD_DAYS, DEACTIVATION_NOTICE_LEAD_DAYS } from './purge.js';
+import { sweepDeleted, type SweepResult } from './retention-sweep.js';
+import { PrismaPhoneAuthStore } from '../phone-auth/prisma-store.js';
+import { PHONE_AUTH_LIMITS } from '../phone-auth/limits.js';
 
 /**
  * Plan v2 Phase 10 D10: the one purge job, run from the EventBridge schedule (`node dist/jobs/purge.js`), from the API
@@ -18,6 +21,14 @@ export interface PurgeRunDeps {
   purgeStorage: (patientProfileId: string) => Promise<unknown>;
   /** Expires ready exports past their 7 days (ExportService.expireAllDue). */
   expireExports: () => Promise<number>;
+  /** EG-02: deletes one stored object of a patient (fail closed: throws on a foreign key or a failed delete). */
+  deleteObject: (patientProfileId: string, storageKey: string) => Promise<void>;
+  /**
+   * EG-03: tells the person (by WhatsApp) that their deactivated account will be removed. True only when it was delivered.
+   * Without it, or when it returns false, a deactivated account is never purged for exceeding the hold: it stays and the
+   * run counts it, so nothing is deleted unannounced.
+   */
+  notifyDeactivationPurge?: (phoneE164: string) => Promise<boolean>;
   /** Phase 12: the keyed hash of a number, to delete invites and claims addressed to a purged account. */
   phoneHash?: (phoneE164: string) => string;
   now?: () => Date;
@@ -31,6 +42,13 @@ export interface PurgeRunResult {
   purged: number;
   failures: number;
   exportsExpired: number;
+  /** EG-02 */
+  sweep: SweepResult;
+  /** EG-14: code requests, recovery counters and proofs removed. */
+  otpRowsPurged: number;
+  /** EG-03 */
+  noticesSent: number;
+  noticesUndelivered: number;
 }
 
 /** One CloudWatch EMF line in namespace Ayoreni/Jobs. Plain JSON on stdout: no SDK call, no extra IAM. */
@@ -50,8 +68,8 @@ export async function runPurge(deps: PurgeRunDeps): Promise<PurgeRunResult> {
   const log = deps.log ?? ((l: string) => console.log(l));
   const due = await runAsSystem(() =>
     deps.prisma.user.findMany({
-      where: { accountState: 'PENDING_DELETION', purgeAfter: { lte: now } },
-      orderBy: { purgeAfter: 'asc' },
+      where: purgeDueWhere(now),
+      orderBy: { createdAt: 'asc' },
       select: { id: true },
     }),
   );
@@ -62,7 +80,7 @@ export async function runPurge(deps: PurgeRunDeps): Promise<PurgeRunResult> {
     try {
       // purgeAccount claims the account atomically before deleting anything (see purge.ts), so a restore that lands
       // during the run either wins outright or finds nothing.
-      const still = await runAsSystem(() => deps.prisma.user.findFirst({ where: { id, accountState: 'PENDING_DELETION', purgeAfter: { lte: now } }, select: { id: true } }));
+      const still = await runAsSystem(() => deps.prisma.user.findFirst({ where: { id, ...purgeDueWhere(now) }, select: { id: true } }));
       if (!still) continue;
       const out = await purgeAccount({ prisma: deps.prisma, purgeStorage: deps.purgeStorage, ...(deps.phoneHash ? { phoneHash: deps.phoneHash } : {}), now: () => now }, id);
       if (out.purged) {
@@ -75,6 +93,65 @@ export async function runPurge(deps: PurgeRunDeps): Promise<PurgeRunResult> {
     }
   }
 
+  // EG-03: a deactivated account nearing the end of its 12-month hold gets a notice first; the purge above waits 48 hours after it.
+  let noticesSent = 0;
+  let noticesUndelivered = 0;
+  try {
+    const nearing = await runAsSystem(() =>
+      deps.prisma.user.findMany({
+        where: { accountState: 'DEACTIVATED', deactivationNoticeAt: null, deactivatedAt: { lte: new Date(now.getTime() - (DEACTIVATION_HOLD_DAYS - DEACTIVATION_NOTICE_LEAD_DAYS) * 86_400_000) } },
+        select: { id: true, phoneE164: true },
+      }),
+    );
+    for (const u of nearing) {
+      let delivered = false;
+      try {
+        delivered = Boolean(u.phoneE164 && deps.notifyDeactivationPurge && (await deps.notifyDeactivationPurge(u.phoneE164)));
+      } catch {
+        delivered = false;
+      }
+      if (!delivered) {
+        noticesUndelivered += 1;
+        continue;
+      }
+      await runAsSystem(async () => {
+        await deps.prisma.user.updateMany({ where: { id: u.id, accountState: 'DEACTIVATED', deactivationNoticeAt: null }, data: { deactivationNoticeAt: now } });
+        await deps.prisma.auditEvent.create({ data: { userId: u.id, action: 'DEACTIVATION_PURGE_NOTICE_SENT', resourceType: 'USER', resourceId: u.id } });
+      });
+      noticesSent += 1;
+    }
+  } catch {
+    failures += 1;
+    log('purge deactivation notice failed');
+  }
+
+  // EG-02: records and health items deleted more than 30 days ago, with their files.
+  let sweep: SweepResult = { recordsPurged: 0, filesDeleted: 0, itemsPurged: 0, failures: 0 };
+  try {
+    sweep = await sweepDeleted({ prisma: deps.prisma, deleteObject: deps.deleteObject, now: () => now });
+    failures += sweep.failures;
+  } catch {
+    failures += 1;
+    log('purge retention sweep failed');
+  }
+
+  // EG-14: code requests hold the plain number; they must not outlive their day when the API is idle-stopped. The same
+  // run clears the recovery counters and proofs, as the API's hourly purge does.
+  let otpRowsPurged = 0;
+  try {
+    const store = new PrismaPhoneAuthStore(deps.prisma);
+    const before = await runAsSystem(() => deps.prisma.otpRequest.count());
+    await runAsSystem(async () => {
+      await store.purgeOtpRequestsBefore(new Date(now.getTime() - PHONE_AUTH_LIMITS.requestRetentionSeconds * 1000));
+      await store.purgeRecoveryAttemptsBefore(new Date(now.getTime() - PHONE_AUTH_LIMITS.recoveryAttemptWindowSeconds * 1000));
+      await store.purgeProofsBefore(new Date(now.getTime() - PHONE_AUTH_LIMITS.requestRetentionSeconds * 1000));
+    });
+    otpRowsPurged = before - (await runAsSystem(() => deps.prisma.otpRequest.count()));
+  } catch {
+    failures += 1;
+    log('purge otp rows failed');
+  }
+
   let exportsExpired = 0;
   try {
     exportsExpired = await deps.expireExports();
@@ -84,9 +161,17 @@ export async function runPurge(deps: PurgeRunDeps): Promise<PurgeRunResult> {
   }
 
   const env = deps.environment ?? process.env.DEPLOYMENT_ENV ?? 'local';
-  (deps.emit ?? ((l: string) => console.log(l)))(emfLine(env, { PurgeAccountsPurged: purged, PurgeFailures: failures, ExportsExpired: exportsExpired }, now));
-  log(`purge run done purged=${purged} failures=${failures} exportsExpired=${exportsExpired}`);
-  return { purged, failures, exportsExpired };
+  (deps.emit ?? ((l: string) => console.log(l)))(emfLine(env, {
+    PurgeAccountsPurged: purged,
+    PurgeFailures: failures,
+    ExportsExpired: exportsExpired,
+    RecordsPurged: sweep.recordsPurged,
+    HealthItemsPurged: sweep.itemsPurged,
+    OtpRowsPurged: otpRowsPurged,
+    DeactivationNoticesUndelivered: noticesUndelivered,
+  }, now));
+  log(`purge run done purged=${purged} failures=${failures} exportsExpired=${exportsExpired} recordsPurged=${sweep.recordsPurged} itemsPurged=${sweep.itemsPurged}`);
+  return { purged, failures, exportsExpired, sweep, otpRowsPurged, noticesSent, noticesUndelivered };
 }
 
 /** D10 run 2: the API runs the purge on start and hourly, so an account due while the environment slept goes within an hour. */

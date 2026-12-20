@@ -189,6 +189,11 @@ export class DocumentService {
   /**
    * Hard-deletes a document and deletes the underlying object in storage.
    */
+  /** EG-02: deletes one stored object of the patient (the retention sweep). The provider refuses any key that isn't documents/<this patient>/<uuid>. */
+  async deleteStoredObject(patientProfileId: string, storageKey: string): Promise<void> {
+    await this.storageProvider.deleteObject(storageKey, patientProfileId);
+  }
+
   async deleteDocument(patientProfileId: string, documentId: string): Promise<void> {
     const doc = await this.getDocument(patientProfileId, documentId);
     await this.storageProvider.deleteObject(doc.storageKey, patientProfileId);

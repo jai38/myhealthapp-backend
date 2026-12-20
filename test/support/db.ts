@@ -68,7 +68,7 @@ export interface TestPatient {
 }
 
 /** A synthetic account with its own patient profile and an owner access row. Synthetic data only. */
-export async function createPatient(opts: { fullName?: string; patientProfileId?: string; /** An older email-style account: no phone number. */ emailAccount?: boolean } = {}): Promise<TestPatient> {
+export async function createPatient(opts: { fullName?: string; patientProfileId?: string; /** An older email-style account: no phone number. */ emailAccount?: boolean; /** EG-01: AI reading is opt-in. The test patient has opted in unless this is false. */ aiReading?: boolean } = {}): Promise<TestPatient> {
   const userId = crypto.randomUUID();
   const patientProfileId = opts.patientProfileId ?? crypto.randomUUID();
   const prisma: PrismaClient = getPrismaClient();
@@ -84,6 +84,7 @@ export async function createPatient(opts: { fullName?: string; patientProfileId?
     });
     await prisma.patientProfile.create({ data: { id: patientProfileId, userId, fullName: opts.fullName ?? 'Asha Test' } });
     await prisma.patientAccess.create({ data: { userId, patientProfileId } });
+    if (opts.aiReading !== false) await prisma.consentRecord.create({ data: { userId, kind: 'AI_READING', version: 'ai-reading-1', action: 'GRANTED' } });
   });
   return { userId, patientProfileId, token: `Bearer mock-access-jwt-${userId}` };
 }

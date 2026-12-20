@@ -189,6 +189,11 @@ export class PhoneAuthService {
     return this.opts.sender.enabled;
   }
 
+  /** The WhatsApp sender, for account notices (EG-03). */
+  get whatsappSender(): WhatsAppSender {
+    return this.opts.sender;
+  }
+
   /** Phase 12: the family flows' sign-in hooks, attached after construction (tests build the service themselves). */
   attachFamily(hooks: NonNullable<PhoneAuthOptions['family']>): void {
     this.opts.family = hooks;
@@ -1454,8 +1459,8 @@ export class PhoneAuthService {
       // Left out until recorded, and while the latest answer is a withdrawal (the person must agree again).
       ...(health && health.action === 'GRANTED' ? { healthDataConsent: { version: health.version, recordedAt: health.acceptedAt.toISOString() } } : {}),
       ...(terms && terms.action === 'GRANTED' ? { termsConsent: { version: terms.version, recordedAt: terms.acceptedAt.toISOString() } } : {}),
-      // No AI_READING row: reading counts as on, as built since Phase 5 (lead answer, 12 December 2026; the lawyer decides, O2).
-      aiReading: { enabled: !(ai && ai.action === 'WITHDRAWN'), ...(ai ? { changedAt: ai.acceptedAt.toISOString() } : {}) },
+      // EG-01: no AI_READING row means OFF. Only a GRANTED latest row is on.
+      aiReading: { enabled: ai?.action === 'GRANTED', ...(ai ? { changedAt: ai.acceptedAt.toISOString() } : {}) },
       supportReference,
     };
   }
@@ -1543,14 +1548,15 @@ export class PhoneAuthService {
   async grantHealthDataConsent(userId: string, version: string): Promise<{ version: string; recordedAt: string }> {
     const now = this.now();
     await this.opts.store.addConsent(userId, 'HEALTH_DATA', version, now, 'GRANTED');
+    await this.lifecycle.clearWithdrawalClock(userId);
     await this.opts.store.audit(userId, 'CONSENT_GRANTED', 'CONSENT');
     return { version, recordedAt: now.toISOString() };
   }
 
   /** POST /auth/account/consents/health-data/withdraw (D7): the withdrawal and the deactivation are one transaction. */
-  async withdrawHealthDataConsent(userId: string): Promise<{ ok: true } | { ok: false }> {
+  async withdrawHealthDataConsent(userId: string): Promise<{ ok: true; purgeAfter: Date } | { ok: false }> {
     const done = await this.lifecycle.deactivate(userId, { withdrawHealthConsent: true });
-    return { ok: done.ok };
+    return done.ok && done.purgeAfter ? { ok: true, purgeAfter: done.purgeAfter } : { ok: false };
   }
 
   /** PUT /auth/account/ai-reading (D7). Add-only; asking for the state it already has changes nothing, unless no answer was recorded yet. */
@@ -1653,6 +1659,8 @@ export class PhoneAuthService {
       genderSelfDescription?: string;
       email?: string;
       healthDataConsentVersion: string;
+      /** EG-01: the optional AI switch at S03. true records an AI_READING grant; false or left out records nothing (reading stays off). */
+      aiReading?: boolean;
     },
   ): Promise<{ ok: true } | { ok: false; error: 'UNDER_18' | 'INVALID_DATE_OF_BIRTH' }> {
     const now = this.now();
@@ -1671,7 +1679,9 @@ export class PhoneAuthService {
     const consent = await this.opts.store.latestConsent(userId, 'HEALTH_DATA');
     if (!consent || consent.action === 'WITHDRAWN' || consent.version !== input.healthDataConsentVersion) {
       await this.opts.store.addConsent(userId, 'HEALTH_DATA', input.healthDataConsentVersion, now);
+      await this.lifecycle.clearWithdrawalClock(userId);
     }
+    if (input.aiReading === true) await this.setAiReading(userId, true);
     await this.opts.store.audit(userId, 'PROFILE_COMPLETED', 'USER', userId);
     return { ok: true };
   }

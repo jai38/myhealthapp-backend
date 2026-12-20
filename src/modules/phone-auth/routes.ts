@@ -84,6 +84,8 @@ const AccountSchema = z
     genderSelfDescription: z.string().trim().max(60).optional(),
     email: z.string().trim().email().max(254).optional(),
     healthDataConsentVersion: version,
+    /** EG-01: optional opt-in to AI reading of documents. Left out or false: reading stays off. */
+    aiReading: z.boolean().optional(),
   })
   .superRefine((v, ctx) => {
     if (v.gender === 'SELF_DESCRIBE' && !v.genderSelfDescription) {
@@ -858,7 +860,7 @@ export function createPhoneAccountRouter(
         res.status(401).json({ error: { code: 'ACCOUNT_INACTIVE', message: 'This account is not active' } });
         return;
       }
-      res.status(200).json({ data: { accountState: 'DEACTIVATED' } });
+      res.status(200).json({ data: { accountState: 'DEACTIVATED', purgeAfter: done.purgeAfter.toISOString() } });
     } catch (err) {
       next(err);
     }

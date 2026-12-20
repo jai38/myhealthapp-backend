@@ -1,3 +1,4 @@
+import { auditUrlIssued } from '../audit/url-issued.js';
 import { originalPurposeGuard } from '../access/acting-profile.js';
 import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
@@ -119,6 +120,7 @@ export const createTimelineRouter = (timelineService: TimelineService): Router =
         const eventId = String(req.params.id || '');
 
         const result = await timelineService.getDocumentSignedUrl(eventId, patientProfileId);
+        await auditUrlIssued({ userId: req.authContext!.userId, patientProfileId, resourceType: 'TIMELINE_EVENT', resourceId: eventId });
         res.status(200).json({ data: result });
       } catch (err: any) {
         if (err.statusCode === 404) {

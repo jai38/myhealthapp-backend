@@ -75,13 +75,16 @@ interface Account {
 }
 
 /** A phone account with S03 done, signed in on one phone. */
-async function account(c: Ctx, phone: string, dev = device('Old phone')): Promise<Account> {
+/** S03 done. EG-01: AI reading is opt-in, so the account opts in at S03 (`aiReading: true`) unless `ai` is false. */
+async function account(c: Ctx, phone: string, dev = device('Old phone'), opts: { ai?: boolean } = {}): Promise<Account> {
   const s = await verify(c, phone, dev);
   const put = await request(c.app)
     .put(`${API}/auth/account`)
     .set(bearer(s.accessToken))
-    .send({ fullName: 'Asha Test', dateOfBirth: '1990-05-01', gender: 'FEMALE', healthDataConsentVersion: CONSENT });
+    .send({ fullName: 'Asha Test', dateOfBirth: '1990-05-01', gender: 'FEMALE', healthDataConsentVersion: CONSENT, ...(opts.ai === false ? {} : { aiReading: true }) });
   expect(put.status).toBe(200);
+  // The opt-in has its own time, so a later change of the switch sorts after it.
+  if (opts.ai !== false) advance(c, 1000);
   const me = await request(c.app).get(`${API}/auth/me`).set(bearer(s.accessToken));
   return { phone, userId: me.body.data.userId, pid: me.body.data.patientProfileId, token: s.accessToken, refreshToken: s.refreshToken, dev };
 }
@@ -645,7 +648,7 @@ describe('Phase 10 T1: personal details, the account summary and consents (D7)',
   });
 
   it('GET /auth/account adds the consents, the AI reading switch, the state and a support reference', async () => {
-    const a = await account(c, P(50));
+    const a = await account(c, P(50), device('Old phone'), { ai: false });
     const res = await as(c, a.token).get('/auth/account');
     expect(res.status).toBe(200);
     const d = res.body.data;
@@ -653,7 +656,8 @@ describe('Phase 10 T1: personal details, the account summary and consents (D7)',
         expect(d.healthDataConsent.version).toBe(CONSENT);
     expect(new Date(d.healthDataConsent.recordedAt).toString()).not.toBe('Invalid Date');
     expect(d.termsConsent.version).toBe('2026-11-terms-privacy-v1');
-    expect(d.aiReading).toEqual({ enabled: true });
+    // EG-01: no AI_READING row means off.
+    expect(d.aiReading).toEqual({ enabled: false });
     expect(d.supportReference).toMatch(/^AYR-[2-9A-HJKMNP-Z]{6}$/);
     expect(d.deletionWaiting).toBeUndefined();
     // Stable across calls, unique across accounts, and it does not encode the id.
@@ -791,7 +795,7 @@ describe('Phase 10 T1: personal details, the account summary and consents (D7)',
       advance(c, 1000);
       const res = await as(c, a.token).post('/auth/account/consents/health-data/withdraw');
       expect(res.status, JSON.stringify(res.body)).toBe(200);
-      expect(res.body.data).toEqual({ accountState: 'DEACTIVATED' });
+      expect(res.body.data).toEqual({ accountState: 'DEACTIVATED', purgeAfter: expect.any(String) });
       expect((await db.user(a.userId)).accountState).toBe('DEACTIVATED');
       const health = (await db.consents(a.userId)).filter((r) => r.kind === 'HEALTH_DATA');
       expect(health.map((r) => [r.version, r.action])).toEqual([[CONSENT, 'GRANTED'], [CONSENT, 'WITHDRAWN']]);
@@ -852,7 +856,7 @@ describe('Phase 10 T1: personal details, the account summary and consents (D7)',
     const idle = () => (c.app.locals.readingService as { idle(): Promise<void> }).idle();
 
     it('PUT /auth/account/ai-reading records the answer, add-only, and a repeat changes nothing', async () => {
-      const a = await account(c, P(70));
+      const a = await account(c, P(70), device('Old phone'), { ai: false });
       const off = await as(c, a.token).put('/auth/account/ai-reading', { enabled: false });
       expect(off.status).toBe(200);
       expect(off.body.data.aiReading.enabled).toBe(false);
@@ -868,14 +872,40 @@ describe('Phase 10 T1: personal details, the account summary and consents (D7)',
       expect((await as(c, a.token).put('/auth/account/ai-reading', { enabled: true, patientProfileId: a.pid })).status).toBe(400);
     });
 
-    it('with no AI_READING row, reading counts as on: POST /records queues a reading', async () => {
-      const a = await account(c, P(71));
+    it('EG-01: with no AI_READING row, reading is OFF: POST /records queues nothing and nothing reaches the provider', async () => {
+      const a = await account(c, P(71), device('Old phone'), { ai: false });
+      expect(await db.consents(a.userId).then((rows) => rows.filter((r) => r.kind === 'AI_READING'))).toHaveLength(0);
       const res = await makeRecord(c, a, await upload(c, a));
       expect(res.status, JSON.stringify(res.body)).toBe(201);
+      expect(res.body.data.readingStatus).toBe('not_read');
+      await idle();
+      expect(c.provider.calls).toHaveLength(0);
+      expect(await db.readings()).toHaveLength(0);
+      expect((await as(c, a.token).post(`/records/${res.body.data.id}/read`, {})).body.error.code).toBe('AI_READING_OFF');
+    });
+
+    it('EG-01: the S03 switch (aiReading: true) records a GRANTED AI_READING receipt and reading then runs; false or left out records nothing', async () => {
+      const a = await account(c, P(78));
+      const rows = (await db.consents(a.userId)).filter((r) => r.kind === 'AI_READING');
+      expect(rows.map((r) => [r.action, r.version])).toEqual([['GRANTED', 'ai-reading-1']]);
+      expect((await as(c, a.token).get('/auth/account')).body.data.aiReading).toMatchObject({ enabled: true, changedAt: expect.any(String) });
+      const res = await makeRecord(c, a, await upload(c, a));
       expect(res.body.data.readingStatus).toBe('reading');
       await idle();
       expect(c.provider.calls.length).toBeGreaterThan(0);
-      expect(await db.readings()).toHaveLength(1);
+      // A false switch is the same as none.
+      const b = await account(c, P(79), device('Old phone'), { ai: false });
+      expect((await db.consents(b.userId)).filter((r) => r.kind === 'AI_READING')).toHaveLength(0);
+    });
+
+    it('EG-01: switching reading off stops a queued reading from starting (the worker re-checks the switch)', async () => {
+      const a = await account(c, P(80));
+      const record = await makeRecord(c, a, await upload(c, a));
+      expect(record.body.data.readingStatus).toBe('reading');
+      await as(c, a.token).put('/auth/account/ai-reading', { enabled: false });
+      await idle();
+      const reading = (await as(c, a.token).get(`/records/${record.body.data.id}/reading`)).body.data;
+      expect(reading.status === 'failed' ? reading.failureCode : 'AI_READING_OFF').toBe('AI_READING_OFF');
     });
 
     it('with AI reading off, POST /records queues no reading: nothing is read, no reading row exists', async () => {
@@ -933,7 +963,7 @@ describe('Phase 10 T1: personal details, the account summary and consents (D7)',
       expect(c.provider.calls.length).toBeGreaterThan(0);
     });
 
-    it('the switch is per account: another account still has reading on', async () => {
+    it('the switch is per account: another account that opted in still has reading on', async () => {
       const a = await account(c, P(76));
       const b = await account(c, P(77));
       await as(c, a.token).put('/auth/account/ai-reading', { enabled: false });

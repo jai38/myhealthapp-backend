@@ -1,3 +1,4 @@
+import { auditUrlIssued } from '../audit/url-issued.js';
 import { originalPurposeGuard } from '../access/acting-profile.js';
 import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
@@ -126,6 +127,7 @@ export function createRecordRouter(service: RecordService, review: ReviewService
     try {
       const r = await service.pageSignedUrl(who(req).pid, String(req.params.id), String(req.params.pageId));
       if (!r.ok) return fail(res, r);
+      await auditUrlIssued({ userId: who(req).userId, patientProfileId: who(req).pid, resourceType: 'HEALTH_RECORD_PAGE', resourceId: String(req.params.pageId) });
       res.status(200).json({ data: r.value });
     } catch (err) {
       next(err);
@@ -138,6 +140,7 @@ export function createRecordRouter(service: RecordService, review: ReviewService
       if (!q.success) return invalid(res, q.error);
       const r = await service.renderPage(who(req).pid, String(req.params.id), String(req.params.pageId), q.data.page);
       if (!r.ok) return fail(res, r);
+      await auditUrlIssued({ userId: who(req).userId, patientProfileId: who(req).pid, resourceType: 'HEALTH_RECORD_PAGE', resourceId: String(req.params.pageId) });
       res.status(200).json({ data: r.value });
     } catch (err) {
       next(err);

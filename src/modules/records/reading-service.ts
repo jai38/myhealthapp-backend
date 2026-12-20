@@ -81,8 +81,8 @@ export class ReadingService {
    * read: an empty details card for the person to fill (CLR-08). Returns the id and whether a job must start.
    */
   /**
-   * Whether the person has AI reading on (Phase 10 D7). The latest AI_READING consent row decides; with no row, reading
-   * counts as on, as built since Phase 5 (the lawyer decides whether launch needs a separate opt-in, O2).
+   * Whether the person has AI reading on (Phase 10 D7). The latest AI_READING consent row decides, and only a GRANTED one
+   * switches it on: with no row, or a withdrawn one, nothing is sent to the AI provider (EG-01: opt-in, DPDP s.6, SPDI r.5).
    */
   async aiReadingOn(tx: Pick<Tx, 'consentRecord' | 'patientProfile'>, userId: string, patientProfileId?: string): Promise<boolean> {
     // Phase 12: the switch that counts belongs to the profile's person. A dependent has no login, so its guardian's switch
@@ -93,7 +93,7 @@ export class ReadingService {
       if (profile?.userId) userId = profile.userId;
     }
     const latest = await tx.consentRecord.findFirst({ where: { userId, kind: 'AI_READING' }, orderBy: { acceptedAt: 'desc' }, select: { action: true } });
-    return latest?.action !== 'WITHDRAWN';
+    return latest?.action === 'GRANTED';
   }
 
   async createReading(tx: Tx, input: NewReading): Promise<{ id: string; needsJob: boolean }> {

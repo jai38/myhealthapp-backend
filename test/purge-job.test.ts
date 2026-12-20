@@ -43,6 +43,7 @@ async function build(): Promise<Ctx> {
         await exports.deleteAll(pid);
       },
       expireExports: () => exportService.expireAllDue(),
+      deleteObject: async (pid, key) => storage.deleteObject(key, pid),
       environment: 'test',
       log: (l) => logs.push(l),
       emit: (l) => metrics.push(l),
@@ -80,7 +81,7 @@ describe('Phase 10 T4: purge job', () => {
     expect(keysOf(c, c.A.patientProfileId).docs.length).toBe(1);
 
     const out = await c.run();
-    expect(out).toEqual({ purged: 1, failures: 0, exportsExpired: 0 });
+    expect(out).toMatchObject({ purged: 1, failures: 0, exportsExpired: 0 });
     const prisma = getPrismaClient();
     expect(await sys(() => prisma.user.findUnique({ where: { id: c.A.userId } }))).toBeNull();
     expect(await sys(() => prisma.patientProfile.findUnique({ where: { id: c.A.patientProfileId } }))).toBeNull();
@@ -118,7 +119,7 @@ describe('Phase 10 T4: purge job', () => {
     await pending(c.A, new Date(Date.now() - DAY));
     c.exports.failDeleteAll = true;
     const first = await c.run();
-    expect(first).toEqual({ purged: 0, failures: 1, exportsExpired: 0 });
+    expect(first).toMatchObject({ purged: 0, failures: 1, exportsExpired: 0 });
     const still = await sys(() => getPrismaClient().user.findUnique({ where: { id: c.A.userId } }));
     expect(still?.accountState).toBe('PENDING_DELETION');
     expect(JSON.parse(c.metrics.at(-1)!).PurgeFailures).toBe(1);
@@ -161,7 +162,7 @@ describe('Phase 10 T4: purge job', () => {
   it('is a no-op the second time', async () => {
     await pending(c.A, new Date(Date.now() - DAY));
     expect((await c.run()).purged).toBe(1);
-    expect(await c.run()).toEqual({ purged: 0, failures: 0, exportsExpired: 0 });
+    expect(await c.run()).toMatchObject({ purged: 0, failures: 0, exportsExpired: 0 });
   });
 
   it('purges oldest first, one at a time, and carries on past a failure', async () => {
@@ -180,7 +181,7 @@ describe('Phase 10 T4: purge job', () => {
       emit: () => {},
     });
     expect(calls).toBe(2);
-    expect(out).toEqual({ purged: 1, failures: 1, exportsExpired: 0 });
+    expect(out).toMatchObject({ purged: 1, failures: 1, exportsExpired: 0 });
   });
 
   it('expires ready exports past their 7 days, deleting the object', async () => {
@@ -197,7 +198,7 @@ describe('Phase 10 T4: purge job', () => {
   it('logs user ids and counts only, and writes one EMF metric line (rule 8)', async () => {
     await pending(c.A, new Date(Date.now() - DAY));
     await c.run();
-    for (const l of c.logs) expect(l).toMatch(/^purge (user [0-9a-f-]{36} (purged|failed)|run done purged=\d+ failures=\d+ exportsExpired=\d+|export expiry failed)$/);
+    for (const l of c.logs) expect(l).toMatch(/^purge (user [0-9a-f-]{36} (purged|failed)|run done purged=\d+ failures=\d+ exportsExpired=\d+ recordsPurged=\d+ itemsPurged=\d+|export expiry failed)$/);
     const m = JSON.parse(c.metrics[0]!);
     expect(m._aws.CloudWatchMetrics[0].Namespace).toBe('Ayoreni/Jobs');
     expect(m._aws.CloudWatchMetrics[0].Dimensions).toEqual([['Environment']]);

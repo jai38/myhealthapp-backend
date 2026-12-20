@@ -1,4 +1,4 @@
-import type { PrismaClient } from '@prisma/client';
+import type { Prisma, PrismaClient } from '@prisma/client';
 import { runTransaction } from '../persistence/database.js';
 import { runAsSystem } from '../persistence/patient-context.js';
 
@@ -27,6 +27,32 @@ export interface PurgeDeps {
 /** `purge_after` of an account the purge has claimed: never in the future, so a restore can't match it. */
 export const PURGE_CLAIMED = new Date(0);
 
+/** EG-03: a deactivated account is held at most this long (12 months), after a notice. Counsel may change the number. */
+export const DEACTIVATION_HOLD_DAYS = 365;
+/** The notice goes out this long before the hold ends, and the purge waits at least NOTICE_BEFORE_PURGE_HOURS after it. */
+export const DEACTIVATION_NOTICE_LEAD_DAYS = 7;
+export const NOTICE_BEFORE_PURGE_HOURS = 48;
+const DAY_MS = 86_400_000;
+
+/**
+ * Which accounts the purge may take at `now`: waiting for deletion and past their 30 days; or past the 30-day clock a
+ * withdrawal of health-data consent started (EG-03, until consent is given again); or deactivated for the full hold with
+ * the notice delivered at least 48 hours ago (EG-03). Used by the claim and by the job's selection, so they agree.
+ */
+export function purgeDueWhere(now: Date): Prisma.UserWhereInput {
+  return {
+    OR: [
+      { accountState: 'PENDING_DELETION', purgeAfter: { lte: now } },
+      { accountState: { in: ['ACTIVE', 'DEACTIVATED'] }, healthConsentPurgeAfter: { lte: now } },
+      {
+        accountState: 'DEACTIVATED',
+        deactivatedAt: { lte: new Date(now.getTime() - DEACTIVATION_HOLD_DAYS * DAY_MS) },
+        deactivationNoticeAt: { lte: new Date(now.getTime() - NOTICE_BEFORE_PURGE_HOURS * 3_600_000) },
+      },
+    ],
+  };
+}
+
 export type PurgeOutcome = { purged: true } | { purged: false; reason: 'NOT_FOUND' | 'NOT_DUE' };
 
 export async function purgeAccount(deps: PurgeDeps, userId: string): Promise<PurgeOutcome> {
@@ -37,8 +63,9 @@ export async function purgeAccount(deps: PurgeDeps, userId: string): Promise<Pur
 
     const now = (deps.now ?? (() => new Date()))();
     const claimed = await deps.prisma.user.updateMany({
-      where: { id: userId, accountState: 'PENDING_DELETION', purgeAfter: { lte: now } },
-      data: { purgeAfter: PURGE_CLAIMED },
+      where: { id: userId, ...purgeDueWhere(now) },
+      // The account becomes PENDING_DELETION with an expired date, so a restore or reactivation can't match it any more.
+      data: { accountState: 'PENDING_DELETION', purgeAfter: PURGE_CLAIMED, healthConsentPurgeAfter: null },
     });
     if (claimed.count !== 1) return { purged: false as const, reason: 'NOT_DUE' as const };
 
