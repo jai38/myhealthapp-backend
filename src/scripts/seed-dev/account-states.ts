@@ -7,7 +7,7 @@ import { ASHA_TEST_PHONE, addRecord, checked } from './asha-timeline.js';
  * Plan v2 Phase 10 T5: synthetic accounts in each account state, for the Phase 10 dev check. All are
  * `@seed.ayoreni.test`, with dev test numbers from the reserved +91 99999 0xxxx block (infra OTP_TEST_NUMBERS).
  *
- * - "Nila Test" (+91 99999 00002): active, one medicine with recent doses. The dev check deactivates and reactivates it.
+ * - "Nila Test" (+91 99999 00007): active, one medicine with recent doses. The dev check deactivates and reactivates it.
  * - "Deactivated Test" (00004): DEACTIVATED, with an open pause. Signing in offers Reactivate.
  * - "Pending Test" (00005): PENDING_DELETION, purge date 20 days out. Signing in offers Restore.
  * - "Due Test" (00006): PENDING_DELETION with the purge date already passed and two documents, so the next purge
@@ -15,7 +15,8 @@ import { ASHA_TEST_PHONE, addRecord, checked } from './asha-timeline.js';
  * - Asha Test (00001, from asha-timeline.ts): a ready export from yesterday and a closed pause three weeks ago.
  */
 export const ACCOUNT_STATE_PHONES = {
-  nila: '+919999900002',
+  // 00002 and 00003 belong to the family people (family.ts); Nila moved to 00007.
+  nila: '+919999900007',
   deactivated: '+919999900004',
   pending: '+919999900005',
   due: '+919999900006',

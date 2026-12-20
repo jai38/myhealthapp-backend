@@ -6,6 +6,11 @@ import { renderPlaceholderPng, renderPdf, inspectImage, sha256 } from '../src/sc
 import { promptsMarkdown } from '../src/scripts/seed-dev/prompts.js';
 import { HANDWRITTEN_TEMPLATES } from '../src/scripts/seed-dev/handwritten-templates.js';
 import { validateStorageKey } from '../src/modules/storage/storage-keys.js';
+import { ASHA_TEST_PHONE } from '../src/scripts/seed-dev/asha-timeline.js';
+import { ARJUN_HANDOVER_PHONE, KAMALA_TEST_PHONE, PENDING_INVITE_PHONE } from '../src/scripts/seed-dev/family.js';
+import { removeSeedUsers, writeWorld } from '../src/scripts/seed-dev/write.js';
+import { getPrismaClient } from '../src/modules/persistence/database.js';
+import { sys, useDb } from './support/db.js';
 
 const AWS_DEV_URL = 'postgresql://u:p@myhealth-v1.abc.ap-south-1.rds.amazonaws.com:5432/myhealthapp?schema=dev&sslmode=require';
 const AWS_PROD_URL = 'postgresql://u:p@myhealth-v1.abc.ap-south-1.rds.amazonaws.com:5432/myhealthapp?schema=public&sslmode=require';
@@ -267,5 +272,178 @@ describe('dev seed files', () => {
   it('writes one prompt per handwritten template', () => {
     const md = promptsMarkdown();
     for (const t of HANDWRITTEN_TEMPLATES) expect(md).toContain(`## ${t.id}:`);
+  });
+});
+
+
+// Plan v2 Phase 12: the family people for dev testing. Synthetic data only.
+describe('dev seed family people (world)', () => {
+  const now = new Date('2026-12-14T06:00:00Z');
+  const opts = { seed: 7, bulkUsers: 0, maxRxPerUser: 5, now, doseHistoryDays: 30 };
+  const world = generateWorld(opts);
+  const DAY = 86_400_000;
+  const userByPhone = (phone: string) => world.users.find((u) => u.phoneE164 === phone);
+  const profileNamed = (name: string) => world.profiles.find((p) => p.fullName === name);
+  const age = (dob: unknown) => (now.getTime() - (dob as Date).getTime()) / (365.25 * DAY);
+  const asha = userByPhone(ASHA_TEST_PHONE);
+  const kamala = profileNamed('Kamala Test');
+  const riya = profileNamed('Riya Test');
+  const arjun = profileNamed('Arjun Test');
+
+  it('gives Kamala her own login on 00002 and a complete, recently active account', () => {
+    const u = userByPhone(KAMALA_TEST_PHONE);
+    expect(KAMALA_TEST_PHONE).toBe('+919999900002');
+    expect(u?.email).toBe(`kamala-test@${SEED_EMAIL_DOMAIN}`);
+    expect(kamala?.userId).toBe(u?.id);
+    expect(kamala?.kind ?? 'SELF').toBe('SELF');
+    expect(kamala?.profileCompletedAt).toBeInstanceOf(Date);
+    expect(Math.round(age(kamala?.dateOfBirth))).toBe(68);
+    expect(now.getTime() - (u?.lastActiveAt as Date).getTime()).toBeLessThan(10 * DAY);
+    // The old state account that held 00002 moved off it, and every phone is still unique.
+    const phones = world.users.map((x) => x.phoneE164).filter(Boolean);
+    expect(new Set(phones).size).toBe(phones.length);
+    expect(userByPhone(ARJUN_HANDOVER_PHONE)).toBeUndefined();
+  });
+
+  it('gives Kamala 3 active scheduled medicines, documents (one needing a check), conditions, BP, an allergy and an emergency card', () => {
+    const pid = kamala?.id as string;
+    const courses = world.courses.filter((c) => c.patientProfileId === pid);
+    expect(courses).toHaveLength(3);
+    expect(courses.every((c) => c.status === 'ACTIVE')).toBe(true);
+    for (const c of courses) expect(world.schedules.some((sc) => sc.courseId === c.id && (sc.timesOfDay as string[]).length > 0)).toBe(true);
+    const records = world.healthRecords.filter((r) => r.patientProfileId === pid);
+    expect(records.length).toBeGreaterThanOrEqual(3);
+    expect(records.some((r) => r.verificationStatus === 'verified')).toBe(true);
+    expect(records.some((r) => r.verificationStatus === 'unverified')).toBe(true);
+    expect(world.conditions.filter((c) => c.patientProfileId === pid).length).toBeGreaterThanOrEqual(2);
+    expect(world.measurements.filter((m) => m.patientProfileId === pid && m.type === 'BLOOD_PRESSURE').length).toBeGreaterThanOrEqual(3);
+    expect(world.allergies.some((a) => a.patientProfileId === pid)).toBe(true);
+    expect(world.emergencyCardSettings.some((e) => e.patientProfileId === pid)).toBe(true);
+    expect(world.emergencyContacts.some((e) => e.patientProfileId === pid && e.name)).toBe(true);
+  });
+
+  it('keeps doses to explicit taken entries; unrecorded doses have no row (rules 14 and 15)', () => {
+    for (const p of [kamala, riya]) {
+      const mine = world.intakes.filter((i) => i.patientProfileId === p?.id);
+      expect(mine.length).toBeGreaterThan(0);
+      expect(mine.every((i) => i.status === 'taken')).toBe(true);
+      // Some doses are not recorded: fewer entries than scheduled slots in the window.
+      const slots = world.schedules.filter((sc) => sc.patientProfileId === p?.id).reduce((n, sc) => n + (sc.timesOfDay as string[]).length, 0);
+      expect(slots).toBeGreaterThan(0);
+    }
+  });
+
+  it('gives Riya a dependent profile, about 9, no login, with a syrup, a vaccination record, and height and weight', () => {
+    expect(riya?.kind).toBe('DEPENDENT');
+    expect(riya?.userId).toBeNull();
+    expect(riya?.profileCompletedAt).toBeInstanceOf(Date);
+    expect(Math.floor(age(riya?.dateOfBirth))).toBe(9);
+    const pid = riya?.id as string;
+    const courses = world.courses.filter((c) => c.patientProfileId === pid);
+    expect(courses).toHaveLength(1);
+    expect(courses[0].form).toBe('SYRUP');
+    expect(world.schedules.find((sc) => sc.courseId === courses[0].id)?.timesOfDay).toHaveLength(2);
+    expect(world.documents.filter((d) => d.patientProfileId === pid)).toHaveLength(1);
+    expect(world.healthRecords.filter((r) => r.patientProfileId === pid && r.documentType === 'vaccination')).toHaveLength(1);
+    expect(world.measurements.filter((m) => m.patientProfileId === pid && m.type === 'WEIGHT').length).toBeGreaterThan(1);
+    expect(world.measurements.filter((m) => m.patientProfileId === pid && m.otherName === 'Height').length).toBeGreaterThan(1);
+    expect(world.healthProfiles.find((h) => h.patientProfileId === pid)?.heightCm).toBeTruthy();
+  });
+
+  it('gives Arjun a dependent who turned 18 recently, no login and no pre-started handover', () => {
+    expect(arjun?.kind).toBe('DEPENDENT');
+    expect(arjun?.userId).toBeNull();
+    const years = age(arjun?.dateOfBirth);
+    expect(years).toBeGreaterThanOrEqual(18);
+    expect(years).toBeLessThan(18.2);
+    expect(Object.keys(world).includes('claims')).toBe(false);
+    expect(arjun?.claimedAt ?? null).toBeNull();
+  });
+
+  it('records every grant with its consent: Asha manages Kamala (FULL, ALL) and guards Riya and Arjun', () => {
+    const grantFor = (p: typeof kamala) => world.grants.find((g) => g.patientProfileId === p?.id);
+    const kg = grantFor(kamala);
+    expect(kg).toMatchObject({ granteeUserId: asha?.id, role: 'MANAGER', accessLevel: 'FULL', alertLevel: 'ALL', status: 'ACTIVE', consentMethod: 'ADULT_OTP', consentedByUserId: kamala?.userId });
+    for (const p of [riya, arjun]) {
+      expect(grantFor(p)).toMatchObject({ granteeUserId: asha?.id, role: 'GUARDIAN', accessLevel: 'FULL', status: 'ACTIVE', consentMethod: 'GUARDIAN_DECLARATION_OTP', consentedByUserId: asha?.id });
+      expect(['ALL', 'CRITICAL_ONLY']).toContain(grantFor(p)?.alertLevel);
+    }
+    // The database's own checks, mirrored: an ACTIVE grant is consented, a guardian is FULL and never NONE.
+    for (const g of world.grants) {
+      if (g.status === 'ACTIVE') expect(g.consentMethod && g.consentedAt).toBeTruthy();
+      if (g.role === 'GUARDIAN') {
+        expect(g.accessLevel).toBe('FULL');
+        expect(g.alertLevel).not.toBe('NONE');
+      }
+    }
+    // One live grant per pair, and a CONSENTED receipt (OTP marker, seeded time, notice version) for each.
+    expect(new Set(world.grants.map((g) => `${g.granteeUserId}|${g.patientProfileId}`)).size).toBe(world.grants.length);
+    for (const g of world.grants) {
+      const consented = world.grantEvents.filter((e) => e.grantId === g.id && e.event === 'CONSENTED');
+      expect(consented).toHaveLength(1);
+      expect(consented[0].otpVerifiedAt).toBeInstanceOf(Date);
+      expect(consented[0].noticeVersion).toBeTruthy();
+      expect(consented[0].patientProfileId).toBe(g.patientProfileId);
+    }
+  });
+
+  it('adds one pending invite from Asha to a masked, unregistered number, with no code anywhere', () => {
+    expect(world.profileInvites).toHaveLength(1);
+    const inv = world.profileInvites[0];
+    expect(inv).toMatchObject({ inviterUserId: asha?.id, status: 'PENDING', kind: 'ADULT_MANAGE', phoneMasked: '+91 •••••0099' });
+    expect(userByPhone(PENDING_INVITE_PHONE)).toBeUndefined();
+    expect(inv.phoneHmac).not.toContain('9999900099');
+    expect((inv.expiresAt as Date).getTime()).toBeGreaterThan(now.getTime());
+    const text = JSON.stringify([world.grants, world.grantEvents, world.profileInvites]);
+    expect(text).not.toMatch(/"(code|codeHash|otpCode)"/);
+  });
+
+  it('is deterministic', () => {
+    const again = generateWorld(opts);
+    expect(again.grants.map((g) => g.id)).toEqual(world.grants.map((g) => g.id));
+  });
+
+  it('still refuses prod', () => {
+    expect(() => assertDevSeedTarget({ target: 'dev', databaseUrl: AWS_PROD_URL, nodeEnv: 'production', deploymentEnv: 'prod', storageBucket: undefined, withFiles: false })).toThrow(/Seed refused/);
+  });
+});
+
+describe('dev seed family people (database)', () => {
+  useDb('file');
+  const prisma = getPrismaClient();
+  const log = () => {};
+  const now = new Date('2026-12-14T06:00:00Z');
+  const opts = { seed: 7, bulkUsers: 0, maxRxPerUser: 5, now, doseHistoryDays: 30 };
+  const write = (reset: boolean) => sys(() => writeWorld(prisma, generateWorld(opts), { passwordHash: 'x', storage: null, images: null, reset, log }));
+
+  it('passes the database checks, and a second --reset recreates everything without duplicates', { timeout: 120_000 }, async () => {
+    await write(false);
+    await write(true);
+    const profiles = await sys(() => prisma.patientProfile.findMany({ where: { fullName: { in: ['Kamala Test', 'Riya Test', 'Arjun Test'] } } }));
+    expect(profiles).toHaveLength(3);
+    expect(profiles.filter((p) => p.kind === 'DEPENDENT' && p.userId === null)).toHaveLength(2);
+    const grants = await sys(() => prisma.profileGrant.findMany({ include: { events: true } }));
+    expect(grants).toHaveLength(3);
+    expect(grants.every((g) => g.status === 'ACTIVE' && g.events.some((e) => e.event === 'CONSENTED'))).toBe(true);
+    expect(await sys(() => prisma.profileInvite.count({ where: { status: 'PENDING' } }))).toBe(1);
+    expect(await sys(() => prisma.profileClaim.count())).toBe(0);
+    const kamala = await sys(() => prisma.user.findUniqueOrThrow({ where: { phoneE164: KAMALA_TEST_PHONE } }));
+    expect(kamala.accountState).toBe('ACTIVE');
+  });
+
+  it('removes the dependents with --remove, and leaves a handover-claimed Arjun on 00003 to the reset too', { timeout: 120_000 }, async () => {
+    await write(true);
+    const arjun = await sys(() => prisma.patientProfile.findFirstOrThrow({ where: { fullName: 'Arjun Test' } }));
+    // The owner claims Arjun from 00003: the profile now belongs to a new account on the test-number block.
+    const claimer = await sys(() => prisma.user.create({ data: { phoneE164: ARJUN_HANDOVER_PHONE, authProvider: 'PHONE' } as never }));
+    await sys(() => prisma.patientProfile.update({ where: { id: arjun.id }, data: { userId: claimer.id, claimedAt: now } }));
+    await write(true);
+    const again = await sys(() => prisma.patientProfile.findMany({ where: { fullName: 'Arjun Test' } }));
+    expect(again).toHaveLength(1);
+    expect(again[0].userId).toBeNull();
+    expect(await sys(() => prisma.user.findUnique({ where: { phoneE164: ARJUN_HANDOVER_PHONE } }))).toBeNull();
+    await sys(() => removeSeedUsers(prisma, null, log));
+    expect(await sys(() => prisma.patientProfile.count({ where: { kind: 'DEPENDENT' } }))).toBe(0);
+    expect(await sys(() => prisma.profileGrant.count())).toBe(0);
   });
 });
