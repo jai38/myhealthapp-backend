@@ -105,17 +105,19 @@ export async function removeSeedUsers(prisma: PrismaClient, storage: SeedStorage
     select: { id: true, patientProfile: { select: { id: true } } },
   });
   if (users.length === 0) return 0;
+  const ids = users.map((u) => u.id);
+  // Phase 12: a dependent (a child with no login) belongs to no user row, so it is found through the seeded guardian that made it.
+  const dependents = await prisma.patientProfile.findMany({ where: { kind: 'DEPENDENT', userId: null, createdByUserId: { in: ids } }, select: { id: true } });
   if (storage) {
-    const profileIds = users.map((u) => u.patientProfile?.id).filter((id): id is string => Boolean(id));
+    const profileIds = [...users.map((u) => u.patientProfile?.id), ...dependents.map((d) => d.id)].filter((id): id is string => Boolean(id));
     await pool(profileIds, 8, (id) => storage.deletePatientFiles(id));
   }
-  const ids = users.map((u) => u.id);
   await prisma.auditEvent.deleteMany({ where: { userId: { in: ids } } });
   // Profiles first: deleting them cascades documents, prescriptions, courses and intake entries. Deleting
   // the users first fails once any prescription exists, because prescriptions.confirmed_by_user_id
   // is ON DELETE RESTRICT and Postgres checks it before the cascade through the profile removes the
   // row. That broke every re-seed (--reset) on a database that already held seed data.
-  await prisma.patientProfile.deleteMany({ where: { userId: { in: ids } } });
+  await prisma.patientProfile.deleteMany({ where: { OR: [{ userId: { in: ids } }, { id: { in: dependents.map((d) => d.id) } }] } });
   await prisma.user.deleteMany({ where: { id: { in: ids } } });
   log(`Removed ${users.length} seeded accounts.`);
   return users.length;
@@ -176,6 +178,11 @@ export async function writeWorld(prisma: PrismaClient, world: World, opts: Write
     ['patient profiles', () => inChunks(world.profiles, (data) => prisma.patientProfile.createMany({ data }))],
     // Each seeded patient is owned by the account that created it (Phase 6 access table).
     ['patient access', () => inChunks(world.profiles.filter((p) => p.userId).map((p) => ({ userId: p.userId!, patientProfileId: p.id!, role: 'OWNER' as const })), (data) => prisma.patientAccess.createMany({ data }))],
+    // Phase 12: family access. Grants and their add-only consent receipts, pending invites, emergency contacts.
+    ['profile grants', () => inChunks(world.grants, (data) => prisma.profileGrant.createMany({ data }))],
+    ['profile grant events', () => inChunks(world.grantEvents, (data) => prisma.profileGrantEvent.createMany({ data }))],
+    ['profile invites', () => inChunks(world.profileInvites, (data) => prisma.profileInvite.createMany({ data }))],
+    ['emergency contacts', () => inChunks(world.emergencyContacts, (data) => prisma.emergencyContact.createMany({ data }))],
     ['documents', () => inChunks(world.documents, (data) => prisma.document.createMany({ data }))],
     ['upload intents', () => inChunks(world.uploadIntents, (data) => prisma.uploadIntent.createMany({ data }))],
     ['prescriptions', () => inChunks(world.prescriptions, (data) => prisma.prescription.createMany({ data }))],

@@ -3,6 +3,7 @@ import { SeedOptions, World, WorldBuilder } from './builder.js';
 import { buildBulkUsers, buildPersonas } from './personas.js';
 import { buildAshaTimeline } from './asha-timeline.js';
 import { buildAccountStates } from './account-states.js';
+import { buildFamily } from './family.js';
 
 export const DEFAULT_SEED = 20261107;
 
@@ -12,6 +13,7 @@ export function generateWorld(opts: SeedOptions): World {
   buildPersonas(builder);
   buildAshaTimeline(builder);
   buildAccountStates(builder);
+  buildFamily(builder);
   buildBulkUsers(builder);
   return builder.world;
 }
@@ -36,5 +38,8 @@ export function worldCounts(w: World): Record<string, number> {
     allergies: w.allergies.length,
     accountPauses: w.accountPauses.length,
     dataExports: w.dataExports.length,
+    grants: w.grants.length,
+    grantEvents: w.grantEvents.length,
+    profileInvites: w.profileInvites.length,
   };
 }

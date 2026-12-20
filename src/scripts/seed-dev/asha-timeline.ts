@@ -39,7 +39,7 @@ interface RecordSpec {
 
 export const checked = (group: string, kind: string, fields: Record<string, string>): ItemSpec => ({ group, kind, state: 'confirmed', fields });
 export const unchecked = (group: string, kind: string, fields: Record<string, string>): ItemSpec => ({ group, kind, state: 'needs_check', fields });
-const typed = (group: string, kind: string, fields: Record<string, string>): ItemSpec => ({ group, kind, state: 'added_by_you', fields });
+export const typed = (group: string, kind: string, fields: Record<string, string>): ItemSpec => ({ group, kind, state: 'added_by_you', fields });
 
 /** Adds one health record: its document, page, reading, items and fields, with verification and date from the server rules. */
 export function addRecord(b: WorldBuilder, pid: string, uid: string, spec: RecordSpec): string {
@@ -241,7 +241,7 @@ function addCourse(b: WorldBuilder, pid: string, c: CourseSpec): void {
 
 type MeasurementInput = Omit<Prisma.MeasurementCreateManyInput, 'id' | 'patientProfileId'>;
 
-function addMeasurement(b: WorldBuilder, pid: string, m: MeasurementInput): void {
+export function addMeasurement(b: WorldBuilder, pid: string, m: MeasurementInput): void {
   b.world.measurements.push({ id: b.rng.uuid(), timeKnown: true, source: 'USER', ...m, patientProfileId: pid });
 }
 
@@ -535,7 +535,7 @@ function rng(b: WorldBuilder): string {
   return b.rng.uuid();
 }
 
-function addCondition(
+export function addCondition(
   b: WorldBuilder,
   pid: string,
   c: { name: string; status: 'CURRENT' | 'PAST' | 'NOT_SURE'; certainty: 'CONFIRMED' | 'SUSPECTED'; sinceYear?: number; sinceMonth?: number; untilYear?: number; untilMonth?: number; notes?: string; isPrivate?: boolean },

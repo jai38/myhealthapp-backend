@@ -16,7 +16,7 @@ export const SEED_PROVIDER_NAME = 'seed-synthetic';
 export type MedicationStatus = 'INACTIVE' | 'ACTIVE' | 'PAUSED' | 'COMPLETED' | 'DISCONTINUED';
 type SeedDose = 'TAKEN' | 'TAKEN_LATE' | 'SKIPPED' | 'MISSED' | 'PENDING';
 
-export type Adherence = 'perfect' | 'good' | 'patchy' | 'poor' | 'never-records';
+export type Adherence = 'perfect' | 'good' | 'patchy' | 'poor' | 'never-records' | 'recorded-some';
 export type Pipeline = 'CONFIRMED' | 'READY_FOR_REVIEW' | 'EXTRACTING' | 'EXTRACTING_STUCK' | 'UPLOADED' | 'FAILED' | 'CANCELLED';
 
 export interface DocFile {
@@ -65,6 +65,11 @@ export interface World {
   /** Plan v2 Phase 10 T5: account states (see account-states.ts). */
   accountPauses: Prisma.AccountPauseCreateManyInput[];
   dataExports: Prisma.DataExportCreateManyInput[];
+  /** Plan v2 Phase 12: family access (see family.ts). Grants are consent-backed; events are the add-only receipts. */
+  grants: Prisma.ProfileGrantCreateManyInput[];
+  grantEvents: Prisma.ProfileGrantEventCreateManyInput[];
+  profileInvites: Prisma.ProfileInviteCreateManyInput[];
+  emergencyContacts: Prisma.EmergencyContactCreateManyInput[];
   files: Map<string, DocFile>;
   personas: PersonaSummary[];
   future: Record<string, FutureData>;
@@ -181,6 +186,9 @@ const DOSE_MIX: Record<Adherence, ReadonlyArray<readonly [SeedDose, number]>> = 
   poor: [['TAKEN', 20], ['TAKEN_LATE', 5], ['SKIPPED', 10], ['MISSED', 15], ['PENDING', 50]],
   // Rule 15: an unrecorded past dose has no entry (it shows as Not confirmed). It is never presumed Taken or Missed.
   'never-records': [['PENDING', 100]],
+  // Phase 12 family people: some doses recorded as taken by an explicit entry, the rest unrecorded (Not confirmed).
+  // No skipped or missed entries are invented (rules 14 and 15).
+  'recorded-some': [['TAKEN', 58], ['TAKEN_LATE', 6], ['PENDING', 36]],
 };
 
 export class WorldBuilder {
@@ -189,7 +197,7 @@ export class WorldBuilder {
     items: [], timeline: [], courses: [], schedules: [], intakes: [], audits: [], files: new Map(), personas: [], future: {},
     healthRecords: [], healthRecordPages: [], readings: [], readingItems: [], readingFields: [], courseEvents: [], conditions: [],
     conditionRecordLinks: [], measurements: [], allergies: [], allergyReactions: [], healthProfiles: [], emergencyCardSettings: [],
-    accountPauses: [], dataExports: [],
+    accountPauses: [], dataExports: [], grants: [], grantEvents: [], profileInvites: [], emergencyContacts: [],
   };
 
   constructor(readonly rng: Rng, readonly opts: SeedOptions) {}
@@ -236,6 +244,42 @@ export class WorldBuilder {
     this.world.personas.push({ email, persona: spec.persona, covers: spec.covers });
     return new Patient(this, { userId, profileId, email, tz, adherence: spec.adherence ?? 'good', createdAt: spec.createdAt, hasProfile: !spec.noProfile });
   }
+
+  /**
+   * A DEPENDENT profile: a child with no login (the database requires a date of birth for one). `info.userId` of the
+   * returned Patient is the guardian, who confirms its records; the profile row itself has no user.
+   */
+  addDependent(spec: DependentSpec): Patient {
+    const profileId = this.rng.uuid();
+    this.world.profiles.push({
+      id: profileId,
+      userId: null,
+      kind: 'DEPENDENT',
+      createdByUserId: spec.guardianUserId,
+      fullName: spec.fullName,
+      dateOfBirth: spec.dob,
+      gender: spec.gender,
+      profileCompletedAt: spec.createdAt,
+      createdAt: spec.createdAt,
+      updatedAt: spec.createdAt,
+    });
+    this.world.personas.push({ email: `${spec.slug}@${SEED_EMAIL_DOMAIN}`, persona: spec.persona, covers: spec.covers });
+    return new Patient(this, { userId: spec.guardianUserId, profileId, email: `${spec.slug}@${SEED_EMAIL_DOMAIN}`, tz: spec.timezone ?? 'Asia/Kolkata', adherence: spec.adherence ?? 'recorded-some', createdAt: spec.createdAt, hasProfile: true });
+  }
+}
+
+export interface DependentSpec {
+  slug: string;
+  persona: string;
+  covers: string[];
+  fullName: string;
+  dob: Date;
+  gender: string;
+  createdAt: Date;
+  /** The guardian account that made the profile (and confirms its records). */
+  guardianUserId: string;
+  adherence?: Adherence;
+  timezone?: string;
 }
 
 interface PatientInit {
