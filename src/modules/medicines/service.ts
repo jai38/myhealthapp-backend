@@ -175,7 +175,7 @@ export interface DoseView {
   status: DoseStatus;
   dueFrom: string;
   dueUntil: string;
-  entry: { id: string; status: string; actualAt: string | null; skipReason: string | null } | null;
+  entry: { id: string; status: string; actualAt: string | null; skipReason: string | null; recordedByUserId: string | null } | null;
 }
 
 export class MedicineService {
@@ -1312,6 +1312,8 @@ function intakeView(e: IntakeEntry) {
     approxLabel: e.approxLabel,
     rangeFrom: isoDay(e.rangeFrom),
     rangeTo: isoDay(e.rangeTo),
+    // Resolved to a name (recordedBy) by the response step, only for people who may see it.
+    recordedByUserId: e.recordedByUserId,
   };
 }
 
@@ -1334,6 +1336,6 @@ function buildDose(course: Course, slot: Slot, next: Slot | undefined, entry: In
     status: doseStatus(slot, next, facts, now),
     dueFrom: slot.at.toISOString(),
     dueUntil: until.toISOString(),
-    entry: facts ? { id: facts.id, status: facts.status, actualAt: iso(facts.actualAt), skipReason: facts.skipReason } : null,
+    entry: facts ? { id: facts.id, status: facts.status, actualAt: iso(facts.actualAt), skipReason: facts.skipReason, recordedByUserId: entry?.recordedByUserId ?? null } : null,
   };
 }

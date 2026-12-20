@@ -1,3 +1,4 @@
+import { originalPurposeGuard } from '../access/acting-profile.js';
 import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { TimelineService } from './timeline-service.js';
@@ -106,6 +107,7 @@ export const createTimelineRouter = (timelineService: TimelineService): Router =
    */
   router.get(
     '/:id/document-url',
+    originalPurposeGuard,
     async (req: Request, res: Response, next: NextFunction): Promise<void> => {
       try {
         const patientProfileId = req.authContext?.patientProfileId;

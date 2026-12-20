@@ -304,6 +304,8 @@ export class ReviewService {
 
   private async finish(tx: Tx, userId: string, recordId: string, kind: RecordAuditKind, auditId: string): Promise<ReadingRow> {
     await recordAudit(tx, { userId, kind, resourceId: auditId });
+    // Who checked it: the person who last confirmed or edited an item (their own name is shown only to people with access).
+    if (kind === 'ITEM_CONFIRMED' || kind === 'GROUP_CONFIRMED') await tx.healthRecord.updateMany({ where: { id: recordId }, data: { checkedByUserId: userId } });
     await syncRecord(tx, recordId);
     return (await this.current(tx, recordId))!;
   }
@@ -646,7 +648,7 @@ export class ReviewService {
 
       const claimed = await tx.healthRecord.updateMany({
         where: { id: recordId, savedAt: null },
-        data: { savedAt: new Date(), previousVersionId, nameAcceptedAt: input.nameDecision === 'mine' ? new Date() : null },
+        data: { savedAt: new Date(), previousVersionId, nameAcceptedAt: input.nameDecision === 'mine' ? new Date() : null, checkedByUserId: userId },
       });
       if (claimed.count === 1) await recordAudit(tx, { userId, kind: 'SAVED', resourceId: recordId });
       return done();

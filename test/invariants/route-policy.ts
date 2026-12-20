@@ -95,6 +95,13 @@ export const ROUTE_POLICY: Record<string, Policy> = {
   [`DELETE ${API}/family/children/:profileId/handover`]: { kind: 'self', params: { profileId: 'patientProfileId' } },
   [`POST ${API}/family/children/:profileId/handover/object`]: { kind: 'self', params: { profileId: 'patientProfileId' } },
   [`GET ${API}/family/deletion-warning`]: { kind: 'self' },
+  // Phase 12 (B3)
+  [`POST ${API}/family/requests/:requestId/resend`]: { kind: 'self', params: { requestId: 'patientProfileId' } },
+  [`GET ${API}/family/blocked`]: { kind: 'self' },
+  [`DELETE ${API}/family/blocked/:blockId`]: { kind: 'self', params: { blockId: 'patientProfileId' } },
+  [`POST ${API}/family/access/:grantId/full-access/decline`]: { kind: 'self', params: { grantId: 'patientProfileId' } },
+  [`POST ${API}/family/grants/:grantId/full-access-request`]: { kind: 'self', params: { grantId: 'patientProfileId' } },
+  [`GET ${API}/family/children/:profileId/consent-receipt`]: { kind: 'self', params: { profileId: 'patientProfileId' } },
   [`POST ${API}/auth/claim`]: { kind: 'self', body: () => ({ dateOfBirth: '2000-01-01' }) },
   [`PUT ${API}/auth/devices/current/lock-screen-names`]: { kind: 'self', body: () => ({ enabled: false }) },
   // Phone sessions only; any other token gets 404. Cross-user cases are in test/phone-auth.test.ts.
@@ -267,6 +274,7 @@ export const ROUTE_POLICY: Record<string, Policy> = {
   [`GET ${API}/patient/emergency-card/`]: { kind: 'collection' },
   [`PUT ${API}/patient/emergency-card/settings`]: { kind: 'owned', body: (r) => ({ hiddenCourseIds: [r.courseId], hiddenConditionIds: [r.conditionId] }) },
   [`POST ${API}/patient/emergency-card/reviewed`]: { kind: 'self' },
+  [`POST ${API}/patient/emergency-card/share`]: { kind: 'self' },
   [`POST ${API}/conditions/:id/merges/:mergeId/undo`]: { kind: 'owned', params: { id: 'conditionId', mergeId: 'readItemId' }, body: () => ({}) },
 
 };

@@ -106,7 +106,7 @@ describe('Phase 12 B2: adult consent', () => {
     expect(g).toMatchObject({ status: 'PENDING', granteeUserId: asha.userId, patientProfileId: nina.pid });
   });
 
-  it('decline needs no code and ends the request; the requester is told', async () => {
+  it('decline needs no code and ends the request; the requester is not told (v1.3)', async () => {
     const w = buildFamilyWorld();
     const { mom, asha } = await trio(w);
     await w.api('post', `${API}/family/requests`, asha, { phone: mom.phone, accessLevel: 'FULL' });
@@ -117,7 +117,7 @@ describe('Phase 12 B2: adult consent', () => {
     expect(await events(grantId)).toEqual(['REQUESTED', 'DECLINED']);
     expect((await todayAs(w, asha, mom.pid)).status).toBe(404);
     const feed = await w.api('get', `${API}/notifications`, asha, undefined, asha.pid);
-    expect(JSON.stringify(feed.body.data)).toContain('Mom Test declined your request');
+    expect(JSON.stringify(feed.body.data)).not.toContain('declined');
     // Closed: a second answer is refused.
     expect((await w.api('post', `${API}/family/requests/${grantId}/decline`, mom)).status).toBe(409);
   });

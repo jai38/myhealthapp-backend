@@ -1,3 +1,4 @@
+import { originalPurposeGuard } from '../access/acting-profile.js';
 import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { fieldErrors } from '../../middleware/validation.js';
@@ -121,7 +122,7 @@ export function createRecordRouter(service: RecordService, review: ReviewService
     }
   });
 
-  router.get('/:id/pages/:pageId/signed-url', async (req: Request, res: Response, next: NextFunction) => {
+  router.get('/:id/pages/:pageId/signed-url', originalPurposeGuard, async (req: Request, res: Response, next: NextFunction) => {
     try {
       const r = await service.pageSignedUrl(who(req).pid, String(req.params.id), String(req.params.pageId));
       if (!r.ok) return fail(res, r);

@@ -349,6 +349,7 @@ model PatientProfile {
   user                User?                 @relation(fields: [userId], references: [id], onDelete: Cascade)
   access              PatientAccess[]
   grants              ProfileGrant[]
+  blockedNumbers      ProfileBlockedNumber[]
   grantEvents         ProfileGrantEvent[]
   profileInvites      ProfileInvite[]
   profileClaims       ProfileClaim[]
@@ -1030,6 +1031,9 @@ model HealthRecord {
   deletedReason      String?   @map("deleted_reason")
   /// Phase 8 D13: the optional "finish checking" reminder, set by hand. Off (null) by default.
   checkReminderAt    DateTime? @map("check_reminder_at")
+  /// Phase 12 (B3): who added it and who checked it (plain user ids; null for older rows).
+  createdByUserId    String?   @map("created_by_user_id") @db.Uuid
+  checkedByUserId    String?   @map("checked_by_user_id") @db.Uuid
 
   patientProfile  PatientProfile       @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
   previousVersion HealthRecord?        @relation("RecordVersions", fields: [previousVersionId], references: [id], onDelete: SetNull)
@@ -1487,6 +1491,9 @@ model Measurement {
   sourceItemId     String?   @map("source_item_id") @db.Uuid
   /// The doctor's name from the checked details card at the time of Add; never a guess.
   recordedBy       String?   @map("recorded_by")
+  /// Phase 12 (B3): who added it and who checked it (plain user ids; null for older rows).
+  createdByUserId  String?   @map("created_by_user_id") @db.Uuid
+  checkedByUserId  String?   @map("checked_by_user_id") @db.Uuid
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @updatedAt @map("updated_at")
   deletedAt        DateTime? @map("deleted_at")
@@ -1631,6 +1638,15 @@ model ProfileGrant {
   revokedAt            DateTime?           @map("revoked_at")
   createdAt            DateTime            @default(now()) @map("created_at")
   updatedAt            DateTime            @default(now()) @updatedAt @map("updated_at")
+  /// Per-link alert switches (B3). alertLevel is kept in step with them.
+  alertMedicineReminders   Boolean         @default(true) @map("alert_medicine_reminders")
+  alertDosesNotConfirmed   Boolean         @default(true) @map("alert_doses_not_confirmed")
+  alertRecordsToCheck      Boolean         @default(false) @map("alert_records_to_check")
+  alertEmergencyCardReview Boolean         @default(false) @map("alert_emergency_card_review")
+  /// The owner's own label for the manager: CHILD | PARTNER | SIBLING | OTHER. Owner side only; never returned to the manager.
+  ownerRelationship        String?         @map("owner_relationship")
+  fullAccessRequestedAt    DateTime?       @map("full_access_requested_at")
+  declarationAt            DateTime?       @map("declaration_at")
 
   patientProfile PatientProfile      @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
   grantee        User                @relation(fields: [granteeUserId], references: [id], onDelete: Cascade)
@@ -1676,6 +1692,7 @@ model ProfileInvite {
   expiresAt        DateTime            @map("expires_at")
   createdAt        DateTime            @default(now()) @map("created_at")
   updatedAt        DateTime            @default(now()) @updatedAt @map("updated_at")
+  lastSentAt       DateTime            @default(now()) @map("last_sent_at")
 
   inviter        User            @relation(fields: [inviterUserId], references: [id], onDelete: Cascade)
   patientProfile PatientProfile? @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
@@ -1704,10 +1721,26 @@ model ProfileClaim {
   claimableAfter    DateTime?          @map("claimable_after")
   /// Who ended it, when it was cancelled by a guardian (no foreign key: a plain id for the record).
   cancelledByUserId String?            @map("cancelled_by_user_id") @db.Uuid
+  /// Why it ended: REPLACED | CANCELLED | OBJECTED | WRONG_TRIES | ACCOUNT_EXISTS.
+  endReason         String?            @map("end_reason")
 
   patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
 
   @@map("profile_claims")
+}
+
+/// Phase 12 (B3): numbers an owner blocked on Decline. Requests from them are dropped silently.
+model ProfileBlockedNumber {
+  id               String   @id @default(uuid()) @db.Uuid
+  patientProfileId String   @map("patient_profile_id") @db.Uuid
+  phoneHmac        String   @map("phone_hmac")
+  phoneMasked      String   @map("phone_masked")
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+
+  @@unique([patientProfileId, phoneHmac])
+  @@map("profile_blocked_numbers")
 }
 
 /// Phase 12: a viewer's own read and dismissed marks on a bell item of a profile they manage, so a manager's tap never

@@ -51,7 +51,7 @@ export class FamilyAlerts {
     // A deactivated or waiting-for-deletion owner has no access for anyone (the guard says the same).
     if (profile.user && profile.user.accountState !== 'ACTIVE') return [];
     const grants = await this.prisma.profileGrant.findMany({
-      where: { patientProfileId, status: 'ACTIVE', alertLevel: { in: ['ALL', 'CRITICAL_ONLY'] } },
+      where: { patientProfileId, status: 'ACTIVE', alertDosesNotConfirmed: true },
       select: { granteeUserId: true },
     });
     const userIds = [...new Set([...(profile.userId ? [profile.userId] : []), ...grants.map((g) => g.granteeUserId)])];
@@ -61,6 +61,52 @@ export class FamilyAlerts {
       select: { token: true, userId: true, deviceId: true, device: { select: { lockScreenNames: true } } },
     });
     return tokens.map((t) => ({ userId: t.userId, deviceId: t.deviceId, token: t.token, lockScreenNames: t.device.lockScreenNames }));
+  }
+
+  /** A generic push to the profile's owner (never a name or a medicine): "Update about your profile". Best effort. */
+  async pushOwner(patientProfileId: string): Promise<void> {
+    if (!this.push.enabled) return;
+    const profile = await this.prisma.patientProfile.findUnique({ where: { id: patientProfileId }, select: { userId: true } });
+    if (!profile?.userId) return;
+    const tokens = await this.prisma.devicePushToken.findMany({
+      where: { userId: profile.userId, device: { revokedAt: null, user: { accountState: 'ACTIVE' } } },
+      select: { token: true },
+    });
+    if (tokens.length === 0) return;
+    const outcome = await this.push.send(
+      tokens.map((t) => ({ to: t.token, title: 'Ayoreni', body: 'Update about your profile', data: { type: 'family_update', patientProfileId }, channelId: 'family_alerts' })),
+    );
+    if (outcome.invalidTokens.length > 0) await this.prisma.devicePushToken.deleteMany({ where: { token: { in: outcome.invalidTokens } } });
+  }
+
+  /**
+   * A manager did something the owner should hear about: changed a medicine schedule, or shared the Emergency card. The
+   * owner gets a bell item with the manager's plain name (never a medicine) and a generic push; the action goes into the
+   * owner's Activity as an id and an action code. Nothing is written when the actor is the owner, or the profile has no
+   * owner (a child: the guardians act for them). Repeats within ten minutes make one item.
+   */
+  async managerAction(patientProfileId: string, actorUserId: string, kind: 'schedule_changed' | 'emergency_shared', extra: { courseId?: string } = {}): Promise<void> {
+    const profile = await this.prisma.patientProfile.findUnique({ where: { id: patientProfileId }, select: { userId: true } });
+    if (!profile || profile.userId === actorUserId) return;
+    const actor = await this.prisma.patientProfile.findUnique({ where: { userId: actorUserId }, select: { fullName: true } });
+    const name = patientNameOrNull(actor?.fullName) ?? '';
+    const bucket = Math.floor(this.clock().getTime() / 600_000);
+    const action = kind === 'schedule_changed' ? 'FAMILY_MANAGER_CHANGED_SCHEDULE' : 'FAMILY_MANAGER_SHARED_EMERGENCY_CARD';
+    const fresh = await runTransaction(this.prisma, async (tx) => {
+      await tx.auditEvent.create({ data: { userId: actorUserId, action, resourceType: kind === 'schedule_changed' ? 'COURSE' : 'EMERGENCY_CARD', resourceId: extra.courseId ?? patientProfileId, patientProfileId } });
+      if (!profile.userId) return false;
+      const dedupeKey = `${kind}:${actorUserId}:${extra.courseId ?? ''}:${bucket}`;
+      if ((await tx.notification.count({ where: { patientProfileId, dedupeKey } })) > 0) return false;
+      await createItem(tx, {
+        patientProfileId,
+        type: kind === 'schedule_changed' ? 'family_schedule_changed' : 'family_emergency_shared',
+        dedupeKey,
+        courseId: extra.courseId ?? null,
+        params: { name },
+      });
+      return true;
+    });
+    if (fresh) await this.pushOwner(patientProfileId);
   }
 
   /** The follow-up for one dose. Once per dose: the bell item's dedupe key stops a second one. Returns whether it was new. */
@@ -96,7 +142,7 @@ export class FamilyAlerts {
    */
   async sweep(medicines: MedicineService): Promise<number> {
     const now = this.clock();
-    const rows = await this.prisma.profileGrant.findMany({ where: { status: 'ACTIVE', alertLevel: { in: ['ALL', 'CRITICAL_ONLY'] } }, select: { patientProfileId: true }, distinct: ['patientProfileId'] });
+    const rows = await this.prisma.profileGrant.findMany({ where: { status: 'ACTIVE', alertDosesNotConfirmed: true }, select: { patientProfileId: true }, distinct: ['patientProfileId'] });
     let made = 0;
     for (const { patientProfileId } of rows) {
       const today = await runAsPatient(patientProfileId, () => medicines.today(patientProfileId));

@@ -134,8 +134,9 @@ describe('H1: the handover cannot be taken over by the other guardian', () => {
     const b = await w.signIn(nextPhone(), { name: 'Dev Test' });
     const { pid } = await adultChild([a, b]);
     await w.api('post', `${API}/family/children/${pid}/handover`, a, { phone: nextPhone() });
-    // Even the starter must cancel first.
-    expect((await w.api('post', `${API}/family/children/${pid}/handover`, a, { phone: nextPhone() })).body.error.code).toBe('HANDOVER_PENDING');
+    // The starter can start again (the new code replaces the old one: see family-design-needs.test.ts).
+    expect((await w.api('post', `${API}/family/children/${pid}/handover`, a, { phone: nextPhone() })).status).toBe(202);
+    expect(await sys(() => db().profileClaim.count({ where: { patientProfileId: pid, status: 'PENDING' } }))).toBe(1);
     expect((await w.api('delete', `${API}/family/children/${pid}/handover`, a)).status).toBe(200);
     expect(await bell(w, b)).toContain('Asha Test cancelled Riya Test');
     expect((await w.api('post', `${API}/family/children/${pid}/handover`, a, { phone: nextPhone() })).status).toBe(202);
@@ -190,7 +191,7 @@ describe('M1: a guardian invite does not reveal whether a number is registered',
     await w.api('post', `${API}/family/children/${pid}/guardians`, g, { phone: reg.phone });
     const gid = (await w.api('get', `${API}/family/requests/incoming`, reg)).body.data[0].grantId;
     const { requestId, code } = await w.codeFor(reg, gid);
-    expect((await w.api('post', `${API}/family/requests/${gid}/consent`, reg, { requestId, code, noticeVersion: NOTICE })).status).toBe(200);
+    expect((await w.api('post', `${API}/family/requests/${gid}/consent`, reg, { requestId, code, noticeVersion: NOTICE, guardianDeclaration: true })).status).toBe(200);
     const after = await w.api('get', `${API}/family/access?profileId=${pid}`, g);
     expect(after.body.data.entries.map((e: any) => [e.name, e.status])).toEqual([['Asha Test', 'ACTIVE'], ['Ravi Test', 'ACTIVE']]);
   });
