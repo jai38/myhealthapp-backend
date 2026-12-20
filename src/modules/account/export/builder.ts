@@ -121,6 +121,7 @@ export function jsonFiles(d: ExportData): Record<string, unknown> {
     'measurements.json': { measurements: d.measurements, labTestLinks: d.labTestLinks },
     'conditions.json': { conditions: d.conditions, links: d.conditionLinks, history: d.conditionHistory, merges: d.conditionMerges },
     'notifications.json': d.notifications,
+    'access.json': d.access,
     'account-pauses.json': d.accountPauses,
   };
 }

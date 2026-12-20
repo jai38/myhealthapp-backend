@@ -43,16 +43,37 @@ export async function purgeAccount(deps: PurgeDeps, userId: string): Promise<Pur
     if (claimed.count !== 1) return { purged: false as const, reason: 'NOT_DUE' as const };
 
     // Phase 12: a child the purged account is the ONLY active guardian of goes with it (files first, then rows). With a
-    // second guardian the child stays. Decided now, so the files and the rows agree.
-    const soleOf = await deps.prisma.profileGrant.findMany({
-      where: { granteeUserId: userId, role: 'GUARDIAN', status: 'ACTIVE', patientProfile: { kind: 'DEPENDENT', userId: null } },
-      select: { patientProfileId: true },
+    // second guardian the child stays. The decision is made inside one transaction that locks each child row (the same
+    // lock the guardian flows take), so a guardian stopping or consenting at the same moment can't slip past it. For a
+    // child that goes, the purged account's grant and anything waiting are closed in that transaction, so nobody can
+    // become its guardian before the files and rows are deleted. A retry finds the same children (the closed grant
+    // carries the end reason `ACCOUNT_DELETION`).
+    const dependents = await runTransaction(deps.prisma, async (tx) => {
+      const mine = await tx.profileGrant.findMany({
+        where: {
+          granteeUserId: userId,
+          role: 'GUARDIAN',
+          OR: [{ status: 'ACTIVE' }, { status: 'REVOKED', endReason: 'ACCOUNT_DELETION' }],
+          patientProfile: { kind: 'DEPENDENT', userId: null },
+        },
+        select: { id: true, status: true, patientProfileId: true },
+        orderBy: { patientProfileId: 'asc' },
+      });
+      const sole: string[] = [];
+      for (const g of mine) {
+        await tx.$queryRaw`SELECT id FROM patient_profiles WHERE id = ${g.patientProfileId}::uuid FOR UPDATE`;
+        const others = await tx.profileGrant.count({ where: { patientProfileId: g.patientProfileId, role: 'GUARDIAN', status: 'ACTIVE', granteeUserId: { not: userId } } });
+        if (others > 0) continue;
+        sole.push(g.patientProfileId);
+        if (g.status === 'ACTIVE') {
+          await tx.profileGrant.updateMany({ where: { id: g.id, status: 'ACTIVE' }, data: { status: 'REVOKED', endReason: 'ACCOUNT_DELETION', revokedAt: now, revokedByUserId: userId } });
+        }
+        await tx.profileGrant.updateMany({ where: { patientProfileId: g.patientProfileId, status: { in: ['PENDING', 'PENDING_OWNER_DECISION'] } }, data: { status: 'REVOKED', endReason: 'ACCOUNT_DELETION', revokedAt: now } });
+        await tx.profileInvite.updateMany({ where: { patientProfileId: g.patientProfileId, status: 'PENDING' }, data: { status: 'CANCELLED' } });
+        await tx.profileClaim.updateMany({ where: { patientProfileId: g.patientProfileId, status: 'PENDING' }, data: { status: 'CANCELLED' } });
+      }
+      return sole;
     });
-    const dependents: string[] = [];
-    for (const { patientProfileId: childId } of soleOf) {
-      const others = await deps.prisma.profileGrant.count({ where: { patientProfileId: childId, role: 'GUARDIAN', status: 'ACTIVE', granteeUserId: { not: userId } } });
-      if (others === 0) dependents.push(childId);
-    }
 
     // Files first. If this fails nothing else is deleted and the job tries again on its next run.
     for (const childId of dependents) await deps.purgeStorage(childId);

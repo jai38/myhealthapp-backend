@@ -110,6 +110,9 @@ const ROUTES_WITH_PARAMS = [
   'POST /api/v1/family/children/:profileId/guardians',
   'PUT /api/v1/family/children/:profileId/ai-reading',
   'POST /api/v1/family/children/:profileId/handover',
+  'GET /api/v1/family/children/:profileId/handover',
+  'DELETE /api/v1/family/children/:profileId/handover',
+  'POST /api/v1/family/children/:profileId/handover/object',
 ].sort();
 
 /** Walks the Express 4 router tree and returns every `METHOD /full/path` that has a `:param`. */

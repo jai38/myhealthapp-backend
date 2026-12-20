@@ -69,6 +69,8 @@ export interface ExportData {
   conditionHistory: unknown[];
   conditionMerges: unknown[];
   notifications: unknown[];
+  /** Who can manage this profile: names, roles, levels, dates and the dated consent events. No health data. */
+  access: { managers: Array<Record<string, unknown>>; events: Array<Record<string, unknown>> };
   accountPauses: unknown[];
   files: ExportFile[];
 }
@@ -124,6 +126,34 @@ export async function collectExport(prisma: PrismaClient, input: { userId: strin
     const consents = await prisma.consentRecord.findMany({ where: { userId }, orderBy: { acceptedAt: 'asc' }, select: { kind: true, version: true, action: true, acceptedAt: true } });
     const devices = await prisma.device.findMany({ where: { userId }, orderBy: { createdAt: 'asc' }, select: { name: true, platform: true, model: true, createdAt: true, lastSeenAt: true, revokedAt: true } });
     return { user, consents, devices };
+  });
+
+  // Who can manage this profile (grants on it, with the managers' names and the dated consent events). Read as system,
+  // because a grantee's name is on their own profile. Names, roles, levels and dates only: no health data, no numbers.
+  const access = await runAsSystem(async () => {
+    const grants = await prisma.profileGrant.findMany({ where: { patientProfileId: pid }, orderBy: { createdAt: 'asc' } });
+    const names = new Map<string, string | null>();
+    for (const g of grants) {
+      if (!names.has(g.granteeUserId)) names.set(g.granteeUserId, (await prisma.patientProfile.findUnique({ where: { userId: g.granteeUserId }, select: { fullName: true } }))?.fullName ?? null);
+    }
+    const events = await prisma.profileGrantEvent.findMany({ where: { patientProfileId: pid }, orderBy: { createdAt: 'asc' } });
+    return {
+      managers: grants.map((g) => ({
+        grantId: g.id,
+        name: names.get(g.granteeUserId) ?? null,
+        role: g.role,
+        accessLevel: g.accessLevel,
+        alertLevel: g.alertLevel,
+        status: g.status,
+        endReason: g.endReason,
+        requestedAt: iso(g.requestedAt),
+        consentedAt: iso(g.consentedAt),
+        consentMethod: g.consentMethod,
+        consentNoticeVersion: g.consentNoticeVersion,
+        revokedAt: iso(g.revokedAt),
+      })),
+      events: events.map((e) => ({ grantId: e.grantId, event: e.event, accessLevel: e.accessLevel, noticeVersion: e.noticeVersion, at: iso(e.createdAt) })),
+    };
   });
 
   return runAsPatient(pid, async () => {
@@ -258,6 +288,7 @@ export async function collectExport(prisma: PrismaClient, input: { userId: strin
       conditionHistory: fromKept(conditionHistory, 'recordId'),
       conditionMerges: conditionMerges.map(strip),
       notifications: notifications.filter((n) => keepRecord(n.recordId)),
+      access,
       accountPauses: pauses,
       files,
     };

@@ -251,27 +251,40 @@ describe('Phase 12 B2: turning 18', () => {
     const h = await w.api('post', `${API}/family/children/${pid}/handover`, g1, { phone: riyaPhone });
     expect(h.status).toBe(202);
     expect(h.body.data.shareText).toContain('Asha Test');
+    const hcode: string = h.body.data.handoverCode;
+    expect(hcode).toMatch(/^[2-9A-Z]{8}$/);
+    // The code is never stored; with a second guardian the claim waits 24 hours.
+    expect(JSON.stringify(await sys(() => db().profileClaim.findMany()))).not.toContain(hcode);
     expect((await w.api('get', `${API}/family/managed`, g1)).body.data.profiles[0].dependent.canHandOver).toBe(true);
 
     const session = await signInAs(w, riyaPhone);
     expect(session.status).toBe('SIGNED_IN');
     expect(session.claimAvailable).toBe(true);
     const riya = { token: session.accessToken, deviceId: session.deviceId } as any;
-    // Wrong date of birth: three tries, then it is cancelled and the guardians are told.
-    const w1 = await w.api('post', `${API}/auth/claim`, riya, { dateOfBirth: '2008-06-02' });
+    // The cooling-off: nothing completes yet, and the wait costs no tries.
+    const early = await w.api('post', `${API}/auth/claim`, riya, { dateOfBirth: '2008-06-01', handoverCode: hcode });
+    expect(early.status).toBe(409);
+    expect(early.body.error.code).toBe('HANDOVER_COOLING_OFF');
+    w.advance(24 * 3600 + 5);
+    // No code is not a try; a wrong code and a wrong date give the same answer. Three tries, then it is cancelled and the guardians are told.
+    const none = await w.api('post', `${API}/auth/claim`, riya, { dateOfBirth: '2008-06-01' });
+    expect(none.status).toBe(400);
+    expect(none.body.error.code).toBe('HANDOVER_CODE_REQUIRED');
+    const w1 = await w.api('post', `${API}/auth/claim`, riya, { dateOfBirth: '2008-06-02', handoverCode: hcode });
     expect(w1.status).toBe(400);
     expect(w1.body.error.details.attemptsLeft).toBe(2);
-    await w.api('post', `${API}/auth/claim`, riya, { dateOfBirth: '2008-06-02' });
-    const w3 = await w.api('post', `${API}/auth/claim`, riya, { dateOfBirth: '2008-06-02' });
+    expect((await w.api('post', `${API}/auth/claim`, riya, { dateOfBirth: '2008-06-01', handoverCode: 'AAAAAAAA' })).body.error.code).toBe('WRONG_DATE_OF_BIRTH');
+    const w3 = await w.api('post', `${API}/auth/claim`, riya, { dateOfBirth: '2008-06-02', handoverCode: hcode });
     expect(w3.status).toBe(409);
     expect(w3.body.error.code).toBe('CLAIM_CANCELLED');
-    expect((await w.api('post', `${API}/auth/claim`, riya, { dateOfBirth: '2008-06-01' })).status).toBe(404);
+    expect((await w.api('post', `${API}/auth/claim`, riya, { dateOfBirth: '2008-06-01', handoverCode: hcode })).status).toBe(404);
     expect(JSON.stringify((await w.api('get', `${API}/notifications`, g1, undefined, g1.pid)).body.data)).toContain("Riya Test's handover was cancelled");
 
     // A new handover, and the right date.
     w.advance(61);
-    await w.api('post', `${API}/family/children/${pid}/handover`, g1, { phone: riyaPhone });
-    const ok = await w.api('post', `${API}/auth/claim`, riya, { dateOfBirth: '2008-06-01' });
+    const h2 = await w.api('post', `${API}/family/children/${pid}/handover`, g1, { phone: riyaPhone });
+    w.advance(24 * 3600 + 5);
+    const ok = await w.api('post', `${API}/auth/claim`, riya, { dateOfBirth: '2008-06-01', handoverCode: h2.body.data.handoverCode.toLowerCase().replace(/^(....)/, '$1-') });
     expect(ok.status).toBe(200);
     expect(ok.body.data).toMatchObject({ profileId: pid, name: 'Riya Test' });
     const profile = await sys(() => db().patientProfile.findUniqueOrThrow({ where: { id: pid } }));
@@ -311,10 +324,10 @@ describe('Phase 12 B2: turning 18', () => {
     const g = await guardian(w);
     const { pid } = await adultChild(w, g);
     const existing = await w.signIn(nextPhone(), { name: 'Riya Own Test' });
-    await w.api('post', `${API}/family/children/${pid}/handover`, g, { phone: existing.phone });
+    const hc1 = (await w.api('post', `${API}/family/children/${pid}/handover`, g, { phone: existing.phone })).body.data.handoverCode;
     const sign = await signInAs(w, existing.phone);
     expect(sign.claimAvailable).toBe(true);
-    const r = await w.api('post', `${API}/auth/claim`, { token: sign.accessToken }, { dateOfBirth: '2008-06-01' });
+    const r = await w.api('post', `${API}/auth/claim`, { token: sign.accessToken }, { dateOfBirth: '2008-06-01', handoverCode: hc1 });
     expect(r.status).toBe(409);
     expect(r.body.error.code).toBe('CLAIM_ACCOUNT_EXISTS');
     expect((await sys(() => db().patientProfile.findUniqueOrThrow({ where: { id: pid } }))).userId).toBeNull();
@@ -326,9 +339,9 @@ describe('Phase 12 B2: turning 18', () => {
     const hs = await w.signIn(holder, { complete: false, name: 'Holder Test' });
     await sys(() => db().allergy.create({ data: { patientProfileId: hs.pid, allergenAsTyped: 'Testallergen' } as any }));
     const p2 = await adultChild(w, g, '2007-01-01');
-    await w.api('post', `${API}/family/children/${p2.pid}/handover`, g, { phone: holder });
+    const hc2 = (await w.api('post', `${API}/family/children/${p2.pid}/handover`, g, { phone: holder })).body.data.handoverCode;
     const s2 = await signInAs(w, holder);
-    const r2 = await w.api('post', `${API}/auth/claim`, { token: s2.accessToken }, { dateOfBirth: '2007-01-01' });
+    const r2 = await w.api('post', `${API}/auth/claim`, { token: s2.accessToken }, { dateOfBirth: '2007-01-01', handoverCode: hc2 });
     expect(r2.status).toBe(409);
   });
 

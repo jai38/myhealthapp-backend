@@ -73,7 +73,7 @@ export function createNotificationRouter(service: NotificationService, medicines
   router.post('/:id/this-was-me', handle(async (req, res) => {
     if (!noBody(req, res)) return;
     const { userId, pid } = who(req);
-    res.status(200).json({ data: await service.thisWasMe(userId, pid, String(req.params.id)) });
+    res.status(200).json({ data: await service.thisWasMe(userId, pid, String(req.params.id), viewerOf(req)) });
   }));
 
   router.post('/:id/finish-course', handle(async (req, res) => {
