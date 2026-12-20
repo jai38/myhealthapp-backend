@@ -53,6 +53,12 @@ export const handoverStartDay = (birthday18: string): string => new Date(Date.pa
 const maskNumber = (e164: string): string => `${e164.slice(0, 3)} •••••${e164.slice(-4)}`;
 
 export const OWNER_RELATIONSHIPS = ['CHILD', 'PARTNER', 'SIBLING', 'OTHER'] as const;
+/** How the requester is related to the person they look after (requester side only; never shown to the owner). */
+export const REQUESTER_RELATIONSHIPS = ['PARENT', 'PARTNER', 'SIBLING', 'GRANDPARENT', 'LEGAL_GUARDIAN', 'OTHER'] as const;
+export type RequesterRelationship = (typeof REQUESTER_RELATIONSHIPS)[number];
+export type RequesterLabel = { displayName?: string; relationship?: RequesterRelationship };
+const lastFour = (e164: string | null): string | null => (e164 ? e164.replace(/\D/g, '').slice(-4) || null : null);
+
 export type OwnerRelationship = (typeof OWNER_RELATIONSHIPS)[number];
 
 /** The four per-link alert switches. */
@@ -210,10 +216,10 @@ export class FamilyService {
    * created for the caller's own number, for a number with too many waiting requests, or for a link that already exists;
    * the caller can't tell those apart either.
    */
-  async requestAccess(userId: string, input: { phone: unknown; accessLevel: AccessLevel }): Promise<NumberReply & { shareText: string }> {
+  async requestAccess(userId: string, input: { phone: unknown; accessLevel: AccessLevel } & RequesterLabel): Promise<NumberReply & { shareText: string }> {
     return this.withFloor(() => this.requestAccessNow(userId, input));
   }
-  private async requestAccessNow(userId: string, input: { phone: unknown; accessLevel: AccessLevel }): Promise<NumberReply & { shareText: string }> {
+  private async requestAccessNow(userId: string, input: { phone: unknown; accessLevel: AccessLevel } & RequesterLabel): Promise<NumberReply & { shareText: string }> {
     const e164 = this.parse(input.phone);
     const hmac = this.opts.phoneAuth.phoneHash(e164);
     const name = await this.nameOf(userId);
@@ -241,7 +247,7 @@ export class FamilyService {
         // they see for any other number (a Pending row that expires after 7 days).
         if (!(await this.isBlocked(tx, target.patientProfile.id, userId))) {
           const g = await tx.profileGrant.create({
-            data: { patientProfileId: target.patientProfile.id, granteeUserId: userId, role: 'MANAGER', accessLevel: input.accessLevel, status: 'PENDING', grantedByUserId: userId, expiresAt },
+            data: { patientProfileId: target.patientProfile.id, granteeUserId: userId, role: 'MANAGER', accessLevel: input.accessLevel, status: 'PENDING', grantedByUserId: userId, expiresAt, requesterDisplayName: input.displayName ?? null, requesterRelationship: input.relationship ?? null },
           });
           grantId = g.id;
           await this.event(tx, g, 'REQUESTED', userId, { accessLevel: input.accessLevel });
@@ -250,7 +256,7 @@ export class FamilyService {
         }
       }
       const invite = await tx.profileInvite.create({
-        data: { kind: 'ADULT_MANAGE', inviterUserId: userId, phoneHmac: hmac, phoneMasked: maskNumber(e164), accessLevel: input.accessLevel, grantId, expiresAt, lastSentAt: now },
+        data: { kind: 'ADULT_MANAGE', inviterUserId: userId, phoneHmac: hmac, phoneMasked: maskNumber(e164), accessLevel: input.accessLevel, grantId, expiresAt, lastSentAt: now, requesterDisplayName: input.displayName ?? null, requesterRelationship: input.relationship ?? null },
       });
       return invite.id;
     });
@@ -268,7 +274,7 @@ export class FamilyService {
         const inviterName = patientNameOrNull((await tx.patientProfile.findUnique({ where: { userId: inv.inviterUserId }, select: { fullName: true } }))?.fullName);
         if (inv.kind === 'ADULT_MANAGE') {
           const g = await tx.profileGrant.create({
-            data: { patientProfileId: user.patientProfileId, granteeUserId: inv.inviterUserId, role: 'MANAGER', accessLevel: inv.accessLevel, status: 'PENDING', grantedByUserId: inv.inviterUserId, expiresAt: inv.expiresAt },
+            data: { patientProfileId: user.patientProfileId, granteeUserId: inv.inviterUserId, role: 'MANAGER', accessLevel: inv.accessLevel, status: 'PENDING', grantedByUserId: inv.inviterUserId, expiresAt: inv.expiresAt, requesterDisplayName: inv.requesterDisplayName, requesterRelationship: inv.requesterRelationship },
           });
           await tx.profileInvite.update({ where: { id: inv.id }, data: { grantId: g.id } });
           await this.event(tx, g, 'REQUESTED', inv.inviterUserId, { accessLevel: inv.accessLevel });
@@ -301,28 +307,65 @@ export class FamilyService {
     return g;
   }
 
-  /** Requests waiting for the caller to answer: managers asking for their profile, and guardian invitations for a child. */
+  /**
+   * Requests waiting for the caller to answer: managers asking for their profile (`kind: 'access'`), guardian invitations for a
+   * child (`kind: 'access'`, role GUARDIAN), and Full-access asks from a View-only manager the caller already has
+   * (`kind: 'full_access'`). `requester.phoneLast4` is the requester's own last four digits, so the caller can tell who it is.
+   * Nothing the requester typed for their own side (display name, relationship) is ever returned here.
+   */
   async incoming(userId: string) {
     const now = this.now();
     const grants = await this.prisma.profileGrant.findMany({
       where: { status: 'PENDING', expiresAt: { gt: now }, OR: [{ role: 'MANAGER', patientProfile: { userId } }, { role: 'GUARDIAN', granteeUserId: userId }] },
-      orderBy: { requestedAt: 'desc' },
       include: { patientProfile: { select: { id: true, fullName: true } } },
     });
-    const out = [];
+    const rows: Array<{ at: Date; entry: Record<string, unknown> }> = [];
     for (const g of grants) {
-      out.push({
-        grantId: g.id,
-        role: g.role,
-        accessLevel: g.accessLevel,
-        requestedAt: g.requestedAt.toISOString(),
-        expiresAt: g.expiresAt?.toISOString() ?? null,
-        requester: { name: await this.nameOf(g.grantedByUserId) },
-        // Only a guardian invitation names the child; for an adult the profile is the caller's own.
-        profile: g.role === 'GUARDIAN' ? { name: patientNameOrNull(g.patientProfile.fullName) } : null,
+      rows.push({
+        at: g.requestedAt,
+        entry: {
+          kind: 'access' as const,
+          grantId: g.id,
+          role: g.role,
+          accessLevel: g.accessLevel,
+          requestedAt: g.requestedAt.toISOString(),
+          expiresAt: g.expiresAt?.toISOString() ?? null,
+          requester: { name: await this.nameOf(g.grantedByUserId), phoneLast4: lastFour(await this.phoneOf(this.prisma, g.grantedByUserId)) },
+          // Only a guardian invitation names the child; for an adult the profile is the caller's own.
+          profile: g.role === 'GUARDIAN' ? { name: patientNameOrNull(g.patientProfile.fullName) } : null,
+        },
       });
     }
-    return out;
+    // Asks for Full access: an ACTIVE View-only manager of the caller's own profile whose request is still open (its bell item not answered).
+    const own = await this.ownProfileId(userId);
+    if (own) {
+      const open = await this.prisma.notification.findMany({ where: { patientProfileId: own, type: 'family_full_access_request', doneAt: null }, select: { params: true } });
+      const ids = open.map((n) => (n.params as Record<string, unknown>).grantId).filter((x): x is string => typeof x === 'string');
+      const asks = ids.length ? await this.prisma.profileGrant.findMany({ where: { id: { in: ids }, patientProfileId: own, role: 'MANAGER', status: 'ACTIVE', accessLevel: 'VIEW', fullAccessRequestedAt: { not: null } } }) : [];
+      for (const g of asks) {
+        const at = g.fullAccessRequestedAt!;
+        const expiresAt = new Date(at.getTime() + LIM.requestTtlDays * DAY_MS);
+        if (expiresAt <= now) continue;
+        rows.push({
+          at,
+          entry: {
+            kind: 'full_access' as const,
+            grantId: g.id,
+            role: g.role,
+            // What is being asked for, and what they have now. Allow with the code flow, then PATCH /family/access/:grantId.
+            accessLevel: 'FULL' as const,
+            currentAccessLevel: g.accessLevel,
+            requestedAt: at.toISOString(),
+            expiresAt: expiresAt.toISOString(),
+            requester: { name: await this.nameOf(g.granteeUserId), phoneLast4: lastFour(await this.phoneOf(this.prisma, g.granteeUserId)) },
+            // The owner's own label for this person, so the screen can say "Your daughter".
+            relationship: g.ownerRelationship ?? null,
+            profile: null,
+          },
+        });
+      }
+    }
+    return rows.sort((a, b) => b.at.getTime() - a.at.getTime()).map((r) => r.entry);
   }
 
   private codePurpose(role: GrantRole) {
@@ -486,7 +529,7 @@ export class FamilyService {
    * The owner changes a manager's level and/or their own relationship label for the manager. Lowering is at once; raising
    * to Full needs a fresh code to the owner's number (which also answers an "asks for Full access" request).
    */
-  async changeAccessLevel(ownerUserId: string, grantId: string, input: { accessLevel?: AccessLevel; relationship?: OwnerRelationship | null; requestId?: string; code?: string }) {
+  async changeAccessLevel(ownerUserId: string, grantId: string, input: { accessLevel?: AccessLevel; relationship?: OwnerRelationship | null; sharePrivateConditions?: boolean; requestId?: string; code?: string }) {
     if (!isUuid(grantId)) throw notFound();
     const g = await this.prisma.profileGrant.findFirst({ where: { id: grantId, role: 'MANAGER', status: 'ACTIVE', patientProfile: { userId: ownerUserId } } });
     if (!g) throw notFound();
@@ -498,22 +541,24 @@ export class FamilyService {
       if (!input.requestId || !input.code) throw new FamilyError(400, 'CODE_REQUIRED', 'Raising access to Full needs a code sent to your number');
       proof = await this.checkCode(ownerUserId, 'GRANT_CONSENT', g.id, input.requestId, input.code);
     }
-    if (!levelChange && input.relationship === undefined) return { grantId: g.id, accessLevel: g.accessLevel, relationship: (g.ownerRelationship as OwnerRelationship | null) ?? null };
+    const shareChange = input.sharePrivateConditions !== undefined && input.sharePrivateConditions !== g.sharePrivateConditions;
+    if (!levelChange && input.relationship === undefined && !shareChange) return { grantId: g.id, accessLevel: g.accessLevel, relationship: (g.ownerRelationship as OwnerRelationship | null) ?? null, sharePrivateConditions: g.sharePrivateConditions };
     await runTransaction(this.prisma, async (tx) => {
       if (proof) await this.consumeCode(tx, proof.requestId, now);
       const r = await tx.profileGrant.updateMany({
         where: { id: g.id, status: 'ACTIVE' },
-        data: { ...(levelChange ? { accessLevel: target, fullAccessRequestedAt: null } : {}), ...(input.relationship !== undefined ? { ownerRelationship: input.relationship } : {}) },
+        data: { ...(levelChange ? { accessLevel: target, fullAccessRequestedAt: null } : {}), ...(input.relationship !== undefined ? { ownerRelationship: input.relationship } : {}), ...(shareChange ? { sharePrivateConditions: input.sharePrivateConditions } : {}) },
       });
       if (r.count !== 1) throw notFound();
+      if (shareChange) await this.audit(tx, ownerUserId, input.sharePrivateConditions ? 'FAMILY_PRIVATE_CONDITIONS_SHARED' : 'FAMILY_PRIVATE_CONDITIONS_UNSHARED', g.patientProfileId, g.id);
       if (levelChange) {
         await this.event(tx, g, 'LEVEL_CHANGED', ownerUserId, { accessLevel: target, ...(proof ? { otpVerifiedAt: proof.verifiedAt } : {}) });
         await this.audit(tx, ownerUserId, 'FAMILY_GRANT_LEVEL_CHANGED', g.patientProfileId, g.id);
         await this.closeFullAccessItems(tx, g.patientProfileId, g.id, now);
       }
     });
-    const after = await this.prisma.profileGrant.findUniqueOrThrow({ where: { id: g.id }, select: { ownerRelationship: true } });
-    return { grantId: g.id, accessLevel: target, relationship: (after.ownerRelationship as OwnerRelationship | null) ?? null };
+    const after = await this.prisma.profileGrant.findUniqueOrThrow({ where: { id: g.id }, select: { ownerRelationship: true, sharePrivateConditions: true } });
+    return { grantId: g.id, accessLevel: target, relationship: (after.ownerRelationship as OwnerRelationship | null) ?? null, sharePrivateConditions: after.sharePrivateConditions };
   }
 
   /** The owner's bell items asking for Full access are done once the request is answered. */
@@ -594,7 +639,7 @@ export class FamilyService {
       const atClaim = g.status === 'PENDING_OWNER_DECISION';
       if (!(await this.endGrant(tx, g, ownerUserId, atClaim ? 'REMOVED_AT_CLAIM' : 'REMOVED_BY_OWNER', atClaim ? 'FAMILY_GRANT_REMOVED_AT_CLAIM' : 'FAMILY_GRANT_REVOKED', atClaim ? 'REMOVED_AT_CLAIM' : 'REVOKED'))) throw notFound();
       const granteeProfile = await tx.patientProfile.findUnique({ where: { userId: g.granteeUserId }, select: { id: true } });
-      if (granteeProfile) await this.item(tx, granteeProfile.id, 'family_access_removed', `family_removed:${g.id}`, { direction: 'you_were_removed', name: ownerName ?? '' });
+      if (granteeProfile) await this.item(tx, granteeProfile.id, 'family_access_removed', `family_removed:${g.id}`, { direction: 'you_were_removed', name: g.requesterDisplayName ?? ownerName ?? '' });
     });
     return { grantId: g.id, status: 'REVOKED' as const };
   }
@@ -709,6 +754,11 @@ export class FamilyService {
         grantId: g.id,
         profileId: p.id,
         name: patientNameOrNull(p.fullName),
+        // What this requester calls the person, and how they are related: their own side only (null when not given).
+        displayName: g.requesterDisplayName,
+        relationship: g.requesterRelationship,
+        // Whether the owner shares private conditions with this manager (a guardian always sees them).
+        privateConditionsShared: g.role === 'GUARDIAN' || g.sharePrivateConditions,
         kind: p.kind,
         role: g.role,
         accessLevel: g.accessLevel,
@@ -804,7 +854,7 @@ export class FamilyService {
         accessLevel: g.accessLevel,
         alertLevel: g.alertLevel,
         // The owner's own label for the manager: owner side only.
-        ...(isOwner ? { relationship: g.ownerRelationship ?? null, asksForFullAccess: waiting, fullAccessRequestedAt: waiting ? g.fullAccessRequestedAt!.toISOString() : null } : {}),
+        ...(isOwner ? { relationship: g.ownerRelationship ?? null, sharePrivateConditions: g.role === 'MANAGER' ? g.sharePrivateConditions : null, asksForFullAccess: waiting, fullAccessRequestedAt: waiting ? g.fullAccessRequestedAt!.toISOString() : null } : {}),
         status: g.status,
         requestedAt: g.requestedAt.toISOString(),
         consentedAt: g.consentedAt?.toISOString() ?? null,
@@ -867,7 +917,7 @@ export class FamilyService {
 
   async createChild(
     userId: string,
-    input: { fullName: string; dateOfBirth: string; gender: string; genderSelfDescription?: string; noticeVersion: string; requestId: string; code: string },
+    input: { fullName: string; dateOfBirth: string; gender: string; genderSelfDescription?: string; noticeVersion: string; requestId: string; code: string } & RequesterLabel,
   ) {
     this.requireChildSwitch();
     const now = this.now();
@@ -910,6 +960,8 @@ export class FamilyService {
           grantedByUserId: userId,
           consentedAt: now,
           declarationAt: now,
+          requesterDisplayName: input.displayName ?? null,
+          requesterRelationship: input.relationship ?? null,
         },
       });
       await this.event(tx, g, 'CONSENTED', userId, { accessLevel: 'FULL', noticeVersion: input.noticeVersion, otpVerifiedAt: proof.verifiedAt });
@@ -917,7 +969,7 @@ export class FamilyService {
       return { profileId: p.id, grantId: g.id };
     });
     // The receipt of the consent just given: the date, the notice version and the guardian's own number, masked.
-    return { ...created, name: input.fullName, role: 'GUARDIAN' as const, accessLevel: 'FULL' as const, consentReceipt: await this.receiptOf(created.grantId) };
+    return { ...created, name: input.fullName, displayName: input.displayName ?? null, relationship: input.relationship ?? null, role: 'GUARDIAN' as const, accessLevel: 'FULL' as const, consentReceipt: await this.receiptOf(created.grantId) };
   }
 
   private async guardianGrant(userId: string, profileId: string): Promise<ProfileGrant> {

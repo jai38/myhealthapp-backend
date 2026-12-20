@@ -6,6 +6,7 @@ import { readIfMatch } from '../../middleware/if-match.js';
 import type { PrismaClient } from '@prisma/client';
 import { ConditionError, type ConditionService } from './service.js';
 import { recordsSummary } from './summary.js';
+import { PrivateConditionsHidden } from '../persistence/database.js';
 
 const invalid = (res: Response, error: z.ZodError): void => {
   res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid request', fields: fieldErrors(error) } });
@@ -16,6 +17,10 @@ function handle(fn: (req: Request, res: Response) => Promise<void>): RequestHand
     try {
       await fn(req, res);
     } catch (err) {
+      if (err instanceof PrivateConditionsHidden) {
+        res.status(403).json({ error: { code: 'PRIVATE_NOT_SHARED', message: 'The owner has not shared private conditions with you' } });
+        return;
+      }
       if (err instanceof ConditionError) {
         res.status(err.status).json({
           error: { code: err.code, message: err.message, ...(err.fields ? { fields: err.fields } : {}), ...(err.details ? { details: err.details } : {}) },

@@ -75,7 +75,7 @@ describe('B3-1: the owner relationship label', () => {
     expect(list.body.data.entries[0]).toMatchObject({ name: 'Asha Test', relationship: 'CHILD' });
     // Nothing the manager can read carries it.
     const theirs = JSON.stringify([await managed(w, asha), await feed(w, asha), (await w.api('get', `${API}/family/access`, asha)).body]);
-    expect(theirs.toLowerCase()).not.toContain('relationship');
+    expect(theirs).not.toMatch(/"relationship":"(CHILD|PARTNER|SIBLING|OTHER)"/);
     expect(theirs).not.toContain('CHILD');
     // The owner can change or clear it later.
     expect((await w.api('patch', `${API}/family/access/${gid}`, mom, { relationship: 'PARTNER' })).body.data.relationship).toBe('PARTNER');

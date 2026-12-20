@@ -19,6 +19,8 @@ export interface ActiveGrant {
   id: string;
   role: GrantRole;
   accessLevel: AccessLevel;
+  /** The owner shares the conditions marked private with this manager (off unless the owner switched it on). Left out: not shared. */
+  sharePrivateConditions?: boolean;
 }
 
 export interface GrantRepository {
@@ -33,13 +35,13 @@ export class PrismaGrantRepository implements GrantRepository {
     if (!isUuid(userId) || !isUuid(patientProfileId)) return null;
     const grant = await this.prisma.profileGrant.findFirst({
       where: { granteeUserId: userId, patientProfileId, status: 'ACTIVE' },
-      select: { id: true, role: true, accessLevel: true, patientProfile: { select: { user: { select: { accountState: true } } } } },
+      select: { id: true, role: true, accessLevel: true, sharePrivateConditions: true, patientProfile: { select: { user: { select: { accountState: true } } } } },
     });
     if (!grant) return null;
     // Managers lose access while the owner's account is deactivated or waiting for deletion.
     const owner = grant.patientProfile.user;
     if (owner && owner.accountState !== 'ACTIVE') return null;
-    return { id: grant.id, role: grant.role, accessLevel: grant.accessLevel };
+    return { id: grant.id, role: grant.role, accessLevel: grant.accessLevel, sharePrivateConditions: grant.sharePrivateConditions };
   }
 }
 
@@ -111,6 +113,9 @@ export function resolveActingProfile(
         access = grant.accessLevel;
       }
 
+      // An adult manager sees the owner's private conditions only when the owner shared them (a guardian acts for a child
+      // and sees everything; the owner always does). A grant that says nothing counts as not shared.
+      const hidePrivateConditions = grant !== null && grant.role === 'MANAGER' && grant.sharePrivateConditions !== true;
       req.authContext = {
         ...ctx,
         ownProfileId: own,
@@ -123,7 +128,7 @@ export function resolveActingProfile(
       res.setHeader(PROFILE_HEADER, target);
       // Everything after the guard runs scoped to this patient and this user: Postgres row-level security returns only
       // this patient's rows, and app_set_scope refuses the pair unless the user is linked to it.
-      runAsPatient(target, () => next(), ctx.userId);
+      runAsPatient(target, () => next(), ctx.userId, { hidePrivateConditions });
     } catch (err) {
       next(err);
     }
