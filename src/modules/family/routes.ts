@@ -5,7 +5,7 @@ import { PHONE_AUTH_LIMITS as L } from '../phone-auth/limits.js';
 import { clientIp } from '../phone-auth/routes.js';
 import type { FamilyService } from './service.js';
 import { FamilyError } from './errors.js';
-import { OWNER_RELATIONSHIPS } from './service.js';
+import { OWNER_RELATIONSHIPS, REQUESTER_RELATIONSHIPS } from './service.js';
 
 type Auth = (req: Request, res: Response, next: NextFunction) => void;
 
@@ -16,7 +16,10 @@ const channel = z.enum(['WHATSAPP', 'SMS']);
 const level = z.enum(['FULL', 'VIEW']);
 const GENDERS = ['MALE', 'FEMALE', 'OTHER', 'SELF_DESCRIBE', 'PREFER_NOT_TO_SAY'] as const;
 
-const RequestSchema = z.object({ phone: z.string().max(32), accessLevel: level }).strict();
+/** Requester side only ("What do you call them?" / "How are they related to you?"): never shown to the owner. */
+const displayName = z.string().trim().min(1).max(60);
+const requesterRelationship = z.enum(REQUESTER_RELATIONSHIPS);
+const RequestSchema = z.object({ phone: z.string().max(32), accessLevel: level, displayName: displayName.optional(), relationship: requesterRelationship.optional() }).strict();
 const CodeRequestSchema = z.object({ installId: uuid, channel: channel.optional() }).strict();
 const relationship = z.enum(OWNER_RELATIONSHIPS);
 const ConsentSchema = z
@@ -34,9 +37,9 @@ const ConsentSchema = z
   .strict();
 const DeclineSchema = z.object({ blockNumber: z.boolean().optional() }).strict();
 const LevelSchema = z
-  .object({ accessLevel: level.optional(), relationship: relationship.nullable().optional(), requestId: uuid.optional(), code: code.optional() })
+  .object({ accessLevel: level.optional(), relationship: relationship.nullable().optional(), sharePrivateConditions: z.boolean().optional(), requestId: uuid.optional(), code: code.optional() })
   .strict()
-  .refine((v) => v.accessLevel !== undefined || v.relationship !== undefined, { message: 'Send accessLevel, relationship or both' });
+  .refine((v) => v.accessLevel !== undefined || v.relationship !== undefined || v.sharePrivateConditions !== undefined, { message: 'Send accessLevel, relationship or sharePrivateConditions' });
 const DecisionSchema = z.object({ decision: z.enum(['KEEP', 'REMOVE']), accessLevel: level.optional() }).strict();
 /** Four switches, or (older apps) one level. Not both. */
 const AlertSchema = z
@@ -61,6 +64,8 @@ const ChildSchema = z
     noticeVersion: notice,
     requestId: uuid,
     code,
+    displayName: displayName.optional(),
+    relationship: requesterRelationship.optional(),
   })
   .strict()
   .refine((v) => v.gender !== 'SELF_DESCRIBE' || !!v.genderSelfDescription, { path: ['genderSelfDescription'], message: 'Required when gender is SELF_DESCRIBE' });

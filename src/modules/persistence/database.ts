@@ -77,16 +77,49 @@ function withActingProfile(model: string | undefined, operation: string, args: a
   return { ...args, data: Array.isArray(args.data) ? args.data.map(stamp) : stamp(args.data) };
 }
 
+/**
+ * Private conditions (Phase 12 B4). While an adult manager the owner has not shared them with is acting, every query on a
+ * condition, or on a row that belongs to one (its wordings, record and medicine links, history), is narrowed to the
+ * conditions that are not private. A private condition is then simply not there: a read finds nothing (404), a write
+ * touches nothing. Creating or making one private is refused outright. The rule sits here, below every route, so a new
+ * route cannot forget it.
+ */
+const CONDITION_CHILDREN = new Set(['ConditionWording', 'ConditionRecordLink', 'ConditionCourseLink', 'ConditionHistory']);
+const UNIQUE_OPS = new Set(['findUnique', 'findUniqueOrThrow', 'update', 'delete']);
+const NARROWED = new Set([...UNIQUE_OPS, 'findMany', 'findFirst', 'findFirstOrThrow', 'count', 'aggregate', 'groupBy', 'updateMany', 'deleteMany']);
+export class PrivateConditionsHidden extends Error {
+  constructor() {
+    super('Private conditions are not shared with this manager');
+  }
+}
+function withPrivacy(model: string | undefined, operation: string, args: any): any {
+  if (!currentPatientContext()?.hidePrivateConditions || !model) return args;
+  const isCondition = model === 'Condition';
+  if (!isCondition && !CONDITION_CHILDREN.has(model)) return args;
+  if (isCondition && (operation === 'create' || operation === 'createMany' || operation === 'upsert')) {
+    const rows: any[] = operation === 'createMany' ? (Array.isArray(args?.data) ? args.data : [args?.data]) : operation === 'upsert' ? [args?.create, args?.update] : [args?.data];
+    if (rows.some((r) => r && r.isPrivate === true)) throw new PrivateConditionsHidden();
+    return args;
+  }
+  if (!NARROWED.has(operation)) return args;
+  if (isCondition && (operation === 'update' || operation === 'updateMany') && args?.data?.isPrivate === true) throw new PrivateConditionsHidden();
+  const narrow = isCondition ? { isPrivate: false } : { condition: { isPrivate: false } };
+  // A unique lookup keeps its shape (Prisma allows extra filters beside the unique key); everything else is ANDed.
+  const where = UNIQUE_OPS.has(operation) ? { ...(args?.where ?? {}), ...narrow } : args?.where ? { AND: [args.where, narrow] } : narrow;
+  return { ...args, where };
+}
+
 export function withRowLevelSecurity(base: PrismaClient): PrismaClient {
   const scoped = base.$extends({
     query: {
       $allModels: {
         async $allOperations({ model, operation, args, query }) {
-          if (currentPatientContext()?.inTransaction) return query(withActingProfile(model, operation, args));
+          const scopedArgs = (): any => withPrivacy(model, operation, withActingProfile(model, operation, args));
+          if (currentPatientContext()?.inTransaction) return query(scopedArgs());
           const { patientId, userId, bypass } = rlsSettings();
           const [, result] = await base.$transaction([
             base.$executeRaw`SELECT app_set_scope(${patientId}, ${userId}, ${bypass})`,
-            query(withActingProfile(model, operation, args)),
+            query(scopedArgs()),
           ]);
           return result;
         },

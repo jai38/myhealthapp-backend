@@ -1647,6 +1647,11 @@ model ProfileGrant {
   ownerRelationship        String?         @map("owner_relationship")
   fullAccessRequestedAt    DateTime?       @map("full_access_requested_at")
   declarationAt            DateTime?       @map("declaration_at")
+  /// What the grantee calls the person ("Mom") and how they are related (PARENT | PARTNER | SIBLING | GRANDPARENT | LEGAL_GUARDIAN | OTHER). Grantee side only; never returned to the owner.
+  requesterDisplayName     String?         @map("requester_display_name")
+  requesterRelationship    String?         @map("requester_relationship")
+  /// The owner lets this manager see the conditions marked private. Off by default; applies to adult managers.
+  sharePrivateConditions   Boolean         @default(false) @map("share_private_conditions")
 
   patientProfile PatientProfile      @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
   grantee        User                @relation(fields: [granteeUserId], references: [id], onDelete: Cascade)
@@ -1693,6 +1698,9 @@ model ProfileInvite {
   createdAt        DateTime            @default(now()) @map("created_at")
   updatedAt        DateTime            @default(now()) @updatedAt @map("updated_at")
   lastSentAt       DateTime            @default(now()) @map("last_sent_at")
+  /// The inviter's own name and relationship for the person (copied to the grant when the number signs up). Inviter side only.
+  requesterDisplayName  String?          @map("requester_display_name")
+  requesterRelationship String?          @map("requester_relationship")
 
   inviter        User            @relation(fields: [inviterUserId], references: [id], onDelete: Cascade)
   patientProfile PatientProfile? @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)

@@ -17,6 +17,11 @@ export interface PatientContext {
    * Without a patient it only feeds the read-only `grantee_self` policy on profile_grants.
    */
   userId?: string;
+  /**
+   * An adult manager the owner has not shared private conditions with. The database client then leaves private conditions
+   * (and what hangs off them) out of every read and write, so no route can show one by forgetting a filter.
+   */
+  hidePrivateConditions?: boolean;
   /** Trusted system code, entered only through runAsSystem. */
   system?: boolean;
   /** Set inside an interactive transaction, which has already told Postgres the scope. */
@@ -26,8 +31,8 @@ export interface PatientContext {
 const storage = new AsyncLocalStorage<PatientContext>();
 
 /** `userId` is passed by the access guard on every request. Workers and tests that carry no user leave it out. */
-export function runAsPatient<T>(patientProfileId: string, fn: () => T, userId?: string): T {
-  return storage.run({ patientProfileId, ...(userId ? { userId } : {}) }, fn);
+export function runAsPatient<T>(patientProfileId: string, fn: () => T, userId?: string, options: { hidePrivateConditions?: boolean } = {}): T {
+  return storage.run({ patientProfileId, ...(userId ? { userId } : {}), ...(options.hidePrivateConditions ? { hidePrivateConditions: true } : {}) }, fn);
 }
 
 /** A signed-in user with no patient scope: sees no patient rows, and only their own links in profile_grants. */

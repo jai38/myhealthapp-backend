@@ -1,4 +1,5 @@
 import type { Prisma } from '@prisma/client';
+import { currentPatientContext } from '../persistence/patient-context.js';
 
 /**
  * Audit action codes for the medicine engine (Plan v2 Phase 6). A row holds the account, an action code, a
@@ -29,8 +30,10 @@ export type MedicineAuditKind = keyof typeof MEDICINE_AUDIT;
 /** Writes the audit row inside the caller's transaction, so a change and its audit row stand or fall together. */
 export async function recordMedicineAudit(
   tx: Pick<Prisma.TransactionClient, 'auditEvent'>,
-  target: { userId: string; kind: MedicineAuditKind; resourceId: string },
+  target: { userId: string; kind: MedicineAuditKind; resourceId: string; patientProfileId?: string },
 ): Promise<void> {
   const [action, resourceType] = MEDICINE_AUDIT[target.kind];
-  await tx.auditEvent.create({ data: { userId: target.userId, action, resourceType, resourceId: target.resourceId } });
+  // The profile the person acted on (the owner's own, or a managed one), so a manager's dose and course actions show in that owner's Activity.
+  const patientProfileId = target.patientProfileId ?? currentPatientContext()?.patientProfileId;
+  await tx.auditEvent.create({ data: { userId: target.userId, action, resourceType, resourceId: target.resourceId, ...(patientProfileId ? { patientProfileId } : {}) } });
 }
