@@ -1,3 +1,4 @@
+import { auditUrlIssued } from '../audit/url-issued.js';
 import { originalPurposeGuard } from '../access/acting-profile.js';
 import { Router, Request, Response, NextFunction } from 'express';
 import { DocumentService } from './document-service.js';
@@ -115,6 +116,7 @@ export function createDocumentRouter(documentService: DocumentService): Router {
 
       const patientProfileId = req.authContext!.patientProfileId;
       const signedUrl = await documentService.getSignedPreviewUrl(patientProfileId, documentId);
+      await auditUrlIssued({ userId: req.authContext!.userId, patientProfileId, resourceType: 'DOCUMENT', resourceId: documentId });
       res.status(200).json({ data: { signedUrl, expiresInSeconds: 900 } });
       return;
     } catch (err: unknown) {

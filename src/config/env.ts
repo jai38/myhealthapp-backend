@@ -82,6 +82,8 @@ export const envSchema = z.object({
   META_WHATSAPP_TOKEN: z.string().optional(),
   META_WHATSAPP_PHONE_NUMBER_ID: z.string().optional(),
   META_WHATSAPP_TEMPLATE_NAME: z.string().optional(),
+  /** EG-03: an approved WhatsApp template with no variables, for "your deactivated account will be removed". Optional: without it nothing is purged for exceeding the hold. */
+  META_WHATSAPP_NOTICE_TEMPLATE_NAME: z.string().optional(),
   META_WHATSAPP_TEMPLATE_LANGUAGE: z.string().default('en'),
   META_GRAPH_API_VERSION: z.string().regex(/^v\d+\.\d+$/).default('v23.0'),
   // Checks the X-Hub-Signature-256 header on webhook calls, and the verify token on Meta's setup call.

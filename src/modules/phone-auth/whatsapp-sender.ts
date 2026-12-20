@@ -8,9 +8,16 @@ export interface WhatsAppSendResult {
   providerMessageId?: string;
 }
 
+export type WhatsAppNoticeKind = 'DEACTIVATION_PURGE';
+
 export interface WhatsAppSender {
   readonly enabled: boolean;
   sendCode(phoneE164: string, code: string): Promise<WhatsAppSendResult>;
+  /**
+   * EG-03: a fixed-text notice (an approved template with no variables), e.g. that a deactivated account will be removed.
+   * Resolves only when WhatsApp accepted it; throws WhatsAppSendError when no notice template is configured or it failed.
+   */
+  sendNotice?(phoneE164: string, kind: WhatsAppNoticeKind): Promise<void>;
 }
 
 export class WhatsAppSendError extends Error {
@@ -32,6 +39,16 @@ export class DisabledWhatsAppSender implements WhatsAppSender {
 export class MemoryWhatsAppSender implements WhatsAppSender {
   readonly enabled = true;
   readonly sent: Array<{ phoneE164: string; code: string; providerMessageId: string }> = [];
+  readonly notices: Array<{ phoneE164: string; kind: WhatsAppNoticeKind }> = [];
+  failNextNotice = false;
+
+  async sendNotice(phoneE164: string, kind: WhatsAppNoticeKind): Promise<void> {
+    if (this.failNextNotice) {
+      this.failNextNotice = false;
+      throw new WhatsAppSendError('FAILED');
+    }
+    this.notices.push({ phoneE164, kind });
+  }
   failNextSend = false;
 
   async sendCode(phoneE164: string, code: string): Promise<WhatsAppSendResult> {
@@ -55,6 +72,8 @@ export interface MetaSenderConfig {
   phoneNumberId: string;
   templateName: string;
   templateLanguage: string;
+  /** EG-03: the approved, variable-free template for account notices. Unset: sendNotice always fails (nothing is deleted unannounced). */
+  noticeTemplateName?: string;
   graphApiVersion: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -67,6 +86,30 @@ export interface MetaSenderConfig {
 export class MetaCloudWhatsAppSender implements WhatsAppSender {
   readonly enabled = true;
   constructor(private readonly config: MetaSenderConfig) {}
+
+  async sendNotice(phoneE164: string, _kind: WhatsAppNoticeKind): Promise<void> {
+    if (!this.config.noticeTemplateName) throw new WhatsAppSendError('FAILED');
+    const fetchImpl = this.config.fetchImpl ?? fetch;
+    const url = `https://graph.facebook.com/${this.config.graphApiVersion}/${encodeURIComponent(this.config.phoneNumberId)}/messages`;
+    let response: Response;
+    try {
+      response = await fetchImpl(url, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${this.config.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to: phoneE164.replace(/^\+/, ''),
+          type: 'template',
+          template: { name: this.config.noticeTemplateName, language: { code: this.config.templateLanguage } },
+        }),
+        signal: AbortSignal.timeout(this.config.timeoutMs ?? 10_000),
+      });
+    } catch {
+      throw new WhatsAppSendError('FAILED');
+    }
+    if (!response.ok) throw new WhatsAppSendError('FAILED');
+  }
 
   async sendCode(phoneE164: string, code: string): Promise<WhatsAppSendResult> {
     const fetchImpl = this.config.fetchImpl ?? fetch;
@@ -113,4 +156,27 @@ export class MetaCloudWhatsAppSender implements WhatsAppSender {
     const id = payload?.messages?.[0]?.id;
     return { providerMessageId: typeof id === 'string' ? id : undefined };
   }
+}
+
+/** The sender the environment asks for. Shared by the API and the scheduled job (which sends the EG-03 notices). */
+export function whatsappSenderFromConfig(cfg: {
+  WHATSAPP_SENDER: 'disabled' | 'memory' | 'meta';
+  META_WHATSAPP_TOKEN?: string;
+  META_WHATSAPP_PHONE_NUMBER_ID?: string;
+  META_WHATSAPP_TEMPLATE_NAME?: string;
+  META_WHATSAPP_NOTICE_TEMPLATE_NAME?: string;
+  META_WHATSAPP_TEMPLATE_LANGUAGE: string;
+  META_GRAPH_API_VERSION: string;
+}): WhatsAppSender {
+  if (cfg.WHATSAPP_SENDER === 'meta') {
+    return new MetaCloudWhatsAppSender({
+      token: cfg.META_WHATSAPP_TOKEN ?? '',
+      phoneNumberId: cfg.META_WHATSAPP_PHONE_NUMBER_ID ?? '',
+      templateName: cfg.META_WHATSAPP_TEMPLATE_NAME ?? '',
+      ...(cfg.META_WHATSAPP_NOTICE_TEMPLATE_NAME ? { noticeTemplateName: cfg.META_WHATSAPP_NOTICE_TEMPLATE_NAME } : {}),
+      templateLanguage: cfg.META_WHATSAPP_TEMPLATE_LANGUAGE,
+      graphApiVersion: cfg.META_GRAPH_API_VERSION,
+    });
+  }
+  return cfg.WHATSAPP_SENDER === 'memory' ? new MemoryWhatsAppSender() : new DisabledWhatsAppSender();
 }

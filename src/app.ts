@@ -33,9 +33,7 @@ import { EmergencyContactService, PrismaEmergencyContactStore } from './modules/
 import type { PhoneAuthStore } from './modules/phone-auth/phone-auth-store.js';
 import { PrismaPhoneAuthStore } from './modules/phone-auth/prisma-store.js';
 import {
-  DisabledWhatsAppSender,
-  MemoryWhatsAppSender,
-  MetaCloudWhatsAppSender,
+  whatsappSenderFromConfig,
   type WhatsAppSender,
 } from './modules/phone-auth/whatsapp-sender.js';
 import { DisabledSmsSender, MemorySmsSender, ProviderSmsSender, type SmsSender } from './modules/phone-auth/sms-sender.js';
@@ -177,16 +175,7 @@ function smsSenderFromEnv(): SmsSender {
 }
 
 function whatsappSenderFromEnv(): WhatsAppSender {
-  if (env.WHATSAPP_SENDER === 'meta') {
-    return new MetaCloudWhatsAppSender({
-      token: env.META_WHATSAPP_TOKEN ?? '',
-      phoneNumberId: env.META_WHATSAPP_PHONE_NUMBER_ID ?? '',
-      templateName: env.META_WHATSAPP_TEMPLATE_NAME ?? '',
-      templateLanguage: env.META_WHATSAPP_TEMPLATE_LANGUAGE,
-      graphApiVersion: env.META_GRAPH_API_VERSION,
-    });
-  }
-  return env.WHATSAPP_SENDER === 'memory' ? new MemoryWhatsAppSender() : new DisabledWhatsAppSender();
+  return whatsappSenderFromConfig(env);
 }
 
 /**
@@ -463,6 +452,13 @@ export const createApp = (options?: AppOptions): Express => {
       purgeStorage: async (patientProfileId) => {
         await documentService.purgeByPatientProfile(patientProfileId);
         await exportStore.deleteAll(patientProfileId);
+      },
+      deleteObject: (patientProfileId, storageKey) => documentService.deleteStoredObject(patientProfileId, storageKey),
+      notifyDeactivationPurge: async (phoneE164) => {
+        const sender = phoneAuth.whatsappSender;
+        if (!sender.sendNotice) return false;
+        await sender.sendNotice(phoneE164, 'DEACTIVATION_PURGE');
+        return true;
       },
       expireExports: () => exportService.expireAllDue(),
       now: options?.now,

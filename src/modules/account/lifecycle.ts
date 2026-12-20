@@ -26,7 +26,7 @@ class Rollback extends Error {
   }
 }
 
-export type DeactivateResult = { ok: true } | { ok: false; error: 'NOT_ACTIVE' };
+export type DeactivateResult = { ok: true; /** EG-03: set when health-data consent was withdrawn: the account is removed after this unless consent is given again. */ purgeAfter?: Date } | { ok: false; error: 'NOT_ACTIVE' };
 export type DeletionResult = { ok: true; purgeAfter: Date } | { ok: false; error: 'NOT_ACTIVE' };
 export type ComeBackKind = 'REACTIVATE' | 'RESTORE';
 
@@ -75,12 +75,15 @@ export class AccountLifecycle {
   /** D2. `withdrawHealthConsent` is the "Withdraw and Deactivate" of D7: the withdrawal row and the deactivation are one transaction. */
   async deactivate(userId: string, opts: { withdrawHealthConsent?: boolean } = {}): Promise<DeactivateResult> {
     const now = this.now();
+    const withdrawalPurgeAfter = new Date(now.getTime() + DELETION_WINDOW_DAYS * DAY_MS);
     try {
       await runTransaction(this.prisma, async (tx) => {
         const profile = await tx.patientProfile.findUnique({ where: { userId }, select: { id: true } });
         const changed = await tx.user.updateMany({
           where: { id: userId, accountState: 'ACTIVE' },
-          data: { accountState: 'DEACTIVATED', deactivatedAt: now },
+          // EG-03: withdrawing health-data consent starts a 30-day deletion clock (kept apart from `purge_after`, which is the
+          // PENDING_DELETION window). Giving consent again clears it.
+          data: { accountState: 'DEACTIVATED', deactivatedAt: now, deactivationNoticeAt: null, ...(opts.withdrawHealthConsent ? { healthConsentPurgeAfter: withdrawalPurgeAfter } : {}) },
         });
         if (changed.count !== 1) throw new Rollback('not_active');
         if (opts.withdrawHealthConsent) {
@@ -92,7 +95,7 @@ export class AccountLifecycle {
         await this.signEverythingOut(tx, userId, now);
         await this.audit(tx, userId, 'ACCOUNT_DEACTIVATED');
       });
-      return { ok: true };
+      return { ok: true, ...(opts.withdrawHealthConsent ? { purgeAfter: withdrawalPurgeAfter } : {}) };
     } catch (err) {
       if (err instanceof Rollback) return { ok: false, error: 'NOT_ACTIVE' };
       throw err;
@@ -120,6 +123,12 @@ export class AccountLifecycle {
       if (err instanceof Rollback) return { ok: false, error: 'NOT_ACTIVE' };
       throw err;
     }
+  }
+
+  /** EG-03: the person gave health-data consent again: the 30-day deletion clock a withdrawal started stops. Safe to repeat. */
+  async clearWithdrawalClock(userId: string): Promise<void> {
+    const cleared = await this.prisma.user.updateMany({ where: { id: userId, healthConsentPurgeAfter: { not: null } }, data: { healthConsentPurgeAfter: null } });
+    if (cleared.count === 1) await this.prisma.auditEvent.create({ data: { userId, action: 'CONSENT_WITHDRAWAL_CLOCK_CLEARED', resourceType: 'USER', resourceId: userId } });
   }
 
   /** "Cancel Deletion" on the waiting-for-file banner: a for-deletion export made until now no longer waits. Safe to repeat. */
@@ -193,7 +202,7 @@ export class AccountLifecycle {
             kind === 'RESTORE'
               ? { id: userId, accountState: 'PENDING_DELETION', purgeAfter: { gt: now } }
               : { id: userId, accountState: 'DEACTIVATED' },
-          data: { accountState: 'ACTIVE', deactivatedAt: null, deletionRequestedAt: null, purgeAfter: null, lastActiveAt: now },
+          data: { accountState: 'ACTIVE', deactivatedAt: null, deletionRequestedAt: null, purgeAfter: null, deactivationNoticeAt: null, lastActiveAt: now },
         });
         if (returned.count !== 1) throw new Rollback('not_found');
 

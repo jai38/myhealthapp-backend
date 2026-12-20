@@ -1,5 +1,7 @@
 import { PrismaClient } from '@prisma/client';
 import { env, validateProductionConfig } from '../config/env.js';
+import { KeyedHasher } from '../modules/phone-auth/keyed-hash.js';
+import { whatsappSenderFromConfig } from '../modules/phone-auth/whatsapp-sender.js';
 import { getPrismaClient, getBasePrismaClient } from '../modules/persistence/database.js';
 import { runAsSystem } from '../modules/persistence/patient-context.js';
 import { S3StorageProvider } from '../modules/storage/storage-provider.js';
@@ -38,10 +40,20 @@ async function main(): Promise<number> {
   const storage = new S3StorageProvider(new PrismaUploadIntentRepository());
   const exportStore = new S3ExportStore();
   const exportService = new ExportService({ prisma, store: exportStore, documents: storage, mode: 'inline' });
+  const whatsapp = whatsappSenderFromConfig(env);
+  // EG-13: the same keyed hash PhoneAuthService.phoneHash makes, so invites and claims addressed to a purged number go too.
+  const hasher = new KeyedHasher(env.OTP_HMAC_SECRET);
   await runAsSystem(() =>
     runPurge({
       prisma,
       environment,
+      phoneHash: (phoneE164) => hasher.hash('phone', phoneE164),
+      deleteObject: (pid, key) => storage.deleteObject(key, pid),
+      notifyDeactivationPurge: async (phoneE164) => {
+        if (!whatsapp.sendNotice) return false;
+        await whatsapp.sendNotice(phoneE164, 'DEACTIVATION_PURGE');
+        return true;
+      },
       purgeStorage: async (pid) => {
         await storage.deleteByPrefix(`documents/${pid}/`, pid);
         await exportStore.deleteAll(pid);

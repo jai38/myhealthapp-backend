@@ -38,7 +38,9 @@ env:
   ECS_PURGE_FAMILY: ${{ vars.DEV_ECS_PURGE_FAMILY }}
   ECS_SEED_FAMILY: ${{ vars.DEV_ECS_SEED_FAMILY }}
   SUBNETS: ${{ vars.MIGRATE_SUBNETS }}
-  SECURITY_GROUP: ${{ vars.MIGRATE_SECURITY_GROUP }}
+  # The dev tasks run in the dev security group (infra output DEV_MIGRATE_SECURITY_GROUP, set as a repo variable by the owner).
+  # Until that variable exists this falls back to the shared one, exactly as before.
+  SECURITY_GROUP: ${{ vars.DEV_MIGRATE_SECURITY_GROUP || vars.MIGRATE_SECURITY_GROUP }}
   API_HEALTH_URL: ${{ vars.DEV_API_HEALTH_URL }}
 
 jobs:

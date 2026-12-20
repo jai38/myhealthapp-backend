@@ -192,6 +192,8 @@ export class ExportService {
       await tx.dataExport.updateMany({ where: { id: row.id, downloadedAt: null }, data: { downloadedAt: this.now() } });
       await tx.notification.updateMany({ where: { patientProfileId: pid, type: 'download_ready', dedupeKey: `download_ready:${row.id}`, doneAt: null }, data: { doneAt: this.now(), doneReason: 'downloaded' } });
       await tx.auditEvent.create({ data: { userId, action: 'DATA_EXPORT_DOWNLOADED', resourceType: 'DATA_EXPORT', resourceId: row.id } });
+      // EG-07: every issued link is audited the same way (ids only), here in the same transaction as the download mark.
+      await tx.auditEvent.create({ data: { userId, action: 'DOCUMENT_URL_ISSUED', resourceType: 'DATA_EXPORT', resourceId: row.id, patientProfileId: pid } });
     });
     return { url, expiresInSeconds: 900 };
   }
