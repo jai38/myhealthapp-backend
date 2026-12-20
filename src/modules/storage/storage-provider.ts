@@ -43,6 +43,12 @@ export interface UploadIntentResponse {
   storageKey: string;
   uploadSignedUrl: string;
   expiresInSeconds: number;
+  /**
+   * M2: headers the upload MUST send exactly as given (they are part of the signature). `If-None-Match: *` makes the link
+   * single-use: once the object exists, S3 refuses a second write to it with 412. `Content-Type` is pinned to the
+   * declared type. Absent for the memory provider, which has no real upload link.
+   */
+  uploadHeaders?: Record<string, string>;
 }
 
 export interface StorageProvider {
@@ -54,7 +60,8 @@ export interface StorageProvider {
     claimedMimeType: string,
     expectedChecksum?: string
   ): Promise<StorageObjectMetadata>;
-  getDownloadSignedUrl(storageKey: string, patientProfileId: string): Promise<string>;
+  /** M2: `contentType` (the validated type of the stored file) is pinned on the response, so the bucket never serves a type the file was not checked as. */
+  getDownloadSignedUrl(storageKey: string, patientProfileId: string, contentType?: string): Promise<string>;
   getObjectBuffer(storageKey: string, patientProfileId: string): Promise<Buffer>;
   deleteObject(storageKey: string, patientProfileId: string): Promise<void>;
   deleteByPrefix(prefix: string, patientProfileId: string): Promise<void>;
@@ -66,6 +73,7 @@ export { validateStorageKey, resolveS3ClientConfig } from './storage-keys.js';
 export type { S3ConnectionOptions } from './storage-keys.js';
 
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'application/pdf']);
+const ALLOWED_RESPONSE_TYPES = ALLOWED_MIME_TYPES;
 
 /**
  * A bulk-delete prefix must be exactly "documents/<patientProfileId>/" for the caller's own profile.
@@ -132,19 +140,25 @@ export class S3StorageProvider implements StorageProvider {
       expiresAt,
     });
 
+    // M2: the link signs the declared content type and "write only if no object exists yet" (single use). A second PUT to
+    // the same key, after the file was validated, is refused by S3; a different Content-Type does not match the signature.
     const command = new PutObjectCommand({
       Bucket: this.bucket,
       Key: storageKey,
+      ContentType: request.mimeType,
+      IfNoneMatch: '*',
     });
 
     const uploadSignedUrl = await getSignedUrl(this.s3Client, command, {
       expiresIn: expiresInSeconds,
+      signableHeaders: new Set(['content-type', 'if-none-match']),
     });
 
     return {
       storageKey,
       uploadSignedUrl,
       expiresInSeconds,
+      uploadHeaders: { 'Content-Type': request.mimeType, 'If-None-Match': '*' },
     };
   }
 
@@ -264,12 +278,16 @@ export class S3StorageProvider implements StorageProvider {
     }
   }
 
-  async getDownloadSignedUrl(storageKey: string, patientProfileId: string): Promise<string> {
+  async getDownloadSignedUrl(storageKey: string, patientProfileId: string, contentType?: string): Promise<string> {
     validateStorageKey(storageKey, patientProfileId);
 
+    // M2: always pin the type the file was validated as; with none known, serve it as an opaque download.
+    const known = contentType !== undefined && ALLOWED_RESPONSE_TYPES.has(contentType);
     const command = new GetObjectCommand({
       Bucket: this.bucket,
       Key: storageKey,
+      ResponseContentType: known ? contentType : 'application/octet-stream',
+      ResponseContentDisposition: known ? 'inline' : 'attachment',
     });
 
     return getSignedUrl(this.s3Client, command, { expiresIn: 900 });
@@ -541,7 +559,7 @@ export class MemoryStorageProvider implements StorageProvider {
     }
   }
 
-  async getDownloadSignedUrl(storageKey: string, patientProfileId: string): Promise<string> {
+  async getDownloadSignedUrl(storageKey: string, patientProfileId: string, _contentType?: string): Promise<string> {
     validateStorageKey(storageKey, patientProfileId);
 
     const item = this.objects.get(storageKey);

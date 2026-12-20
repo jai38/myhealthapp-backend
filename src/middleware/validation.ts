@@ -11,5 +11,5 @@ export interface FieldError {
  * shape. The older per-route `details` stay beside it so no existing client breaks.
  */
 export function fieldErrors(error: ZodError): FieldError[] {
-  return error.errors.map((e) => ({ path: e.path.join('.'), message: e.message }));
+  return error.issues.map((e) => ({ path: e.path.join('.'), message: e.message }));
 }

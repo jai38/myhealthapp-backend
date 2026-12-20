@@ -3,6 +3,9 @@ import { z } from 'zod';
 import { AuthError, AuthProviderAdapter } from './auth-adapter.js';
 import { fieldErrors } from '../../middleware/validation.js';
 import type { PatientProfileRepository } from './patient-profile-repository.js';
+import { isKnownNotice } from '../legal/notices.js';
+import { isUuid } from '../../middleware/ids.js';
+import { clientIp } from '../phone-auth/routes.js';
 import type { PhoneAuthService } from '../phone-auth/phone-auth-service.js';
 
 // bcrypt only uses the first 72 bytes, so longer passwords would be silently truncated.
@@ -15,6 +18,9 @@ const signupSchema = z.object({
   email: z.string().email('Invalid email address').max(254),
   password: passwordSchema,
   fullName: z.string().max(200).optional(),
+  // H3: the same terms and health-data consent a phone account gives, checked against the server's notice registry (EG-04).
+  termsVersion: z.string().trim().min(1).max(40),
+  healthDataConsentVersion: z.string().trim().min(1).max(40),
 });
 
 const loginSchema = z.object({
@@ -33,11 +39,16 @@ export interface AuthRouterOptions {
   phoneAuth?: PhoneAuthService;
 }
 
+function sendRateLimited(res: Response, retryAfterSeconds: number): void {
+  res.setHeader('Retry-After', String(Math.max(1, retryAfterSeconds)));
+  res.status(429).json({ error: { code: 'RATE_LIMITED', message: 'Too many attempts. Try again later.', details: { retryAfterSeconds } } });
+}
+
 function validationError(res: Response, error: z.ZodError): void {
   res.status(400).json({
     error: {
       code: 'VALIDATION_ERROR',
-      message: error.errors.map((e) => e.message).join(', '),
+      message: error.issues.map((e) => e.message).join(', '),
       fields: fieldErrors(error),
     },
   });
@@ -61,7 +72,17 @@ export function createAuthRouter(
       }
 
       const { email, password, fullName } = parsed.data;
+      if (!isKnownNotice('TERMS', parsed.data.termsVersion) || !isKnownNotice('HEALTH_DATA', parsed.data.healthDataConsentVersion)) {
+        res.status(400).json({ error: { code: 'UNKNOWN_NOTICE_VERSION', message: 'That notice version is not recognised. Update the app.' } });
+        return;
+      }
+      // H3: attempt limits per address and per IP, before any work is done.
+      const limit = await options.phoneAuth?.reserveEmailAuthTry('signup', email, clientIp(req));
+      if (limit && !limit.ok) return sendRateLimited(res, limit.retryAfterSeconds);
       const result = await authAdapter.signUpWithEmail(email, password, fullName);
+      if (result.session && isUuid(result.userId)) {
+        await options.phoneAuth?.recordEmailSignupConsents(result.userId, { termsVersion: parsed.data.termsVersion, healthDataConsentVersion: parsed.data.healthDataConsentVersion });
+      }
 
       const user: Record<string, unknown> = { email };
       if (result.session) {
@@ -91,7 +112,11 @@ export function createAuthRouter(
       }
 
       const { email, password } = parsed.data;
+      // H3: 5 tries per address (then 30 minutes) and 20 per IP (then an hour); a right password clears the address counter.
+      const limit = await options.phoneAuth?.reserveEmailAuthTry('login', email, clientIp(req));
+      if (limit && !limit.ok) return sendRateLimited(res, limit.retryAfterSeconds);
       const session = await authAdapter.signInWithEmail(email, password);
+      if (limit?.ok) await limit.clear();
 
       res.status(200).json({
         data: {

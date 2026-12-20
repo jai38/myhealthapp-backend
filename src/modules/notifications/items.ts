@@ -26,13 +26,14 @@ export const ITEM_TYPES = [
   'family_schedule_changed',
   'family_full_access_request',
   'family_emergency_shared',
+  'recovery_code_changed',
 ] as const;
 export type ItemType = (typeof ITEM_TYPES)[number];
 /**
  * Items about the profile's own login or about who may manage it. Only the owner sees and answers them: a manager's
  * feed leaves them out and any action on one is a 404 for a manager.
  */
-export const OWNER_ONLY_TYPES: readonly ItemType[] = ['new_phone', 'recovery_code_used', 'phone_changed', 'account_restored', 'download_ready', 'family_request', 'family_access_removed', 'family_claimed', 'family_schedule_changed', 'family_full_access_request', 'family_emergency_shared'];
+export const OWNER_ONLY_TYPES: readonly ItemType[] = ['new_phone', 'recovery_code_used', 'phone_changed', 'account_restored', 'download_ready', 'family_request', 'family_access_removed', 'family_claimed', 'family_schedule_changed', 'family_full_access_request', 'family_emergency_shared', 'recovery_code_changed'];
 export const isOwnerOnly = (type: string): boolean => (OWNER_ONLY_TYPES as readonly string[]).includes(type);
 
 export type GroupKind = 'attention' | 'updates';
@@ -57,6 +58,7 @@ export const GROUP_OF: Record<ItemType, GroupKind> = {
   family_schedule_changed: 'updates',
   family_full_access_request: 'attention',
   family_emergency_shared: 'updates',
+  recovery_code_changed: 'attention',
 };
 
 export type DoneReason =
@@ -101,6 +103,7 @@ const OPENS: Record<ItemType, Opens> = {
   course_ended: 'course',
   new_phone: 'signed_in_phones',
   recovery_code_used: 'recovery_code',
+  recovery_code_changed: 'signed_in_phones',
   schedule_back: 'medications_scheduled',
   account_restored: 'profile',
   phone_changed: 'profile',
@@ -203,6 +206,8 @@ export function renderItem(type: ItemType, params: Params, ctx: RenderCtx): { ti
     }
     case 'recovery_code_used':
       return { title: 'Your recovery code was used', detail: 'Make a new one' };
+    case 'recovery_code_changed':
+      return { title: 'Your recovery code was replaced', detail: "If this wasn't you, sign out the other phones" };
     case 'schedule_back':
       return { title: 'Your schedule is back', detail: 'Check your times' };
     case 'account_restored':

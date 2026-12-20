@@ -83,7 +83,7 @@ const freshIp = () => `10.9.${Math.floor(ip / 250)}.${(ip++ % 250) + 1}`;
 const device = (name = 'Test phone', model?: string) => ({ installId: crypto.randomUUID(), name, platform: 'android' as const, ...(model ? { model } : {}) });
 
 async function phoneSignIn(c: Ctx, phone: string, dev = device()) {
-  const r = await request(c.app).post(`${API}/auth/otp/request`).set('X-Forwarded-For', freshIp()).send({ phone, installId: dev.installId, termsVersion: 'terms-2026-11' });
+  const r = await request(c.app).post(`${API}/auth/otp/request`).set('X-Forwarded-For', freshIp()).send({ phone, installId: dev.installId, termsVersion: '2026-11-terms-privacy-v1' });
   expect(r.status).toBe(200);
   const v = await request(c.app).post(`${API}/auth/otp/verify`).send({ requestId: r.body.data.requestId, code: c.wa.lastCodeFor(phone), device: dev });
   expect(v.status).toBe(200);
@@ -91,7 +91,7 @@ async function phoneSignIn(c: Ctx, phone: string, dev = device()) {
   return v.body.data;
 }
 const completeProfile = async (c: Ctx, token: string) => {
-  const r = await request(c.app).put(`${API}/auth/account`).set(bearer(token)).send({ fullName: 'Asha Test', dateOfBirth: '1990-01-01', gender: 'FEMALE', healthDataConsentVersion: 'h-1' });
+  const r = await request(c.app).put(`${API}/auth/account`).set(bearer(token)).send({ fullName: 'Asha Test', dateOfBirth: '1990-01-01', gender: 'FEMALE', healthDataConsentVersion: '2026-11-health-data-v1' });
   expect(r.status).toBe(200);
 };
 /** A phone account with S03 done, signed in on one phone. */
@@ -195,7 +195,7 @@ describe('Phase 8 T1: notifications', () => {
       expect((await request(c.app).put(`${API}/auth/devices/current/push-token`).set(bearer(first)).send({ token: TOKEN1 })).status).toBe(200);
 
       const newDev = device('New phone', 'Pixel 7');
-      const rq = await request(c.app).post(`${API}/auth/otp/request`).set('X-Forwarded-For', freshIp()).send({ phone: A, installId: newDev.installId, termsVersion: 'terms-2026-11' });
+      const rq = await request(c.app).post(`${API}/auth/otp/request`).set('X-Forwarded-For', freshIp()).send({ phone: A, installId: newDev.installId, termsVersion: '2026-11-terms-privacy-v1' });
       const v = await request(c.app).post(`${API}/auth/otp/verify`).send({ requestId: rq.body.data.requestId, code: c.wa.lastCodeFor(A), device: newDev });
       expect(v.body.data.status).toBe('SECOND_FACTOR_REQUIRED');
       expect((await feed(c, first)).count).toBe(0); // nothing until the new phone is actually in

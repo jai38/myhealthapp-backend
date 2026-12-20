@@ -116,12 +116,12 @@ describe('Phase 6: health profile and allergies (tasks 5 and 6)', () => {
       const sender = new MemoryWhatsAppSender();
       const phoneAuth = new PhoneAuthService({ store: asSystem(new PrismaPhoneAuthStore(getPrismaClient())), sender, hmacSecret: env.OTP_HMAC_SECRET, jwtSecret: env.JWT_SECRET, dailyCap: 10 });
       const phoneApp = createApp({ phoneAuthService: phoneAuth });
-      const r = await request(phoneApp).post(`${API}/auth/otp/request`).send({ phone: '9876500001', installId: crypto.randomUUID(), termsVersion: 't' });
+      const r = await request(phoneApp).post(`${API}/auth/otp/request`).send({ phone: '9876500001', installId: crypto.randomUUID(), termsVersion: '2026-11-terms-privacy-v1' });
       const v = await request(phoneApp).post(`${API}/auth/otp/verify`).send({ requestId: r.body.data.requestId, code: sender.lastCodeFor('+919876500001'), device: { installId: crypto.randomUUID(), name: 'p', platform: 'android' } });
       const token = `Bearer ${v.body.data.accessToken}`;
       // Before S03, health data routes are closed (Phase 5 account gate).
       expect((await request(phoneApp).get(`${API}/patient/health-profile`).set('Authorization', token)).status).toBe(403);
-      await request(phoneApp).put(`${API}/auth/account`).set('Authorization', token).send({ fullName: 'Asha Test', dateOfBirth: '1990-05-01', gender: 'FEMALE', healthDataConsentVersion: 'h' });
+      await request(phoneApp).put(`${API}/auth/account`).set('Authorization', token).send({ fullName: 'Asha Test', dateOfBirth: '1990-05-01', gender: 'FEMALE', healthDataConsentVersion: '2026-11-health-data-v1' });
       const res = await request(phoneApp).get(`${API}/patient/health-profile`).set('Authorization', token);
       expect(res.body.data.completeness).toEqual({ done: 4, total: 8, missing: ['height', 'weight', 'bloodGroup', 'allergies'] });
       await request(phoneApp).put(`${API}/patient/health-profile`).set('Authorization', token).send({ height: { value: 163, unit: 'cm' } });

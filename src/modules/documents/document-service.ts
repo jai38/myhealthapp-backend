@@ -140,7 +140,7 @@ export class DocumentService {
    */
   async getSignedPreviewUrl(patientProfileId: string, documentId: string): Promise<string> {
     const doc = await this.getDocument(patientProfileId, documentId);
-    return this.storageProvider.getDownloadSignedUrl(doc.storageKey, patientProfileId);
+    return this.storageProvider.getDownloadSignedUrl(doc.storageKey, patientProfileId, doc.mimeType);
   }
 
   /**

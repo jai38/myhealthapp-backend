@@ -763,6 +763,9 @@ model ConsentRecord {
   /// GRANTED (the default) or WITHDRAWN. The latest row of a kind is the current answer.
   action     ConsentAction @default(GRANTED)
   acceptedAt DateTime    @default(now()) @map("accepted_at")
+  /// EG-04: SHA-256 of the text of the notice version accepted, and its language (from the server's notice registry). Null on rows made before the registry.
+  textSha256 String?     @map("text_sha256")
+  language   String?
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 

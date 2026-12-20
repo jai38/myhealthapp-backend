@@ -19,7 +19,7 @@ import { sys } from './db.js';
 
 export const API = '/api/v1';
 export const NOTICE = 'family-notice-1';
-export const TERMS = 'terms-2026-11';
+export const TERMS = '2026-11-terms-privacy-v1';
 
 export class RecordingPush implements PushSender {
   readonly enabled = true;

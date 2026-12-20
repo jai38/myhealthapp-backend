@@ -103,8 +103,8 @@ describe('Invariant: no health data in logs', () => {
     const app = createApp({ authAdapter: adapter });
     const tokens: string[] = [];
     try {
-      await request(app).post(`${API}/auth/signup`).send({ email: PLANTED_EMAIL, password: PASSWORD, fullName: PLANTED_NAME });
-      await request(app).post(`${API}/auth/signup`).send({ email: PLANTED_EMAIL, password: PASSWORD, fullName: PLANTED_NAME });
+      await request(app).post(`${API}/auth/signup`).send({ termsVersion: '2026-11-terms-privacy-v1', healthDataConsentVersion: '2026-11-health-data-v1', email: PLANTED_EMAIL, password: PASSWORD, fullName: PLANTED_NAME });
+      await request(app).post(`${API}/auth/signup`).send({ termsVersion: '2026-11-terms-privacy-v1', healthDataConsentVersion: '2026-11-health-data-v1', email: PLANTED_EMAIL, password: PASSWORD, fullName: PLANTED_NAME });
       await request(app).post(`${API}/auth/login`).send({ email: PLANTED_EMAIL, password: 'wrong-password' });
       const login = await request(app).post(`${API}/auth/login`).send({ email: PLANTED_EMAIL, password: PASSWORD });
       tokens.push(login.body.data.session.accessToken, login.body.data.session.refreshToken);
@@ -125,7 +125,7 @@ describe('Invariant: audit records hold IDs and action codes only', () => {
   it('audit rows written by real auth flows contain only the allowed columns and no planted text', async () => {
     const app = createApp({ authAdapter: asSystem(new DatabaseAuthProviderAdapter(getPrismaClient())) });
 
-    await request(app).post(`${API}/auth/signup`).send({ email: PLANTED_EMAIL, password: PASSWORD, fullName: PLANTED_NAME });
+    await request(app).post(`${API}/auth/signup`).send({ termsVersion: '2026-11-terms-privacy-v1', healthDataConsentVersion: '2026-11-health-data-v1', email: PLANTED_EMAIL, password: PASSWORD, fullName: PLANTED_NAME });
     const login = await request(app).post(`${API}/auth/login`).send({ email: PLANTED_EMAIL, password: PASSWORD });
     await request(app).post(`${API}/auth/refresh`).send({ refreshToken: login.body.data.session.refreshToken });
     await asSystem(new DatabaseAuthProviderAdapter(getPrismaClient())).deleteAccount(login.body.data.user.id);

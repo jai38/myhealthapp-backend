@@ -36,7 +36,8 @@ import { checkIfMatch, type IfMatch } from '../../middleware/if-match.js';
 
 const DISABLED_SMS = new DisabledSmsSender();
 /** Phase 10 D7: the version stored with an AI reading switch. The switch has no text of its own yet; the lawyer decides (O2). */
-export const AI_READING_CONSENT_VERSION = 'ai-reading-1';
+export { AI_READING_CONSENT_VERSION } from '../legal/notices.js';
+import { AI_READING_CONSENT_VERSION } from '../legal/notices.js';
 const DEFAULT_SMS_DAILY_CAP = 500;
 
 export type DevicePlatform = 'ios' | 'android' | 'web' | 'other';
@@ -292,7 +293,7 @@ export class PhoneAuthService {
 
     const code = isTestNumber ? this.opts.fixedCode! : generateOtpCode(L.codeLength);
 
-    await store.cancelOpenOtpRequests(phoneHmac, now);
+    await store.cancelOpenOtpRequests(phoneHmac, installIdHmac, now);
     const row = await store.createOtpRequest(
       {
         phoneHmac,
@@ -359,7 +360,7 @@ export class PhoneAuthService {
       return { ok: false, error: 'RATE_LIMITED', reason: 'DAILY_LIMIT', retryAfterSeconds: Math.ceil((nextDay - t) / 1000) };
     }
 
-    const numberLimit = await this.numberLimit(phoneHmac, now, isTestNumber);
+    const numberLimit = await this.numberLimit(phoneHmac, now, isTestNumber, { installIdHmac, ipHmac });
     if (numberLimit) return { ok: false, error: 'RATE_LIMITED', ...numberLimit };
 
     // Windows exclude their far edge: a request exactly a window old no longer counts.
@@ -410,6 +411,7 @@ export class PhoneAuthService {
     phoneHmac: string,
     now: Date,
     isTestNumber = false,
+    asker?: { installIdHmac: string; ipHmac: string },
   ): Promise<{ reason: 'RESEND_TOO_SOON' | 'TOO_MANY_CODES' | 'NUMBER_LOCKED'; retryAfterSeconds: number } | null> {
     const { store } = this.opts;
     const t = now.getTime();
@@ -418,10 +420,19 @@ export class PhoneAuthService {
 
     // Dev test numbers (fixed code, nothing sent) skip the 10-minute and 24-hour code caps and the
     // locked-codes lock, so testing the app can't lock them out. The resend gap still applies.
-    const locked = isTestNumber ? [] : await store.lockedOtpRequestTimes(phoneHmac, daySince);
-    if (locked.length >= L.maxLockedCodesPerNumberPerDay) {
-      const latest = locked[locked.length - 1]!.getTime();
+    // M1: a locked code is only a mark against whoever asked for it. A stranger who burns the victim's codes locks
+    // their own install and IP out of that number for a day, not the owner. Locked codes from several different IPs in an
+    // hour (a guessing attack spread out) lock the number for everyone, for an hour.
+    const locked = isTestNumber ? [] : await store.lockedOtpRequests(phoneHmac, daySince);
+    const mine = asker ? locked.filter((r) => r.installIdHmac === asker.installIdHmac || r.ipHmac === asker.ipHmac) : [];
+    if (mine.length >= L.maxLockedCodesPerNumberPerDay) {
+      const latest = mine[mine.length - 1]!.createdAt.getTime();
       return { reason: 'NUMBER_LOCKED', retryAfterSeconds: secs(latest + L.numberDayWindowSeconds * 1000 - t) };
+    }
+    const lastHour = locked.filter((r) => r.createdAt.getTime() > t - L.numberWideLockSeconds * 1000);
+    if (new Set(lastHour.map((r) => r.ipHmac)).size >= L.maxLockedIpsPerNumberPerHour) {
+      const latest = lastHour[lastHour.length - 1]!.createdAt.getTime();
+      return { reason: 'NUMBER_LOCKED', retryAfterSeconds: secs(latest + L.numberWideLockSeconds * 1000 - t) };
     }
 
     const day = await store.otpRequestTimes(phoneHmac, daySince);
@@ -444,8 +455,8 @@ export class PhoneAuthService {
   }
 
   /** Seconds until this number may ask for a new code (0 when it can now). */
-  private async secondsUntilNextCode(phoneHmac: string, now: Date, phoneE164: string): Promise<number> {
-    return (await this.numberLimit(phoneHmac, now, this.isFixedCodeNumber(phoneE164)))?.retryAfterSeconds ?? 0;
+  private async secondsUntilNextCode(phoneHmac: string, now: Date, phoneE164: string, asker?: { installIdHmac: string; ipHmac: string }): Promise<number> {
+    return (await this.numberLimit(phoneHmac, now, this.isFixedCodeNumber(phoneE164), asker))?.retryAfterSeconds ?? 0;
   }
 
   /** Deletes code requests (and the numbers in them) older than a day. Run hourly by the API. */
@@ -504,7 +515,7 @@ export class PhoneAuthService {
     const locked = async (): Promise<VerifyCodeResult> => ({
       ok: false,
       error: 'LOCKED',
-      retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now, row.phoneE164),
+      retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now, row.phoneE164, { installIdHmac: row.installIdHmac, ipHmac: row.ipHmac }),
     });
     if (row.attempts >= L.maxAttemptsPerCode) return locked();
 
@@ -624,7 +635,7 @@ export class PhoneAuthService {
     const row = await store.getOtpRequest(input.requestId);
     if (!row || row.purpose !== input.purpose || row.userId !== input.userId || row.subjectId !== input.subjectId) return { ok: false, error: 'NOT_FOUND' };
     if (row.consumedAt || row.cancelledAt || row.expiresAt.getTime() <= now.getTime()) return { ok: false, error: 'CODE_EXPIRED' };
-    const locked = async () => ({ ok: false as const, error: 'LOCKED' as const, retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now, row.phoneE164) });
+    const locked = async () => ({ ok: false as const, error: 'LOCKED' as const, retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now, row.phoneE164, { installIdHmac: row.installIdHmac, ipHmac: row.ipHmac }) });
     if (row.attempts >= L.maxAttemptsPerCode) return locked();
     const attempts = await store.reserveAttempt(row.id, now);
     if (attempts === null) {
@@ -1023,7 +1034,7 @@ export class PhoneAuthService {
     // Nobody else's request, and no other kind of code, is visible here (rule 4).
     if (!row || row.purpose !== 'CURRENT_NUMBER' || row.userId !== input.userId) return { ok: false, error: 'NOT_FOUND' };
     if (row.consumedAt || row.cancelledAt || row.expiresAt.getTime() <= now.getTime()) return { ok: false, error: 'CODE_EXPIRED' };
-    const locked = async () => ({ ok: false as const, error: 'LOCKED' as const, retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now, row.phoneE164) });
+    const locked = async () => ({ ok: false as const, error: 'LOCKED' as const, retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now, row.phoneE164, { installIdHmac: row.installIdHmac, ipHmac: row.ipHmac }) });
     if (row.attempts >= L.maxAttemptsPerCode) return locked();
     const attempts = await store.reserveAttempt(row.id, now);
     if (attempts === null) {
@@ -1049,6 +1060,7 @@ export class PhoneAuthService {
   async proveWithRecoveryCode(input: { userId: string; deviceId: string; recoveryCode: unknown; installId?: string; ip: string }): Promise<
     | { ok: true; proofToken: string; expiresInSeconds: number }
     | { ok: false; error: 'NO_RECOVERY_CODE' }
+    | { ok: false; error: 'RECOVERY_CODE_TOO_NEW' }
     | { ok: false; error: 'WRONG_RECOVERY_CODE'; attemptsLeft: number }
     | { ok: false; error: 'LOCKED'; retryAfterSeconds: number }
   > {
@@ -1056,6 +1068,10 @@ export class PhoneAuthService {
     const now = this.now();
     const user = await store.getUser(input.userId);
     if (!user?.recoveryCodeHmac) return { ok: false, error: 'NO_RECOVERY_CODE' };
+    // H1: a code made in the last 24 hours is not proof of anything yet: someone holding a session could have just made it.
+    if (user.recoveryCodeCreatedAt && now.getTime() - user.recoveryCodeCreatedAt.getTime() < L.recoveryCodeProofAfterSeconds * 1000) {
+      return { ok: false, error: 'RECOVERY_CODE_TOO_NEW' };
+    }
     const keys = [this.userTryKey(user.id), ...this.wideTryKeys(input.installId, input.ip)];
     const tries = await this.reserveRecoveryTries(keys, now);
     if (!tries.ok) {
@@ -1129,7 +1145,7 @@ export class PhoneAuthService {
     // Someone else's change request, or any other kind of code, is not found (rule 4).
     if (!row || row.purpose !== 'PHONE_CHANGE' || row.userId !== input.userId) return { ok: false, error: 'NOT_FOUND' };
     if (row.consumedAt || row.cancelledAt || row.expiresAt.getTime() <= now.getTime()) return { ok: false, error: 'CODE_EXPIRED' };
-    const locked = async () => ({ ok: false as const, error: 'LOCKED' as const, retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now, row.phoneE164) });
+    const locked = async () => ({ ok: false as const, error: 'LOCKED' as const, retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now, row.phoneE164, { installIdHmac: row.installIdHmac, ipHmac: row.ipHmac }) });
     if (row.attempts >= L.maxAttemptsPerCode) return locked();
     const attempts = await store.reserveAttempt(row.id, now);
     if (attempts === null) {
@@ -1275,7 +1291,7 @@ export class PhoneAuthService {
     ) {
       return { ok: false, error: 'CODE_EXPIRED' };
     }
-    const locked = async () => ({ ok: false as const, error: 'LOCKED' as const, retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now, row.phoneE164) });
+    const locked = async () => ({ ok: false as const, error: 'LOCKED' as const, retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now, row.phoneE164, { installIdHmac: row.installIdHmac, ipHmac: row.ipHmac }) });
     if (row.attempts >= L.maxAttemptsPerCode) return locked();
     const attempts = await store.reserveAttempt(row.id, now);
     if (attempts === null) {
@@ -1356,12 +1372,35 @@ export class PhoneAuthService {
     return revoked;
   }
 
-  /** Makes a new recovery code (replacing any old one) and returns it once. It is unconfirmed until the tick. */
-  async createRecoveryCode(userId: string): Promise<string> {
+  /**
+   * Makes a new recovery code and returns it once. H1 (December 2026 review): REPLACING a code needs fresh proof that
+   * the person holds the current number (the `changeToken` from a code sent to it). A stolen session alone can't swap
+   * the owner's saved code for one it knows. Making the first code (or one after the old one was used up) replaces
+   * nothing, so it needs no proof. A replacement tells the bell and the account's other phones.
+   */
+  async createRecoveryCode(
+    userId: string,
+    deviceId: string,
+    changeToken?: string,
+  ): Promise<{ ok: true; code: string } | { ok: false; error: 'PROOF_REQUIRED' | 'PROOF_NOT_FOUND' | 'PROOF_EXPIRED' }> {
+    const { store } = this.opts;
+    const now = this.now();
+    const user = await store.getUser(userId);
+    if (!user) return { ok: false, error: 'PROOF_REQUIRED' };
+    const replacing = user.recoveryCodeHmac !== null;
+    if (replacing) {
+      if (!changeToken) return { ok: false, error: 'PROOF_REQUIRED' };
+      const proof = await this.ownProof(changeToken, userId, deviceId, now);
+      if (!proof.ok) return proof;
+      // Only a code sent to the current number counts. A recovery code (which this very call would replace) does not.
+      if (proof.proof.method !== 'CURRENT_NUMBER_CODE') return { ok: false, error: 'PROOF_REQUIRED' };
+      if (!(await store.consumeProof(proof.proof.id, userId, now))) return { ok: false, error: 'PROOF_EXPIRED' };
+    }
     const code = generateRecoveryCode();
-    await this.opts.store.setRecoveryCode(userId, this.hasher.hash('recovery', normalizeRecoveryCode(code)!), this.now());
-    await this.opts.store.audit(userId, 'RECOVERY_CODE_CREATED', 'USER', userId);
-    return code;
+    await store.setRecoveryCode(userId, this.hasher.hash('recovery', normalizeRecoveryCode(code)!), now);
+    await store.audit(userId, replacing ? 'RECOVERY_CODE_REPLACED' : 'RECOVERY_CODE_CREATED', 'USER', userId);
+    if (replacing) await this.emit({ type: 'recovery_code_changed', userId, patientProfileId: user.patientProfileId, at: now, currentDeviceId: deviceId });
+    return { ok: true, code };
   }
 
   /** PR-04 / A02: "I've saved my recovery code". Null when the account has no code to confirm. */
@@ -1465,6 +1504,42 @@ export class PhoneAuthService {
   }
 
   /** POST /auth/account/consents/health-data (D7): agree again (after a withdrawal, or to a newer text). Add-only. */
+  // -------------------------------------------------------------------------
+  // H3: the email-and-password routes share the phone flow's counters and consent record
+  // -------------------------------------------------------------------------
+
+  /**
+   * Reserves one try for an email sign-up or sign-in before it is made, per address and per IP, with the same
+   * keyed-hash counters as recovery codes (nothing readable is stored). A wrong password isn't separated from a
+   * right one here: the caller clears the address counter after a success. Five tries per address lock it for 30
+   * minutes; 20 sign-in tries (5 sign-ups) per IP lock it for an hour.
+   */
+  async reserveEmailAuthTry(action: 'login' | 'signup', email: string, ip: string): Promise<{ ok: true; clear: () => Promise<void> } | { ok: false; retryAfterSeconds: number }> {
+    const emailKey = this.hasher.hash('email_limit', `${action}:email:${email.trim().toLowerCase()}`);
+    const ipKey = this.hasher.hash('email_limit', `${action}:ip:${ip}`);
+    const keys = [
+      { key: emailKey, max: action === 'login' ? L.maxRecoveryAttempts : 3, lock: L.recoveryLockSeconds },
+      { key: ipKey, max: action === 'login' ? L.maxRecoveryAttemptsPerIp : 5, lock: L.recoveryWideLockSeconds },
+    ];
+    const tries = await this.reserveRecoveryTries(keys, this.now());
+    if (!tries.ok) return { ok: false, retryAfterSeconds: tries.retryAfterSeconds };
+    return { ok: true, clear: () => this.clearRecoveryTries([{ key: emailKey }]) };
+  }
+
+  /** H3: an email account that signs up records the terms and health-data consent the app showed, like a phone account. */
+  async recordEmailSignupConsents(userId: string, input: { termsVersion: string; healthDataConsentVersion: string }): Promise<void> {
+    const now = this.now();
+    await this.opts.store.addConsent(userId, 'TERMS', input.termsVersion, now);
+    await this.opts.store.addConsent(userId, 'HEALTH_DATA', input.healthDataConsentVersion, now);
+    await this.opts.store.audit(userId, 'CONSENT_GRANTED', 'CONSENT');
+  }
+
+  /** H3: whether the account's latest terms and health-data answers are both GRANTED. */
+  async hasRequiredConsents(userId: string): Promise<boolean> {
+    const [terms, health] = await Promise.all([this.opts.store.latestConsent(userId, 'TERMS'), this.opts.store.latestConsent(userId, 'HEALTH_DATA')]);
+    return terms?.action === 'GRANTED' && health?.action === 'GRANTED';
+  }
+
   async grantHealthDataConsent(userId: string, version: string): Promise<{ version: string; recordedAt: string }> {
     const now = this.now();
     await this.opts.store.addConsent(userId, 'HEALTH_DATA', version, now, 'GRANTED');

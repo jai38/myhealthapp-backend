@@ -114,7 +114,7 @@ describe('Phase 12 B2: child profiles (switch on and off)', () => {
   it('under-18 sign-up is still refused (A04 regression)', async () => {
     const w = buildFamilyWorld({ childSwitch: true });
     const kid = await w.signIn(nextPhone(), { complete: false, name: 'Kid Test' });
-    const r = await request(w.app).put(`${API}/auth/account`).set('Authorization', `Bearer ${kid.token}`).send({ fullName: 'Kid Test', dateOfBirth: '2015-01-01', gender: 'FEMALE', healthDataConsentVersion: 'v1' });
+    const r = await request(w.app).put(`${API}/auth/account`).set('Authorization', `Bearer ${kid.token}`).send({ fullName: 'Kid Test', dateOfBirth: '2015-01-01', gender: 'FEMALE', healthDataConsentVersion: '2026-11-health-data-v1' });
     expect(r.status).toBeGreaterThanOrEqual(400);
     expect(r.status).toBeLessThan(500);
   });

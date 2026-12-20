@@ -22,8 +22,8 @@ const SECRET = env.OTP_HMAC_SECRET;
 const NUMBER = '9876500001';
 const E164 = '+919876500001';
 const OTHER = '9876500002';
-const TERMS = 'terms-2026-11';
-const CONSENT = 'health-2026-11';
+const TERMS = '2026-11-terms-privacy-v1';
+const CONSENT = '2026-11-health-data-v1';
 
 /** Reads the rows the sign-in flow wrote, as Postgres holds them. */
 const db = {
@@ -181,13 +181,23 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
     });
 
     it('a resend cancels the old code', async () => {
-      const first = await requestCode(w);
+      const install = crypto.randomUUID();
+      const first = await requestCode(w, NUMBER, install);
       const oldCode = w.sender.lastCodeFor(E164)!;
       advance(w, 31);
-      const second = await requestCode(w);
+      const second = await requestCode(w, NUMBER, install);
       const newCode = w.sender.lastCodeFor(E164)!;
       expect((await verify(w, first.body.data.requestId, oldCode)).status).toBe(410);
       expect((await verify(w, second.body.data.requestId, newCode)).status).toBe(200);
+    });
+
+    it('M1: a code asked for by another phone does not cancel this one: both stay valid', async () => {
+      const owner = await requestCode(w, NUMBER, crypto.randomUUID());
+      const ownerCode = w.sender.lastCodeFor(E164)!;
+      advance(w, 31);
+      const stranger = await requestCode(w, NUMBER, crypto.randomUUID());
+      expect(stranger.status).toBe(200);
+      expect((await verify(w, owner.body.data.requestId, ownerCode)).status).toBe(200);
     });
 
     it('refuses the fourth attempt after three wrong codes, even with the right code', async () => {
@@ -303,10 +313,12 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       expect((await requestCode(w)).status).toBe(200); // one locked code: still allowed
       advance(w, 31);
       await lockOneCode();
-      const res = await requestCode(w, NUMBER, crypto.randomUUID(), '198.51.100.9');
+      // M1: the lock is on whoever asked for the locked codes (here: the same address, with a new install id). Anyone else is not locked.
+      const res = await requestCode(w, NUMBER, crypto.randomUUID());
       expect(res.status).toBe(429);
       expect(res.body.error.details.reason).toBe('NUMBER_LOCKED');
       expect(res.body.error.details.retryAfterSeconds).toBeGreaterThan(24 * 3600 - 120);
+      expect((await requestCode(w, NUMBER, crypto.randomUUID(), '198.51.100.9')).status).toBe(200);
       advance(w, res.body.error.details.retryAfterSeconds);
       expect((await requestCode(w)).status).toBe(200);
     });
@@ -319,7 +331,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       expect(again.body.error.details.retryAfterSeconds).toBeGreaterThan(24 * 3600 - 120);
     });
 
-    it('caps guesses: at most 2 locked codes, so about 8 wrong guesses a day on one number', async () => {
+    it('caps guesses: even rotating installs and IPs, three locked codes lock the number for everyone for an hour (M1)', async () => {
       let guesses = 0;
       for (let round = 0; round < 10; round++) {
         const req = await requestCode(w, NUMBER, crypto.randomUUID(), `198.51.100.${round}`);
@@ -330,7 +342,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
         }
         advance(w, 31);
       }
-      expect(guesses).toBeLessThanOrEqual(6);
+      expect(guesses).toBeLessThanOrEqual(9);
     });
   });
 
