@@ -44,5 +44,6 @@ export function worldCounts(w: World): Record<string, number> {
     grants: w.grants.length,
     grantEvents: w.grantEvents.length,
     profileInvites: w.profileInvites.length,
+    consents: w.consents.length,
   };
 }

@@ -1,0 +1,101 @@
+name: Dev data tools
+
+# Manual only. Runs the dev seed tools as a one-off ECS task on DEV, exactly the way deploy-aws-dev.yml runs its seed
+# task (same role, cluster, network and security group). It never targets prod: the guard below refuses anything that is not
+# dev, and the seed script itself refuses prod again (--target dev, schema=dev, DEPLOYMENT_ENV=dev).
+# The task uses the latest registered revision of the dev seed family, so run "Deploy to AWS (dev)" first when the image
+# has to carry newer seed code.
+#   reset-all     reset and reseed every seeded persona and the whole test-number block (removes random accounts too)
+#   add-random    add `count` random synthetic accounts on the lowest free numbers from +91 99999 00100 up
+#   reset-number  remove the account on one reserved number (+91 99999 0xxxx); a persona is re-created
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "What to run on dev"
+        type: choice
+        options: ["reset-all", "add-random", "reset-number"]
+        default: "add-random"
+      count:
+        description: "add-random: how many accounts (1 to 500)"
+        type: string
+        default: "10"
+      number:
+        description: "reset-number: the number, +91 99999 0xxxx in E.164 (for example +919999900011)"
+        type: string
+        default: ""
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-aws-dev
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  AWS_DEPLOY_ROLE_ARN: ${{ vars.DEV_AWS_DEPLOY_ROLE_ARN }}
+  ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+  ECS_SEED_FAMILY: ${{ vars.DEV_ECS_SEED_FAMILY }}
+  SUBNETS: ${{ vars.MIGRATE_SUBNETS }}
+  SECURITY_GROUP: ${{ vars.DEV_MIGRATE_SECURITY_GROUP || vars.MIGRATE_SECURITY_GROUP }}
+
+jobs:
+  run:
+    name: Run on dev
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the inputs and that the target is dev
+        env:
+          ACTION: ${{ inputs.action }}
+          COUNT: ${{ inputs.count }}
+          NUMBER: ${{ inputs.number }}
+        run: |
+          set -euo pipefail
+          [ -n "${ECS_SEED_FAMILY:-}" ] && [ -n "${AWS_DEPLOY_ROLE_ARN:-}" ] || { echo "The dev seed family and the dev deploy role must both be set; refusing."; exit 1; }
+          case "$ECS_SEED_FAMILY" in *dev*) ;; *) echo "The seed task family is not a dev one; refusing."; exit 1;; esac
+          case "$ACTION" in
+            reset-all) ;;
+            add-random)
+              case "$COUNT" in (''|*[!0-9]*) echo "count must be a whole number"; exit 1;; esac
+              if [ "$COUNT" -lt 1 ] || [ "$COUNT" -gt 500 ]; then echo "count must be 1 to 500"; exit 1; fi ;;
+            reset-number)
+              echo "$NUMBER" | grep -Eq '^\+91999990[0-9]{4}$' || { echo "number must be in the reserved block +91 99999 0xxxx (E.164)"; exit 1; } ;;
+            *) echo "Unknown action"; exit 1 ;;
+          esac
+
+      - name: Configure AWS credentials (OIDC, dev role)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Check the seed task is a dev task
+        run: |
+          set -euo pipefail
+          env_value=$(aws ecs describe-task-definition --task-definition "$ECS_SEED_FAMILY" \
+            --query "taskDefinition.containerDefinitions[0].environment[?name=='DEPLOYMENT_ENV'].value | [0]" --output text)
+          if [ "$env_value" != "dev" ] && [ "$env_value" != "None" ]; then echo "The seed task sets DEPLOYMENT_ENV=${env_value}; refusing."; exit 1; fi
+
+      - name: Run the one-shot seed task and wait for it
+        env:
+          ACTION: ${{ inputs.action }}
+          COUNT: ${{ inputs.count }}
+          NUMBER: ${{ inputs.number }}
+        run: |
+          set -euo pipefail
+          case "$ACTION" in
+            reset-all)    cmd=$(jq -cn '["node","dist/scripts/seed-dev/index.js","--target","dev","--reset"]') ;;
+            add-random)   cmd=$(jq -cn --arg n "$COUNT" '["node","dist/scripts/seed-dev/index.js","--target","dev","--add-random",$n]') ;;
+            reset-number) cmd=$(jq -cn --arg p "$NUMBER" '["node","dist/scripts/seed-dev/index.js","--target","dev","--reset-number",$p]') ;;
+          esac
+          overrides=$(jq -cn --argjson cmd "$cmd" '{containerOverrides:[{name:"seed",command:$cmd}]}')
+          arn=$(aws ecs run-task --cluster "$ECS_CLUSTER" --launch-type FARGATE --task-definition "$ECS_SEED_FAMILY" \
+            --network-configuration "awsvpcConfiguration={subnets=[${SUBNETS}],securityGroups=[${SECURITY_GROUP}],assignPublicIp=ENABLED}" \
+            --overrides "$overrides" --query 'tasks[0].taskArn' --output text)
+          aws ecs wait tasks-stopped --cluster "$ECS_CLUSTER" --tasks "$arn"
+          code=$(aws ecs describe-tasks --cluster "$ECS_CLUSTER" --tasks "$arn" --query 'tasks[0].containers[0].exitCode' --output text)
+          if [ "$code" != "0" ]; then echo "Task failed with exit code ${code}; see its CloudWatch log group."; exit 1; fi
+          echo "Done: ${ACTION}."
