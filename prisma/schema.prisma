@@ -1698,6 +1698,12 @@ model ProfileClaim {
   claimedByUserId   String?            @map("claimed_by_user_id") @db.Uuid
   claimedAt         DateTime?          @map("claimed_at")
   createdAt         DateTime           @default(now()) @map("created_at")
+  /// Hash of the one-time handover code shown to the guardian who started the handover. Never the code itself.
+  codeHash          String?            @map("code_hash")
+  /// With a second guardian, the claim can't complete before this time, so the other guardian can object.
+  claimableAfter    DateTime?          @map("claimable_after")
+  /// Who ended it, when it was cancelled by a guardian (no foreign key: a plain id for the record).
+  cancelledByUserId String?            @map("cancelled_by_user_id") @db.Uuid
 
   patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
 

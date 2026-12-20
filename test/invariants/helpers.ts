@@ -233,7 +233,7 @@ export async function seedPatientA(w: World): Promise<PatientAResources> {
 
   const note = await sys(() =>
     getPrismaClient().notification.create({
-      data: { patientProfileId: w.A.patientProfileId, type: 'recovery_code_used', groupKind: 'attention', dedupeKey: 'seed:recovery_code_used' },
+      data: { patientProfileId: w.A.patientProfileId, type: 'schedule_back', groupKind: 'attention', dedupeKey: 'seed:schedule_back' },
     }),
   );
 

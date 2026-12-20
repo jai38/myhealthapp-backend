@@ -65,6 +65,15 @@ export class FamilyService {
 
   // ---------------------------------------------------------------- small helpers
 
+  /** Runs `fn` and answers no sooner than the floor, so the time taken doesn't depend on whether a number is registered. */
+  private async withFloor<T>(fn: () => Promise<T>): Promise<T> {
+    const started = Date.now();
+    const out = await fn();
+    const wait = LIM.responseFloorMs - (Date.now() - started);
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    return out;
+  }
+
   private async lockUser(tx: Tx, id: string): Promise<void> {
     await tx.$queryRaw`SELECT id FROM users WHERE id = ${id}::uuid FOR UPDATE`;
   }
@@ -156,6 +165,9 @@ export class FamilyService {
    * the caller can't tell those apart either.
    */
   async requestAccess(userId: string, input: { phone: unknown; accessLevel: AccessLevel }): Promise<NumberReply & { shareText: string }> {
+    return this.withFloor(() => this.requestAccessNow(userId, input));
+  }
+  private async requestAccessNow(userId: string, input: { phone: unknown; accessLevel: AccessLevel }): Promise<NumberReply & { shareText: string }> {
     const e164 = this.parse(input.phone);
     const hmac = this.opts.phoneAuth.phoneHash(e164);
     const name = await this.nameOf(userId);
@@ -516,8 +528,13 @@ export class FamilyService {
       const mine = await this.prisma.profileGrant.findFirst({ where: { patientProfileId: target, granteeUserId: userId, role: 'GUARDIAN', status: 'ACTIVE' }, select: { id: true } });
       if (!mine) throw notFound();
     }
-    const grants = await this.prisma.profileGrant.findMany({ where: { patientProfileId: target, status: { in: [...LIVE] } }, orderBy: { createdAt: 'asc' } });
-    const entries = [];
+    // A guardian never sees who a pending second-guardian invite went to, only the masked number, so the list can't
+    // show whether the number is registered (Lead decision 2). The name appears once they consent.
+    const grants = await this.prisma.profileGrant.findMany({
+      where: { patientProfileId: target, status: { in: [...LIVE] }, ...(isOwner ? {} : { NOT: { role: 'GUARDIAN', status: 'PENDING' } }) },
+      orderBy: { createdAt: 'asc' },
+    });
+    const entries: Record<string, unknown>[] = [];
     for (const g of grants) {
       entries.push({
         grantId: g.id,
@@ -534,6 +551,28 @@ export class FamilyService {
         canRemove: isOwner ? true : g.granteeUserId === userId,
         needsDecision: isOwner && g.status === 'PENDING_OWNER_DECISION',
       });
+    }
+    if (!isOwner) {
+      const invites = await this.prisma.profileInvite.findMany({ where: { patientProfileId: target, kind: 'SECOND_GUARDIAN', status: 'PENDING', expiresAt: { gt: this.now() } }, orderBy: { createdAt: 'asc' } });
+      for (const i of invites) {
+        entries.push({
+          grantId: null,
+          requestId: i.id,
+          role: 'GUARDIAN',
+          name: null,
+          phoneMasked: i.phoneMasked,
+          accessLevel: 'FULL',
+          alertLevel: 'ALL',
+          status: 'PENDING',
+          requestedAt: i.createdAt.toISOString(),
+          consentedAt: null,
+          isYou: false,
+          canChange: false,
+          // The guardian who sent the invite can withdraw it (DELETE /family/requests/:requestId).
+          canRemove: i.inviterUserId === userId,
+          needsDecision: false,
+        });
+      }
     }
     return { profileId: target, isOwner, entries };
   }
@@ -623,6 +662,9 @@ export class FamilyService {
 
   /** Invites a second guardian by number: the same consent path, and the same reply whether or not the number is registered. */
   async inviteSecondGuardian(userId: string, profileId: string, input: { phone: unknown }): Promise<NumberReply & { shareText: string }> {
+    return this.withFloor(() => this.inviteSecondGuardianNow(userId, profileId, input));
+  }
+  private async inviteSecondGuardianNow(userId: string, profileId: string, input: { phone: unknown }): Promise<NumberReply & { shareText: string }> {
     await this.guardianGrant(userId, profileId);
     const e164 = this.parse(input.phone);
     const hmac = this.opts.phoneAuth.phoneHash(e164);
@@ -632,7 +674,10 @@ export class FamilyService {
     const requestId = await runTransaction(this.prisma, async (tx) => {
       await this.lockProfile(tx, profileId);
       await this.lockUser(tx, userId);
-      const live = await tx.profileGrant.count({ where: { patientProfileId: profileId, role: 'GUARDIAN', status: { in: ['PENDING', 'ACTIVE'] } } });
+      // Pending invites count the same whether or not the invited number is registered (an invite is always written).
+      const live =
+        (await tx.profileGrant.count({ where: { patientProfileId: profileId, role: 'GUARDIAN', status: 'ACTIVE' } })) +
+        (await tx.profileInvite.count({ where: { patientProfileId: profileId, kind: 'SECOND_GUARDIAN', status: 'PENDING', expiresAt: { gt: now } } }));
       if (live >= LIM.maxGuardians) throw new FamilyError(409, 'GUARDIAN_LIMIT', `A child can have up to ${LIM.maxGuardians} guardians`, { max: LIM.maxGuardians });
       const sent = await tx.profileInvite.count({ where: { inviterUserId: userId, createdAt: { gte: new Date(now.getTime() - DAY_MS) } } });
       if (sent >= LIM.maxRequestsPerDay) throw new FamilyError(429, 'RATE_LIMITED', 'Too many requests. Try again tomorrow.', { retryAfterSeconds: 3600 });
@@ -673,27 +718,114 @@ export class FamilyService {
 
   // ---------------------------------------------------------------- 4. turning 18
 
-  /** From the 18th birthday a guardian starts the handover to the young adult's own number. */
-  async startHandover(userId: string, profileId: string, input: { phone: unknown }): Promise<NumberReply & { shareText: string }> {
-    const g = await this.guardianGrant(userId, profileId);
+  /** The code the young adult enters: 8 characters from an alphabet with no look-alikes. Shown once, to the guardian who starts the handover. */
+  private static newHandoverCode(): string {
+    const alphabet = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
+    let out = '';
+    for (let i = 0; i < 8; i++) out += alphabet[crypto.randomInt(alphabet.length)];
+    return out;
+  }
+  private static normaliseCode(code: unknown): string {
+    return typeof code === 'string' ? code.toUpperCase().replace(/[^A-Z0-9]/g, '') : '';
+  }
+  private static hashCode(claimId: string, code: string): string {
+    return crypto.createHash('sha256').update(`${claimId}:${code}`).digest('hex');
+  }
+
+  /** Tells every active guardian of the child, each on their own bell. Names are plain names; no health details. */
+  private async tellGuardians(tx: Tx, child: { id: string; fullName: string | null }, claimId: string, outcome: 'started' | 'withdrawn' | 'objected' | 'cancelled', actorUserId: string, extra: Prisma.InputJsonObject = {}): Promise<void> {
+    const guardians = await tx.profileGrant.findMany({ where: { patientProfileId: child.id, role: 'GUARDIAN', status: 'ACTIVE' }, select: { granteeUserId: true } });
+    const actorProfile = await tx.patientProfile.findUnique({ where: { userId: actorUserId }, select: { fullName: true } });
+    const byName = patientNameOrNull(actorProfile?.fullName) ?? '';
+    for (const gd of guardians) {
+      const gp = await tx.patientProfile.findUnique({ where: { userId: gd.granteeUserId }, select: { id: true } });
+      if (gp) await this.item(tx, gp.id, 'family_claimed', `family_handover:${claimId}:${outcome}:${gp.id}`, { outcome, name: patientNameOrNull(child.fullName) ?? '', byName, byYou: gd.granteeUserId === actorUserId, ...extra });
+    }
+  }
+
+  /**
+   * From the 18th birthday a guardian starts the handover to the young adult's own number.
+   * - Only one handover can be pending. A second guardian can't replace or cancel it silently: starting another is a 409,
+   *   and a pending one is cancelled only by the guardian who started it (or objected to by the other guardian).
+   * - The guardian is shown a one-time handover code, once. The young adult needs it, as well as the date of birth.
+   * - With a second guardian, the claim can't finish for 24 hours, and every guardian is told at once.
+   */
+  async startHandover(userId: string, profileId: string, input: { phone: unknown }): Promise<NumberReply & { shareText: string; handoverCode: string; expiresAt: string; claimableAfter: string | null }> {
+    await this.guardianGrant(userId, profileId);
     const now = this.now();
-    const profile = await this.prisma.patientProfile.findUnique({ where: { id: profileId }, select: { dateOfBirth: true } });
+    const profile = await this.prisma.patientProfile.findUnique({ where: { id: profileId }, select: { dateOfBirth: true, fullName: true } });
     if (!profile?.dateOfBirth || eighteenthBirthday(isoDay(profile.dateOfBirth)) > indiaDate(now)) throw new FamilyError(422, 'NOT_YET_18', 'A handover can start from the 18th birthday');
     const e164 = this.parse(input.phone);
     const name = await this.nameOf(userId);
-    const id = await runTransaction(this.prisma, async (tx) => {
+    await this.expireDue();
+    const code = FamilyService.newHandoverCode();
+    const out = await runTransaction(this.prisma, async (tx) => {
       await this.lockProfile(tx, profileId);
+      // Still an active guardian once the profile row is locked.
+      if (!(await tx.profileGrant.findFirst({ where: { patientProfileId: profileId, granteeUserId: userId, role: 'GUARDIAN', status: 'ACTIVE' }, select: { id: true } }))) throw notFound();
+      const pending = await tx.profileClaim.findFirst({ where: { patientProfileId: profileId, status: 'PENDING', expiresAt: { gt: now } }, select: { initiatedByUserId: true } });
+      if (pending) throw new FamilyError(409, 'HANDOVER_PENDING', 'A handover is already waiting for this profile', { startedByYou: pending.initiatedByUserId === userId });
       const started = await tx.profileClaim.count({ where: { initiatedByUserId: userId, createdAt: { gte: new Date(now.getTime() - DAY_MS) } } });
       if (started >= LIM.maxHandoversPerDay) throw new FamilyError(429, 'RATE_LIMITED', 'Too many handovers started. Try again tomorrow.', { retryAfterSeconds: 3600 });
-      await tx.profileClaim.updateMany({ where: { patientProfileId: profileId, status: 'PENDING' }, data: { status: 'CANCELLED' } });
+      const others = await tx.profileGrant.count({ where: { patientProfileId: profileId, role: 'GUARDIAN', status: 'ACTIVE', granteeUserId: { not: userId } } });
+      const claimableAfter = others > 0 ? new Date(now.getTime() + LIM.handoverCoolingOffHours * 3_600_000) : null;
+      const expiresAt = new Date(now.getTime() + LIM.claimTtlDays * DAY_MS);
+      const id = crypto.randomUUID();
       const c = await tx.profileClaim.create({
-        data: { patientProfileId: profileId, initiatedByUserId: userId, phoneHmac: this.opts.phoneAuth.phoneHash(e164), phoneMasked: maskNumber(e164), expiresAt: new Date(now.getTime() + LIM.claimTtlDays * DAY_MS) },
+        data: { id, patientProfileId: profileId, initiatedByUserId: userId, phoneHmac: this.opts.phoneAuth.phoneHash(e164), phoneMasked: maskNumber(e164), expiresAt, codeHash: FamilyService.hashCode(id, code), claimableAfter },
       });
       await this.audit(tx, userId, 'FAMILY_HANDOVER_STARTED', profileId, c.id, 'PROFILE_CLAIM');
-      return c.id;
+      await this.tellGuardians(tx, { id: profileId, fullName: profile.fullName }, c.id, 'started', userId, { coolingOff: claimableAfter !== null });
+      return { id: c.id, expiresAt, claimableAfter };
     });
-    void g;
-    return { requestId: id, shareText: this.shareText(name, 'HANDOVER') };
+    return { requestId: out.id, shareText: this.shareText(name, 'HANDOVER'), handoverCode: code, expiresAt: out.expiresAt.toISOString(), claimableAfter: out.claimableAfter?.toISOString() ?? null };
+  }
+
+  /** The pending handover of a child, as the guardian sees it. Never includes the code. */
+  async handoverStatus(userId: string, profileId: string) {
+    await this.guardianGrant(userId, profileId);
+    const now = this.now();
+    const c = await this.prisma.profileClaim.findFirst({ where: { patientProfileId: profileId, status: 'PENDING', expiresAt: { gt: now } }, orderBy: { createdAt: 'desc' } });
+    if (!c) return { status: 'NONE' as const };
+    const mine = c.initiatedByUserId === userId;
+    return {
+      status: 'PENDING' as const,
+      requestId: c.id,
+      phoneMasked: c.phoneMasked,
+      startedByYou: mine,
+      startedByName: mine ? null : await this.nameOf(c.initiatedByUserId),
+      startedAt: c.createdAt.toISOString(),
+      expiresAt: c.expiresAt.toISOString(),
+      claimableAfter: c.claimableAfter?.toISOString() ?? null,
+      canCancel: mine,
+      canObject: !mine,
+    };
+  }
+
+  private async endHandover(userId: string, profileId: string, byStarter: boolean) {
+    await this.guardianGrant(userId, profileId);
+    const now = this.now();
+    const child = await this.prisma.patientProfile.findUnique({ where: { id: profileId }, select: { id: true, fullName: true } });
+    if (!child) throw notFound();
+    await runTransaction(this.prisma, async (tx) => {
+      await this.lockProfile(tx, profileId);
+      const c = await tx.profileClaim.findFirst({ where: { patientProfileId: profileId, status: 'PENDING', expiresAt: { gt: now } } });
+      // Cancel is the starter's; objecting is the other guardian's. Anyone else gets 404.
+      if (!c || (c.initiatedByUserId === userId) !== byStarter) throw notFound();
+      const r = await tx.profileClaim.updateMany({ where: { id: c.id, status: 'PENDING' }, data: { status: 'CANCELLED', cancelledByUserId: userId } });
+      if (r.count !== 1) throw notFound();
+      await this.audit(tx, userId, byStarter ? 'FAMILY_HANDOVER_CANCELLED' : 'FAMILY_HANDOVER_OBJECTED', profileId, c.id, 'PROFILE_CLAIM');
+      await this.tellGuardians(tx, child, c.id, byStarter ? 'withdrawn' : 'objected', userId);
+    });
+    return { profileId, status: 'CANCELLED' as const };
+  }
+  /** The guardian who started the handover cancels it. Every guardian is told. */
+  cancelHandover(userId: string, profileId: string) {
+    return this.endHandover(userId, profileId, true);
+  }
+  /** The other guardian objects: the handover is cancelled and every guardian is told. */
+  objectToHandover(userId: string, profileId: string) {
+    return this.endHandover(userId, profileId, false);
   }
 
   /** Is a handover waiting for this number? (the sign-in reply's `claimAvailable`) */
@@ -720,7 +852,7 @@ export class FamilyService {
    * placeholder profile) and now confirm the date of birth. Refused when that account already has its own data (no
    * merging yet). One transaction; every guardian drops to PENDING_OWNER_DECISION, which gives no access.
    */
-  async claim(userId: string, deviceId: string, input: { dateOfBirth: string }): Promise<{ profileId: string; name: string | null; session: SessionTokens }> {
+  async claim(userId: string, deviceId: string, input: { dateOfBirth: string; handoverCode?: string }): Promise<{ profileId: string; name: string | null; session: SessionTokens }> {
     const now = this.now();
     const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { id: true, phoneE164: true, patientProfile: { select: { id: true, kind: true, profileCompletedAt: true } } } });
     if (!user?.phoneE164 || !user.patientProfile) throw notFound();
@@ -731,6 +863,16 @@ export class FamilyService {
     const child = await this.prisma.patientProfile.findUnique({ where: { id: claim.patientProfileId }, select: { id: true, kind: true, userId: true, dateOfBirth: true, fullName: true } });
     if (!child || child.kind !== 'DEPENDENT' || child.userId !== null || !child.dateOfBirth) throw notFound();
     if (eighteenthBirthday(isoDay(child.dateOfBirth)) > indiaDate(now)) throw new FamilyError(422, 'NOT_YET_18', 'This profile can be taken over from the 18th birthday');
+    // With a second guardian the claim waits out the cooling-off, so the other guardian can object.
+    // (A second guardian who joined after the handover started brings the same wait, counted from the start.)
+    let readyAt = claim.claimableAfter;
+    if (!readyAt && (await this.prisma.profileGrant.count({ where: { patientProfileId: claim.patientProfileId, role: 'GUARDIAN', status: 'ACTIVE', granteeUserId: { not: claim.initiatedByUserId } } })) > 0) {
+      readyAt = new Date(claim.createdAt.getTime() + LIM.handoverCoolingOffHours * 3_600_000);
+    }
+    if (readyAt && readyAt > now) throw new FamilyError(409, 'HANDOVER_COOLING_OFF', 'This handover can be finished later', { availableAt: readyAt.toISOString() });
+    // The handover code is needed as well as the date of birth: only the young adult was given it.
+    const typedCode = FamilyService.normaliseCode(input.handoverCode);
+    if (!typedCode) throw new FamilyError(400, 'HANDOVER_CODE_REQUIRED', 'Enter the handover code the guardian was shown');
     // An account that already has its own details or records is refused: merging comes later.
     const existing = await runTransaction(this.prisma, async (tx) => placeholder.profileCompletedAt !== null || (await this.holdsData(tx, placeholder.id)));
     if (existing) throw new FamilyError(409, 'CLAIM_ACCOUNT_EXISTS', 'This number already has an account with its own details, so the profile cannot be handed over yet');
@@ -745,7 +887,13 @@ export class FamilyService {
     );
     if (reserved.length === 0) throw new FamilyError(409, 'CLAIM_CANCELLED', 'This handover was cancelled. Ask for a new one.');
     const attempts = reserved[0]!.dob_check_attempts;
-    if (isoDay(child.dateOfBirth) !== input.dateOfBirth) {
+    const codeOk = !!claim.codeHash && (() => {
+      const a = Buffer.from(FamilyService.hashCode(claim.id, typedCode));
+      const b = Buffer.from(claim.codeHash!);
+      return a.length === b.length && crypto.timingSafeEqual(a, b);
+    })();
+    // One answer for a wrong date and a wrong code, so neither can be tried on its own.
+    if (isoDay(child.dateOfBirth) !== input.dateOfBirth || !codeOk) {
       if (attempts >= LIM.maxClaimTries) {
         await runTransaction(this.prisma, async (tx) => {
           await tx.profileClaim.updateMany({ where: { id: claim.id, status: 'PENDING' }, data: { status: 'CANCELLED' } });
@@ -758,11 +906,15 @@ export class FamilyService {
         });
         throw new FamilyError(409, 'CLAIM_CANCELLED', 'This handover was cancelled. Ask for a new one.');
       }
-      throw new FamilyError(400, 'WRONG_DATE_OF_BIRTH', 'That date of birth does not match', { attemptsLeft: LIM.maxClaimTries - attempts });
+      throw new FamilyError(400, 'WRONG_DATE_OF_BIRTH', 'Those details do not match', { attemptsLeft: LIM.maxClaimTries - attempts });
     }
 
     await runTransaction(this.prisma, async (tx) => {
       await this.lockProfile(tx, child.id);
+      // The guardian who started it must still be a guardian (the profile row is locked, so it can't change meanwhile).
+      if (!(await tx.profileGrant.findFirst({ where: { patientProfileId: child.id, granteeUserId: claim.initiatedByUserId, role: 'GUARDIAN', status: 'ACTIVE' }, select: { id: true } }))) {
+        throw new FamilyError(409, 'CLAIM_CANCELLED', 'This handover was cancelled. Ask for a new one.');
+      }
       const won = await tx.profileClaim.updateMany({ where: { id: claim.id, status: 'PENDING' }, data: { status: 'CLAIMED', claimedByUserId: userId, claimedAt: now } });
       if (won.count !== 1) throw new FamilyError(409, 'CLAIM_CANCELLED', 'This handover was cancelled. Ask for a new one.');
       const still = await tx.patientProfile.findFirst({ where: { id: child.id, kind: 'DEPENDENT', userId: null }, select: { id: true } });
@@ -797,6 +949,11 @@ export class FamilyService {
     const now = this.now();
     const level = input.accessLevel ?? 'VIEW';
     await runTransaction(this.prisma, async (tx) => {
+      // Keeping makes the former guardian an active manager, so the 5-profile limit applies as it does for `consent`.
+      await this.lockUser(tx, g.granteeUserId);
+      if ((await tx.profileGrant.count({ where: { granteeUserId: g.granteeUserId, status: 'ACTIVE' } })) >= LIM.maxManagedProfiles) {
+        throw new FamilyError(409, 'MANAGED_PROFILE_LIMIT', `They can manage up to ${LIM.maxManagedProfiles} profiles`, { max: LIM.maxManagedProfiles });
+      }
       const r = await tx.profileGrant.updateMany({
         where: { id: g.id, status: 'PENDING_OWNER_DECISION' },
         data: { status: 'ACTIVE', role: 'MANAGER', accessLevel: level, consentMethod: 'OWNER_KEPT_AT_CLAIM', consentedByUserId: ownerUserId, consentedAt: now, consentOtpVerifiedAt: null },

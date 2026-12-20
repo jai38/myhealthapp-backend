@@ -37,7 +37,13 @@ const ChildSchema = z
   .refine((v) => v.gender !== 'SELF_DESCRIBE' || !!v.genderSelfDescription, { path: ['genderSelfDescription'], message: 'Required when gender is SELF_DESCRIBE' });
 const PhoneSchema = z.object({ phone: z.string().max(32) }).strict();
 const AiSchema = z.object({ enabled: z.boolean() }).strict();
-const ClaimSchema = z.object({ dateOfBirth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'dateOfBirth must be YYYY-MM-DD') }).strict();
+const ClaimSchema = z
+  .object({
+    dateOfBirth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'dateOfBirth must be YYYY-MM-DD'),
+    /** The one-time code the guardian was shown when the handover started. */
+    handoverCode: z.string().trim().max(32).optional(),
+  })
+  .strict();
 
 const REPLY = "If they use Ayoreni, they'll get a request. Otherwise you can send an invite.";
 
@@ -202,7 +208,17 @@ export function createFamilyRouter(service: FamilyService, auth: Auth, enabled: 
     const p = PhoneSchema.safeParse(req.body);
     if (!p.success) return bad(res, p.error);
     const r = await service.startHandover(me(req), String(req.params.profileId ?? ''), p.data);
-    res.status(202).json({ data: { requestId: r.requestId, status: 'REQUEST_RECEIVED', message: REPLY, shareText: r.shareText } });
+    // The code is shown here once, to the guardian who started the handover; it is never stored or returned again.
+    res.status(202).json({ data: { requestId: r.requestId, status: 'REQUEST_RECEIVED', message: REPLY, shareText: r.shareText, handoverCode: r.handoverCode, expiresAt: r.expiresAt, claimableAfter: r.claimableAfter } });
+  }));
+  router.get('/children/:profileId/handover', handle(async (req, res) => {
+    res.status(200).json({ data: await service.handoverStatus(me(req), String(req.params.profileId ?? '')) });
+  }));
+  router.delete('/children/:profileId/handover', handle(async (req, res) => {
+    res.status(200).json({ data: await service.cancelHandover(me(req), String(req.params.profileId ?? '')) });
+  }));
+  router.post('/children/:profileId/handover/object', handle(async (req, res) => {
+    res.status(200).json({ data: await service.objectToHandover(me(req), String(req.params.profileId ?? '')) });
   }));
 
   // ---- lifecycle

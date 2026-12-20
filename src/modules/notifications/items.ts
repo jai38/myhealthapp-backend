@@ -25,6 +25,13 @@ export const ITEM_TYPES = [
   'family_not_confirmed',
 ] as const;
 export type ItemType = (typeof ITEM_TYPES)[number];
+/**
+ * Items about the profile's own login or about who may manage it. Only the owner sees and answers them: a manager's
+ * feed leaves them out and any action on one is a 404 for a manager.
+ */
+export const OWNER_ONLY_TYPES: readonly ItemType[] = ['new_phone', 'recovery_code_used', 'phone_changed', 'account_restored', 'download_ready', 'family_request', 'family_access_removed', 'family_claimed'];
+export const isOwnerOnly = (type: string): boolean => (OWNER_ONLY_TYPES as readonly string[]).includes(type);
+
 export type GroupKind = 'attention' | 'updates';
 
 export const GROUP_OF: Record<ItemType, GroupKind> = {
@@ -215,6 +222,12 @@ export function renderItem(type: ItemType, params: Params, ctx: RenderCtx): { ti
     case 'family_claimed': {
       const who = str(params.name) ?? 'Your child';
       if (params.outcome === 'cancelled') return { title: `${who}'s handover was cancelled`, detail: 'Too many wrong tries' };
+      const by = params.byYou === true ? 'You' : (str(params.byName) ?? 'A guardian');
+      if (params.outcome === 'started') {
+        return { title: `${by} started handing over ${who}'s profile`, detail: params.coolingOff === true ? (params.byYou === true ? 'The other guardian is told and can object for 24 hours' : 'You can object within 24 hours') : null };
+      }
+      if (params.outcome === 'withdrawn') return { title: `${by} cancelled ${who}'s handover`, detail: null };
+      if (params.outcome === 'objected') return { title: `${by} objected to ${who}'s handover`, detail: 'The handover was cancelled' };
       return { title: `${who} took over their profile`, detail: 'They decide who keeps access' };
     }
     case 'family_not_confirmed': {

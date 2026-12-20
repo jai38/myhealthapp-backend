@@ -30,6 +30,10 @@ export const FAMILY_LIMITS = {
   maxHandoversPerDay: 5,
   /** Wrong date-of-birth tries before the handover is cancelled. */
   maxClaimTries: 3,
+  /** The lead-in a handover waits before the young adult can finish the claim when the profile has a second guardian. */
+  handoverCoolingOffHours: 24,
+  /** A request or invite by number takes at least this long to answer, so timing doesn't show whether the number is registered. */
+  responseFloorMs: 300,
   /** Closed invites and claims are deleted after this many days. */
   closedRetentionDays: 30,
 } as const;
