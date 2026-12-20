@@ -422,7 +422,7 @@ describe('dev seed family people (database)', () => {
     const profiles = await sys(() => prisma.patientProfile.findMany({ where: { fullName: { in: ['Kamala Test', 'Riya Test', 'Arjun Test'] } } }));
     expect(profiles).toHaveLength(3);
     expect(profiles.filter((p) => p.kind === 'DEPENDENT' && p.userId === null)).toHaveLength(2);
-    const grants = await sys(() => prisma.profileGrant.findMany({ include: { events: true } }));
+    const grants = await sys(() => prisma.profileGrant.findMany({ where: { patientProfileId: { in: profiles.map((p) => p.id) } }, include: { events: true } }));
     expect(grants).toHaveLength(3);
     expect(grants.every((g) => g.status === 'ACTIVE' && g.events.some((e) => e.event === 'CONSENTED'))).toBe(true);
     expect(await sys(() => prisma.profileInvite.count({ where: { status: 'PENDING' } }))).toBe(1);

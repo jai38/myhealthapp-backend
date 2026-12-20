@@ -35,6 +35,8 @@ interface RecordSpec {
   items: ItemSpec[];
   file: { kind: 'pdf' | 'png'; heading: string; name: string; pages?: number };
   restricted?: boolean;
+  /** A record made by splitting a mixed file: shares the parent's upload and covers PDF pages from..to (no new file). */
+  splitOf?: { parentRecordId: string; documentId: string; pdfPageFrom: number; pdfPageTo: number };
 }
 
 export const checked = (group: string, kind: string, fields: Record<string, string>): ItemSpec => ({ group, kind, state: 'confirmed', fields });
@@ -118,6 +120,7 @@ export function addRecord(b: WorldBuilder, pid: string, uid: string, spec: Recor
     verificationStatus: status,
     documentDate: documentDate ? day(documentDate) : null,
     isRestricted: Boolean(spec.restricted),
+    splitFromRecordId: spec.splitOf?.parentRecordId ?? null,
     createdAt: uploadedAt,
     updatedAt: uploadedAt,
   });
@@ -139,6 +142,12 @@ export function addRecord(b: WorldBuilder, pid: string, uid: string, spec: Recor
     completedAt: uploadedAt,
     createdAt: uploadedAt,
   });
+
+  if (spec.splitOf) {
+    const { documentId, pdfPageFrom, pdfPageTo } = spec.splitOf;
+    w.healthRecordPages.push({ id: rng.uuid(), recordId, patientProfileId: pid, documentId, position: 1, isSplitCopy: true, pdfPageFrom, pdfPageTo, createdAt: uploadedAt });
+    return recordId;
+  }
 
   const pdf = spec.file.kind === 'pdf';
   const pages = pdf ? spec.file.pages ?? 1 : 1;

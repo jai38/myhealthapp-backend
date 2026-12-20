@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { inTestNumberRange, type TestNumberRange } from '../../config/test-number-range.js';
 import jwt from 'jsonwebtoken';
 import { PHONE_AUTH_LIMITS as L } from './limits.js';
 import { countryOf, parseAnyPhone, parsePhone } from './phone.js';
@@ -142,6 +143,8 @@ export interface PhoneAuthOptions {
   /** Local/test only (validateProductionConfig refuses both in production). */
   fixedCode?: string;
   testNumbers?: string[];
+  /** Dev only: every number from `from` to `to` also counts as a test number (OTP_TEST_NUMBER_RANGE). */
+  testNumberRange?: TestNumberRange | null;
   /** Counts only, never a number, code or name. Defaults to nothing. */
   metric?: (
     name: 'OtpCodesSent' | 'OtpDailyCapReached' | 'OtpSendFailed' | 'OtpSmsSent' | 'OtpSmsSendFailed' | 'OtpSmsCapReached',
@@ -212,7 +215,7 @@ export class PhoneAuthService {
 
   /** A configured test number with a fixed code active (dev only: validateProductionConfig refuses both in production). */
   private isFixedCodeNumber(phoneE164: string): boolean {
-    return Boolean(this.opts.fixedCode) && (this.opts.testNumbers ?? []).includes(phoneE164);
+    return Boolean(this.opts.fixedCode) && ((this.opts.testNumbers ?? []).includes(phoneE164) || inTestNumberRange(this.opts.testNumberRange, phoneE164));
   }
 
   /** Whether SMS is on for this country right now: switched on, and today's SMS cap not reached. */

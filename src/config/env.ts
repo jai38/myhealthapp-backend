@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import dotenv from 'dotenv';
+import { RESERVED_TEST_NUMBER, parseTestNumberRange } from './test-number-range.js';
 
 dotenv.config();
 
@@ -110,6 +111,8 @@ export const envSchema = z.object({
   EXPO_ACCESS_TOKEN: z.string().optional(),
   OTP_FIXED_CODE: z.string().regex(/^\d{6}$/).optional(),
   OTP_TEST_NUMBERS: z.string().optional(),
+  // Dev only, like OTP_TEST_NUMBERS: "<from>-<to>" in E.164 inside +91 99999 0xxxx, for example "+919999900000-+919999909999".
+  OTP_TEST_NUMBER_RANGE: z.string().optional(),
 }).superRefine((cfg, ctx) => {
   const allowed = countryList(cfg.OTP_ALLOWED_COUNTRIES);
   if (countryList(cfg.SMS_ENABLED_COUNTRIES).some((c) => !allowed.includes(c))) {
@@ -159,7 +162,6 @@ const LOCAL_ENDPOINT_PATTERN = /(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])/i;
 // Reserved fictional range for dev test numbers: +91 99999 0xxxx (E.164 +91999990xxxx). Real mobile
 // numbers are not assigned to us here, so a listed number can never reach a real person; anything
 // outside this block is refused even on dev.
-const RESERVED_TEST_NUMBER = /^\+91999990\d{4}$/;
 
 // True when the database schema is dev and the bucket is the dev bucket (or memory storage).
 // Mirrors the dev branch of check 9 in validateProductionConfig.
@@ -286,6 +288,14 @@ export function validateProductionConfig(
       violations.push('OTP_TEST_NUMBERS must not be set in production. It is allowed only when DEPLOYMENT_ENV is "dev" and DATABASE_URL and STORAGE_BUCKET point at dev data.');
     } else if (!config.OTP_TEST_NUMBERS!.split(',').map((n) => n.trim()).filter(Boolean).every((n) => RESERVED_TEST_NUMBER.test(n))) {
       violations.push('OTP_TEST_NUMBERS may only list numbers in the reserved fictional range +91 99999 0xxxx.');
+    }
+  }
+  const hasTestRange = config.OTP_TEST_NUMBER_RANGE !== undefined && config.OTP_TEST_NUMBER_RANGE.trim() !== '';
+  if (hasTestRange) {
+    if (!devTestNumbersAllowed) {
+      violations.push('OTP_TEST_NUMBER_RANGE must not be set in production. It is allowed only when DEPLOYMENT_ENV is "dev" and DATABASE_URL and STORAGE_BUCKET point at dev data.');
+    } else if (!parseTestNumberRange(config.OTP_TEST_NUMBER_RANGE)) {
+      violations.push('OTP_TEST_NUMBER_RANGE must be "<from>-<to>" in E.164, both inside the reserved fictional range +91 99999 0xxxx, from not above to.');
     }
   }
   if (whatsappSender !== 'disabled') {
