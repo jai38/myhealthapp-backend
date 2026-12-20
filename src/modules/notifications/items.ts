@@ -23,13 +23,16 @@ export const ITEM_TYPES = [
   'family_turns_18',
   'family_claimed',
   'family_not_confirmed',
+  'family_schedule_changed',
+  'family_full_access_request',
+  'family_emergency_shared',
 ] as const;
 export type ItemType = (typeof ITEM_TYPES)[number];
 /**
  * Items about the profile's own login or about who may manage it. Only the owner sees and answers them: a manager's
  * feed leaves them out and any action on one is a 404 for a manager.
  */
-export const OWNER_ONLY_TYPES: readonly ItemType[] = ['new_phone', 'recovery_code_used', 'phone_changed', 'account_restored', 'download_ready', 'family_request', 'family_access_removed', 'family_claimed'];
+export const OWNER_ONLY_TYPES: readonly ItemType[] = ['new_phone', 'recovery_code_used', 'phone_changed', 'account_restored', 'download_ready', 'family_request', 'family_access_removed', 'family_claimed', 'family_schedule_changed', 'family_full_access_request', 'family_emergency_shared'];
 export const isOwnerOnly = (type: string): boolean => (OWNER_ONLY_TYPES as readonly string[]).includes(type);
 
 export type GroupKind = 'attention' | 'updates';
@@ -51,6 +54,9 @@ export const GROUP_OF: Record<ItemType, GroupKind> = {
   family_turns_18: 'attention',
   family_claimed: 'updates',
   family_not_confirmed: 'updates',
+  family_schedule_changed: 'updates',
+  family_full_access_request: 'attention',
+  family_emergency_shared: 'updates',
 };
 
 export type DoneReason =
@@ -86,7 +92,7 @@ const DONE_LABEL: Record<DoneReason, string> = {
 export const doneLabel = (reason: string | null): string | null => (reason && reason in DONE_LABEL ? DONE_LABEL[reason as DoneReason] : reason ? 'Done' : null);
 
 /** Where the app opens the item (NB-01 section 3, "Opens"). */
-export type Opens = 'record_review' | 'record_check' | 'upload_retry' | 'course' | 'signed_in_phones' | 'recovery_code' | 'medications_scheduled' | 'profile' | 'download_data' | 'family_request' | 'family_access' | 'family_handover' | 'today';
+export type Opens = 'record_review' | 'record_check' | 'upload_retry' | 'course' | 'signed_in_phones' | 'recovery_code' | 'medications_scheduled' | 'profile' | 'download_data' | 'family_request' | 'family_access' | 'family_handover' | 'today' | 'emergency_card';
 const OPENS: Record<ItemType, Opens> = {
   record_ready: 'record_review',
   record_check_reminder: 'record_check',
@@ -104,12 +110,15 @@ const OPENS: Record<ItemType, Opens> = {
   family_turns_18: 'family_handover',
   family_claimed: 'family_access',
   family_not_confirmed: 'today',
+  family_schedule_changed: 'course',
+  family_full_access_request: 'family_access',
+  family_emergency_shared: 'emergency_card',
 };
 export const opensOf = (type: ItemType): Opens => OPENS[type];
 
 /** The quick answers an item offers. "not_me" opens that phone's sign-out sheet in the app; the server does nothing for it. */
 export const actionsOf = (type: ItemType): string[] =>
-  type === 'new_phone' ? ['this_was_me', 'not_me'] : type === 'course_ended' ? ['extend', 'finished'] : type === 'family_request' ? ['allow', 'decline'] : [];
+  type === 'new_phone' ? ['this_was_me', 'not_me'] : type === 'course_ended' ? ['extend', 'finished'] : type === 'family_request' || type === 'family_full_access_request' ? ['allow', 'decline'] : [];
 
 const NOUN: Record<string, string> = {
   prescription: 'prescription',
@@ -217,19 +226,29 @@ export function renderItem(type: ItemType, params: Params, ctx: RenderCtx): { ti
     }
     case 'family_turns_18': {
       const who = str(params.name) ?? 'Your child';
-      return { title: `${who} turns 18`, detail: 'Hand over their profile' };
+      const on = str(params.on);
+      return { title: on && on > ctx.today ? `${who} turns 18 on ${isoDayLabel(on)}` : `${who} turns 18`, detail: 'Hand over their profile' };
     }
     case 'family_claimed': {
       const who = str(params.name) ?? 'Your child';
       if (params.outcome === 'cancelled') return { title: `${who}'s handover was cancelled`, detail: 'Too many wrong tries' };
+      if (params.outcome === 'wrong_tries') return { title: 'The handover code was entered wrongly 3 times', detail: 'Start the handover again' };
+      if (params.outcome === 'account_exists') return { title: `${who} couldn't take over yet`, detail: 'You keep access' };
       const by = params.byYou === true ? 'You' : (str(params.byName) ?? 'A guardian');
       if (params.outcome === 'started') {
-        return { title: `${by} started handing over ${who}'s profile`, detail: params.coolingOff === true ? (params.byYou === true ? 'The other guardian is told and can object for 24 hours' : 'You can object within 24 hours') : null };
+        return { title: `${by} ${params.replaced === true ? 'started again handing over' : 'started handing over'} ${who}'s profile`, detail: params.coolingOff === true ? (params.byYou === true ? 'The other guardian is told and can object for 24 hours' : 'You can object within 24 hours') : null };
       }
       if (params.outcome === 'withdrawn') return { title: `${by} cancelled ${who}'s handover`, detail: null };
       if (params.outcome === 'objected') return { title: `${by} objected to ${who}'s handover`, detail: 'The handover was cancelled' };
       return { title: `${who} took over their profile`, detail: 'They decide who keeps access' };
     }
+    // The owner's items: a plain name and nothing about what was changed (never a medicine).
+    case 'family_schedule_changed':
+      return { title: `${str(params.name) ?? 'Someone'} changed a medicine schedule`, detail: null };
+    case 'family_full_access_request':
+      return { title: `${str(params.requesterName) ?? 'Someone'} asks for Full access`, detail: 'Allow with a code' };
+    case 'family_emergency_shared':
+      return { title: `${str(params.name) ?? 'Someone'} shared your Emergency card`, detail: null };
     case 'family_not_confirmed': {
       const who = str(params.name) ?? 'A dose';
       const at = str(params.timeLabel);

@@ -123,6 +123,9 @@ export function readingView(m: Row, as?: ReadingType) {
     recordedBy: m.recordedBy,
     sourceRecordId: m.sourceRecordId,
     sourceItemId: m.sourceItemId,
+    // Resolved to names (addedBy, checkedBy) by the response step, only for people who may see them.
+    createdByUserId: m.createdByUserId,
+    checkedByUserId: m.checkedByUserId,
     /** Only the person's own readings are edited or deleted here; the others are corrected on their record. */
     canEdit: m.source === 'USER' && !virtualPulse,
     /** Pulse typed with a blood pressure: "From BP reading". `id` is the blood pressure reading's. */
@@ -258,7 +261,7 @@ export class MeasurementService {
     await this.checkFixedUnit(this.prisma, pid, stored);
     await this.checks(pid, stored, takenAt, { saveAnyway: body.saveAnyway === true, addAnyway: body.addAnyway === true });
     const row = await runTransaction(this.prisma, async (tx) => {
-      const created = await tx.measurement.create({ data: { patientProfileId: pid, ...toData(stored), takenAt, timeKnown: true, source: 'USER' } });
+      const created = await tx.measurement.create({ data: { patientProfileId: pid, ...toData(stored), takenAt, timeKnown: true, source: 'USER', createdByUserId: userId } });
       await this.fixUnitIfUnset(tx, pid, stored);
       await recordMeasurementAudit(tx, { userId, kind: 'CREATED', resourceId: created.id });
       return created;
@@ -356,7 +359,7 @@ export class MeasurementService {
     const doctor = details?.fields[0] ? effectiveValue(details.fields[0])?.trim() || null : null;
     const row = await runTransaction(this.prisma, async (tx) => {
       const created = await tx.measurement.create({
-        data: { patientProfileId: pid, ...toData(stored), takenAt, timeKnown, source: 'DOCTOR_NOTE', sourceRecordId: item.recordId, sourceItemId: item.id, recordedBy: doctor },
+        data: { patientProfileId: pid, ...toData(stored), takenAt, timeKnown, source: 'DOCTOR_NOTE', sourceRecordId: item.recordId, sourceItemId: item.id, recordedBy: doctor, createdByUserId: userId, checkedByUserId: userId },
       });
       await recordMeasurementAudit(tx, { userId, kind: 'CREATED', resourceId: created.id });
       return created;

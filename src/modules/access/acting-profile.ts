@@ -132,6 +132,8 @@ export function resolveActingProfile(
 
 /** Writes that stay open to a View-only viewer: they change only the viewer's own state (notification_user_states). */
 export const VIEW_WRITE_ALLOWLIST: ReadonlyArray<{ method: 'POST'; path: RegExp; label: string }> = [
+  // Recording that the Emergency card was shared (kept open on purpose for emergencies; it changes nothing in the record).
+  { method: 'POST', path: /^\/patient\/emergency-card\/share\/?$/i, label: 'POST /patient/emergency-card/share' },
   { method: 'POST', path: /^\/notifications\/read-all\/?$/i, label: 'POST /notifications/read-all' },
   { method: 'POST', path: /^\/notifications\/[^/]+\/read\/?$/i, label: 'POST /notifications/:id/read' },
   { method: 'POST', path: /^\/notifications\/[^/]+\/dismiss\/?$/i, label: 'POST /notifications/:id/dismiss' },
@@ -175,4 +177,24 @@ export const requireExportAccess: RequestHandler = (req, res, next) => {
   const ctx = req.authContext;
   if (ctx?.access === 'OWNER' || ctx?.grantRole === 'GUARDIAN') return next();
   notFound(res);
+};
+
+/**
+ * Signed links for an original file (documents, record pages, a timeline source). `?purpose=` says what the app will do
+ * with it: `view` (the default), or `share` / `save` for Share Original and Save to Files. A View-only manager can open a
+ * document but not share or save it, so for them `share` and `save` are 403 VIEW_ONLY. An unknown purpose is 400.
+ * (The link itself is the same short-lived signed link: the server can only hold the app to what it declares.)
+ */
+export const originalPurposeGuard: RequestHandler = (req: Request, res: Response, next: NextFunction): void => {
+  const raw = req.query.purpose;
+  if (raw === undefined) return next();
+  if (typeof raw !== 'string' || !['view', 'share', 'save'].includes(raw)) {
+    res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid request', fields: [{ field: 'purpose', message: 'purpose must be view, share or save' }] } });
+    return;
+  }
+  if (raw !== 'view' && req.authContext?.access === 'VIEW') {
+    res.status(403).json({ error: { code: 'VIEW_ONLY', message: 'With View only you can open this but not share or save it' } });
+    return;
+  }
+  next();
 };

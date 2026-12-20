@@ -34,7 +34,7 @@ export class PrismaWeightPort implements WeightPort {
 
   async createInTx(tx: Prisma.TransactionClient, a: { userId: string; patientProfileId: string; value: string; unit: 'kg' | 'lb'; takenAt: Date }): Promise<string> {
     const m = await tx.measurement.create({
-      data: { patientProfileId: a.patientProfileId, type: 'WEIGHT', valueText: a.value, valueNum: Number(a.value), unit: a.unit, takenAt: a.takenAt, timeKnown: true, source: 'USER' },
+      data: { patientProfileId: a.patientProfileId, type: 'WEIGHT', valueText: a.value, valueNum: Number(a.value), unit: a.unit, takenAt: a.takenAt, timeKnown: true, source: 'USER', createdByUserId: a.userId },
     });
     await tx.healthProfile.updateMany({ where: { patientProfileId: a.patientProfileId, unitWeight: null }, data: { unitWeight: a.unit } });
     await recordMeasurementAudit(tx, { userId: a.userId, kind: 'CREATED', resourceId: m.id });

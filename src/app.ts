@@ -106,6 +106,8 @@ import { pushSenderFromToken, type PushSender } from './modules/notifications/pu
 import { FamilyService } from './modules/family/service.js';
 import { FamilyAlerts } from './modules/family/alerts.js';
 import { createFamilyRouter } from './modules/family/routes.js';
+import { attributeActors } from './modules/family/attribution.js';
+import { notifyOwnerOfScheduleChange } from './modules/family/owner-hooks.js';
 
 export interface AppOptions {
   /** Overrides the env-derived app-status values (tests). */
@@ -254,6 +256,7 @@ export const createApp = (options?: AppOptions): Express => {
     new FamilyService(getPrismaClient(), {
       phoneAuth,
       childProfilesEnabled: () => options?.familyChildProfilesEnabled ?? env.FAMILY_CHILD_PROFILES_ENABLED,
+      ownerPush: (pid) => familyAlerts.pushOwner(pid),
       inviteUrl: env.FAMILY_INVITE_URL,
       now: options?.now,
     }),
@@ -320,6 +323,8 @@ export const createApp = (options?: AppOptions): Express => {
     }),
     enforceAccessLevel(env.API_PREFIX),
     requireCompletedAccount,
+    // Phase 12 B3: ids of who recorded, added or checked something become names, for people who may see them.
+    attributeActors,
   ];
   // Routes that act on the login (devices, phone, recovery code, account, consents) take no acting profile: an
   // X-Profile-Id other than the caller's own is 404. Same signature as authMiddleware, so the routers need no change.
@@ -501,7 +506,7 @@ export const createApp = (options?: AppOptions): Express => {
 
   // Plan v2 Phase 6: the medicine engine replaces the old /medications API.
   const medicine = createMedicineRouters(medicineService);
-  app.use(`${env.API_PREFIX}/courses`, ...patientGuard, medicine.courses);
+  app.use(`${env.API_PREFIX}/courses`, notifyOwnerOfScheduleChange(familyAlerts), ...patientGuard, medicine.courses);
   app.use(`${env.API_PREFIX}/intakes`, ...patientGuard, medicine.intakes);
   app.use(`${env.API_PREFIX}/today`, ...patientGuard, medicine.today);
   app.use(`${env.API_PREFIX}/medicine-records`, ...patientGuard, medicine.records);
@@ -546,7 +551,7 @@ export const createApp = (options?: AppOptions): Express => {
     createEmergencyContactRouter(new EmergencyContactService(new PrismaEmergencyContactStore(getPrismaClient()))),
   );
   // Plan v2 Phase 9 T4: the emergency card (EM-01), built on the server from confirmed data only.
-  patientRouter.use('/emergency-card', createEmergencyCardRouter(new EmergencyCardService(getPrismaClient(), identityFacts, options?.now)));
+  patientRouter.use('/emergency-card', createEmergencyCardRouter(new EmergencyCardService(getPrismaClient(), identityFacts, options?.now), (w) => familyAlerts.managerAction(w.pid, w.userId, 'emergency_shared')));
   app.use(`${env.API_PREFIX}/patient`, ...patientGuard, patientRouter);
 
   app.use(errorHandler);

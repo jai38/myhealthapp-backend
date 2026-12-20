@@ -221,6 +221,12 @@ export class NotificationService {
           if (!grant || grant.status !== 'PENDING') mark(n.id, 'answered');
           break;
         }
+        case 'family_full_access_request': {
+          const grantId = str(params.grantId);
+          const grant = grantId && isUuid(grantId) ? await p.profileGrant.findUnique({ where: { id: grantId }, select: { status: true, accessLevel: true } }) : null;
+          if (!grant || grant.status !== 'ACTIVE' || grant.accessLevel === 'FULL') mark(n.id, 'answered');
+          break;
+        }
         case 'family_turns_18': {
           const dep = await p.patientProfile.findUnique({ where: { id: pid }, select: { kind: true, claimedAt: true } });
           if (!dep || dep.kind !== 'DEPENDENT' || dep.claimedAt) mark(n.id, 'handed_over');

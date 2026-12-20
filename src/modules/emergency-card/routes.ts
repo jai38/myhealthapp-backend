@@ -34,7 +34,7 @@ const NoBody = z.object({}).strict();
 const NoQuery = z.object({}).strict();
 
 /** Mounted at /patient/emergency-card behind the access guard. Identity is the token's; unknown keys, `patientProfileId` included, are 400. */
-export function createEmergencyCardRouter(service: EmergencyCardService): Router {
+export function createEmergencyCardRouter(service: EmergencyCardService, onShared?: (who: { pid: string; userId: string; access: string | undefined }) => Promise<void>): Router {
   const router = Router();
 
   router.get('/', handle(async (req, res) => {
@@ -56,6 +56,18 @@ export function createEmergencyCardRouter(service: EmergencyCardService): Router
     if (!p.success) return invalid(res, p.error);
     const { userId, pid } = who(req);
     res.status(200).json({ data: await service.markReviewed(userId, pid) });
+  }));
+
+  // Share Card: the app tells the server a card was shared, so a manager's share is recorded in the owner's Activity and the
+  // owner hears about it. Open to View-only managers (the card can be shared in an emergency). The owner's own share is a no-op.
+  router.post('/share', handle(async (req, res) => {
+    const p = NoBody.safeParse(req.body ?? {});
+    if (!p.success) return invalid(res, p.error);
+    const { userId, pid } = who(req);
+    const access = req.authContext!.access;
+    const byManager = access !== undefined && access !== 'OWNER';
+    if (byManager && onShared) await onShared({ pid, userId, access });
+    res.status(200).json({ data: { recorded: byManager } });
   }));
 
   return router;

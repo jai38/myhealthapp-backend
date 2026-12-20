@@ -164,7 +164,7 @@ describe('Phase 12 B2: second guardian', () => {
     const { requestId, code } = await w.codeFor(g2, gid);
     const sent = w.wa.sent.at(-1)!;
     expect(sent.phoneE164).toBe(g2.phone);
-    expect((await w.api('post', `${API}/family/requests/${gid}/consent`, g2, { requestId, code, noticeVersion: NOTICE })).status).toBe(200);
+    expect((await w.api('post', `${API}/family/requests/${gid}/consent`, g2, { requestId, code, noticeVersion: NOTICE, guardianDeclaration: true })).status).toBe(200);
     expect(await grantRow(gid)).toMatchObject({ status: 'ACTIVE', role: 'GUARDIAN', consentMethod: 'GUARDIAN_DECLARATION_OTP', accessLevel: 'FULL' });
     expect((await w.api('get', `${API}/today`, g2, undefined, child)).status).toBe(200);
     // A third is refused; so is a guardian on an adult (the database says so too).
@@ -196,7 +196,7 @@ describe('Phase 12 B2: second guardian', () => {
     await w.api('post', `${API}/family/children/${child}/guardians`, g1, { phone: g2.phone });
     const gid2 = (await w.api('get', `${API}/family/requests/incoming`, g2)).body.data[0].grantId;
     const { requestId, code } = await w.codeFor(g2, gid2);
-    await w.api('post', `${API}/family/requests/${gid2}/consent`, g2, { requestId, code, noticeVersion: NOTICE });
+    await w.api('post', `${API}/family/requests/${gid2}/consent`, g2, { requestId, code, noticeVersion: NOTICE, guardianDeclaration: true });
     const gid1 = (await w.api('get', `${API}/family/managed`, g1)).body.data.profiles[0].grantId;
     // Neither route removes the other: not-found, and the grant is untouched.
     expect((await w.api('delete', `${API}/family/grants/${gid2}`, g1)).status).toBe(404);
@@ -278,7 +278,7 @@ describe('Phase 12 B2: turning 18', () => {
     expect(w3.status).toBe(409);
     expect(w3.body.error.code).toBe('CLAIM_CANCELLED');
     expect((await w.api('post', `${API}/auth/claim`, riya, { dateOfBirth: '2008-06-01', handoverCode: hcode })).status).toBe(404);
-    expect(JSON.stringify((await w.api('get', `${API}/notifications`, g1, undefined, g1.pid)).body.data)).toContain("Riya Test's handover was cancelled");
+    expect(JSON.stringify((await w.api('get', `${API}/notifications`, g1, undefined, g1.pid)).body.data)).toContain('The handover code was entered wrongly 3 times');
 
     // A new handover, and the right date.
     w.advance(61);
@@ -374,7 +374,7 @@ describe('Phase 12 B2: deletion and purge', () => {
     await w.api('post', `${API}/family/children/${child}/guardians`, g1, { phone: g2.phone });
     const gid = (await w.api('get', `${API}/family/requests/incoming`, g2)).body.data[0].grantId;
     const { requestId, code } = await w.codeFor(g2, gid);
-    await w.api('post', `${API}/family/requests/${gid}/consent`, g2, { requestId, code, noticeVersion: NOTICE });
+    await w.api('post', `${API}/family/requests/${gid}/consent`, g2, { requestId, code, noticeVersion: NOTICE, guardianDeclaration: true });
     expect((await w.api('get', `${API}/family/deletion-warning`, g1)).body.data).toEqual({ deletesChildProfiles: false, children: [], suggestion: null });
   });
 
@@ -387,7 +387,7 @@ describe('Phase 12 B2: deletion and purge', () => {
     await w.api('post', `${API}/family/children/${shared}/guardians`, g1, { phone: g2.phone });
     const gid = (await w.api('get', `${API}/family/requests/incoming`, g2)).body.data[0].grantId;
     const { requestId, code } = await w.codeFor(g2, gid);
-    await w.api('post', `${API}/family/requests/${gid}/consent`, g2, { requestId, code, noticeVersion: NOTICE });
+    await w.api('post', `${API}/family/requests/${gid}/consent`, g2, { requestId, code, noticeVersion: NOTICE, guardianDeclaration: true });
     // A pending invite to a number, and a pending claim started by g1, both must go with g1.
     await w.api('post', `${API}/family/requests`, g1, { phone: nextPhone(), accessLevel: 'VIEW' });
     const calls: string[] = [];

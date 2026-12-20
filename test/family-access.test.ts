@@ -126,11 +126,12 @@ describe('Phase 12 B1: the acting-profile guard', () => {
     expect(routesOf('public').length).toBeGreaterThan(10);
   });
 
-  it('the View-only write allowlist is exactly the three notification routes, and each is a registered route', () => {
+  it('the View-only write allowlist is exactly the three notification routes and the Emergency card share record, and each is a registered route', () => {
     expect(VIEW_WRITE_ALLOWLIST.map((r) => r.label).sort()).toEqual([
       'POST /notifications/:id/dismiss',
       'POST /notifications/:id/read',
       'POST /notifications/read-all',
+      'POST /patient/emergency-card/share',
     ]);
     const registered = listRoutes(w.app);
     for (const r of VIEW_WRITE_ALLOWLIST) expect(registered).toContain(r.label.replace(' /', ` ${API}/`));

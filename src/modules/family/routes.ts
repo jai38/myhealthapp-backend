@@ -5,6 +5,7 @@ import { PHONE_AUTH_LIMITS as L } from '../phone-auth/limits.js';
 import { clientIp } from '../phone-auth/routes.js';
 import type { FamilyService } from './service.js';
 import { FamilyError } from './errors.js';
+import { OWNER_RELATIONSHIPS } from './service.js';
 
 type Auth = (req: Request, res: Response, next: NextFunction) => void;
 
@@ -17,10 +18,38 @@ const GENDERS = ['MALE', 'FEMALE', 'OTHER', 'SELF_DESCRIBE', 'PREFER_NOT_TO_SAY'
 
 const RequestSchema = z.object({ phone: z.string().max(32), accessLevel: level }).strict();
 const CodeRequestSchema = z.object({ installId: uuid, channel: channel.optional() }).strict();
-const ConsentSchema = z.object({ requestId: uuid, code, noticeVersion: notice }).strict();
-const LevelSchema = z.object({ accessLevel: level, requestId: uuid.optional(), code: code.optional() }).strict();
+const relationship = z.enum(OWNER_RELATIONSHIPS);
+const ConsentSchema = z
+  .object({
+    requestId: uuid,
+    code,
+    noticeVersion: notice,
+    /** The adult may allow less than was asked for, never more. */
+    accessLevel: level.optional(),
+    /** Optional label for the person, kept on the owner's side only: Child, Partner, Sibling, Other. */
+    relationship: relationship.optional(),
+    /** A guardian accepting an invitation ticks the same parental declaration as the first guardian. */
+    guardianDeclaration: z.literal(true).optional(),
+  })
+  .strict();
+const DeclineSchema = z.object({ blockNumber: z.boolean().optional() }).strict();
+const LevelSchema = z
+  .object({ accessLevel: level.optional(), relationship: relationship.nullable().optional(), requestId: uuid.optional(), code: code.optional() })
+  .strict()
+  .refine((v) => v.accessLevel !== undefined || v.relationship !== undefined, { message: 'Send accessLevel, relationship or both' });
 const DecisionSchema = z.object({ decision: z.enum(['KEEP', 'REMOVE']), accessLevel: level.optional() }).strict();
-const AlertSchema = z.object({ alertLevel: z.enum(['ALL', 'CRITICAL_ONLY', 'NONE']) }).strict();
+/** Four switches, or (older apps) one level. Not both. */
+const AlertSchema = z
+  .object({
+    alertLevel: z.enum(['ALL', 'CRITICAL_ONLY', 'NONE']).optional(),
+    medicineReminders: z.boolean().optional(),
+    dosesNotConfirmed: z.boolean().optional(),
+    recordsToCheck: z.boolean().optional(),
+    emergencyCardReview: z.boolean().optional(),
+  })
+  .strict()
+  .refine((v) => Object.keys(v).length > 0, { message: 'Send at least one switch' })
+  .refine((v) => v.alertLevel === undefined || Object.keys(v).length === 1, { message: 'Send alertLevel or the switches, not both' });
 const ChildSchema = z
   .object({
     fullName: z.string().trim().min(1, 'Please enter their full name.').max(100),
@@ -137,10 +166,25 @@ export function createFamilyRouter(service: FamilyService, auth: Auth, enabled: 
     res.status(200).json({ data: await service.consent(me(req), g(req), p.data) });
   }));
   router.post('/requests/:grantId/decline', handle(async (req, res) => {
-    res.status(200).json({ data: await service.decline(me(req), g(req)) });
+    const p = DeclineSchema.safeParse(req.body ?? {});
+    if (!p.success) return bad(res, p.error);
+    res.status(200).json({ data: await service.decline(me(req), g(req), p.data) });
   }));
   router.delete('/requests/:requestId', handle(async (req, res) => {
     res.status(200).json({ data: await service.cancelInvite(me(req), String(req.params.requestId ?? '')) });
+  }));
+  // Resend: 2 days after the request was sent. The same reply whoever the number belongs to.
+  router.post('/requests/:requestId/resend', handle(async (req, res) => {
+    const r = await service.resendInvite(me(req), String(req.params.requestId ?? ''));
+    res.status(202).json({ data: { requestId: r.requestId, status: 'REQUEST_RECEIVED', message: REPLY, shareText: r.shareText, resendAvailableAt: r.resendAvailableAt } });
+  }));
+
+  // ---- numbers the caller blocked on Decline
+  router.get('/blocked', handle(async (req, res) => {
+    res.status(200).json({ data: await service.blockedNumbers(me(req)) });
+  }));
+  router.delete('/blocked/:blockId', handle(async (req, res) => {
+    res.status(200).json({ data: await service.unblock(me(req), String(req.params.blockId ?? '')) });
   }));
 
   // ---- lists
@@ -165,6 +209,9 @@ export function createFamilyRouter(service: FamilyService, auth: Auth, enabled: 
     if (!p.success) return bad(res, p.error);
     res.status(200).json({ data: await service.changeAccessLevel(me(req), g(req), p.data) });
   }));
+  router.post('/access/:grantId/full-access/decline', handle(async (req, res) => {
+    res.status(200).json({ data: await service.declineFullAccess(me(req), g(req)) });
+  }));
   router.post('/access/:grantId/decision', handle(async (req, res) => {
     const p = DecisionSchema.safeParse(req.body);
     if (!p.success) return bad(res, p.error);
@@ -176,7 +223,11 @@ export function createFamilyRouter(service: FamilyService, auth: Auth, enabled: 
   router.patch('/grants/:grantId', handle(async (req, res) => {
     const p = AlertSchema.safeParse(req.body);
     if (!p.success) return bad(res, p.error);
-    res.status(200).json({ data: await service.setAlertLevel(me(req), g(req), p.data.alertLevel) });
+    res.status(200).json({ data: await service.setAlerts(me(req), g(req), p.data) });
+  }));
+  // A View-only manager asks the owner for Full access (the owner answers with a code).
+  router.post('/grants/:grantId/full-access-request', handle(async (req, res) => {
+    res.status(202).json({ data: await service.requestFullAccess(me(req), g(req)) });
   }));
 
   // ---- children
@@ -199,6 +250,9 @@ export function createFamilyRouter(service: FamilyService, auth: Auth, enabled: 
     const r = await service.inviteSecondGuardian(me(req), String(req.params.profileId ?? ''), p.data);
     res.status(202).json({ data: { requestId: r.requestId, status: 'REQUEST_RECEIVED', message: REPLY, shareText: r.shareText } });
   }));
+  router.get('/children/:profileId/consent-receipt', handle(async (req, res) => {
+    res.status(200).json({ data: await service.consentReceipt(me(req), String(req.params.profileId ?? '')) });
+  }));
   router.put('/children/:profileId/ai-reading', handle(async (req, res) => {
     const p = AiSchema.safeParse(req.body);
     if (!p.success) return bad(res, p.error);
@@ -209,7 +263,7 @@ export function createFamilyRouter(service: FamilyService, auth: Auth, enabled: 
     if (!p.success) return bad(res, p.error);
     const r = await service.startHandover(me(req), String(req.params.profileId ?? ''), p.data);
     // The code is shown here once, to the guardian who started the handover; it is never stored or returned again.
-    res.status(202).json({ data: { requestId: r.requestId, status: 'REQUEST_RECEIVED', message: REPLY, shareText: r.shareText, handoverCode: r.handoverCode, expiresAt: r.expiresAt, claimableAfter: r.claimableAfter } });
+    res.status(202).json({ data: { requestId: r.requestId, status: 'REQUEST_RECEIVED', message: REPLY, shareText: r.shareText, handoverCode: r.handoverCode, expiresAt: r.expiresAt, claimableAfter: r.claimableAfter, claimableFrom: r.claimableFrom } });
   }));
   router.get('/children/:profileId/handover', handle(async (req, res) => {
     res.status(200).json({ data: await service.handoverStatus(me(req), String(req.params.profileId ?? '')) });

@@ -48,6 +48,9 @@ export interface RecordPageView {
 
 export interface RecordSummary {
   id: string;
+  /** Who added and who last checked it, as ids; the response step turns them into addedBy and checkedBy (names, for people who may see them). */
+  createdByUserId: string | null;
+  checkedByUserId: string | null;
   title: string;
   titleIsDefault: boolean;
   /** Older clients: the same as readingStatus, upper-case. */
@@ -146,6 +149,9 @@ export function summarize(row: RecordRow): RecordSummary {
     progress: verificationOf(type, reading).progress,
     provider: providerFor(type, reading),
     checkReminderAt: row.checkReminderAt ? row.checkReminderAt.toISOString() : null,
+    // Resolved to names (addedBy, checkedBy) by the response step, only for people who may see them.
+    createdByUserId: row.createdByUserId,
+    checkedByUserId: row.checkedByUserId,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -218,6 +224,7 @@ export class RecordService {
         const record = await tx.healthRecord.create({
           data: {
             patientProfileId,
+            createdByUserId: userId,
             pages: { create: ordered.map((d, i) => ({ patientProfileId, documentId: d.id, position: i + 1 })) },
           },
         });

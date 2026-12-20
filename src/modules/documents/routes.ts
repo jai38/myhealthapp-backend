@@ -1,3 +1,4 @@
+import { originalPurposeGuard } from '../access/acting-profile.js';
 import { Router, Request, Response, NextFunction } from 'express';
 import { DocumentService } from './document-service.js';
 import { StorageKeyError } from '../storage/storage-keys.js';
@@ -104,7 +105,7 @@ export function createDocumentRouter(documentService: DocumentService): Router {
   });
 
   // GET /:documentId/signed-url
-  router.get('/:documentId/signed-url', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  router.get('/:documentId/signed-url', originalPurposeGuard, async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const documentId = getParamString(req.params.documentId);
       if (!documentId) {
