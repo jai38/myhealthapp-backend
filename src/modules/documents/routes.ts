@@ -25,10 +25,17 @@ export function createDocumentRouter(documentService: DocumentService): Router {
         return;
       }
 
+      // L5: a text label of at most 255 characters, with control characters removed; anything else is refused.
+      const cleanName = typeof filename === 'string' ? filename.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim() : '';
+      if (typeof mimeType !== 'string' || !cleanName || cleanName.length > 255) {
+        res.status(400).json({ error: { code: 'BAD_REQUEST', message: 'filename must be text of at most 255 characters, and mimeType text' } });
+        return;
+      }
+
       const patientProfileId = req.authContext!.patientProfileId;
       const intent = await documentService.initializeUpload(
         patientProfileId,
-        filename,
+        cleanName,
         mimeType,
         fileSizeBytes
       );

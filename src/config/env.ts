@@ -20,6 +20,8 @@ export const envSchema = z.object({
   ),
   JWT_SECRET: z.string().min(16).default('dev-insecure-jwt-secret-replace-in-production-min-32-chars-long'),
   JWT_EXPIRES_IN: z.string().default('15m'),
+  /** EG-11: one extra browser origin allowed on the public web account-deletion routes (a dev copy of the page). The website's own origins are fixed in code. */
+  WEB_DELETION_DEV_ORIGIN: z.string().url().optional(),
   CLIENT_URL: z.string().default('http://localhost:8081'),
   GEMINI_API_KEY: z.string().optional(),
   AI_EXTRACTION_PROVIDER: z.string().default('auto'),
@@ -84,6 +86,8 @@ export const envSchema = z.object({
   META_WHATSAPP_TEMPLATE_NAME: z.string().optional(),
   /** EG-03: an approved WhatsApp template with no variables, for "your deactivated account will be removed". Optional: without it nothing is purged for exceeding the hold. */
   META_WHATSAPP_NOTICE_TEMPLATE_NAME: z.string().optional(),
+  /** An approved WhatsApp template with no variables: "your recovery code or number changed; if it wasn't you, contact support". Optional: unset, the alert is skipped. */
+  META_WHATSAPP_SECURITY_ALERT_TEMPLATE_NAME: z.string().optional(),
   META_WHATSAPP_TEMPLATE_LANGUAGE: z.string().default('en'),
   META_GRAPH_API_VERSION: z.string().regex(/^v\d+\.\d+$/).default('v23.0'),
   // Checks the X-Hub-Signature-256 header on webhook calls, and the verify token on Meta's setup call.
@@ -164,9 +168,9 @@ const LOCAL_ENDPOINT_PATTERN = /(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])/i;
  * Validates that production environments fail closed if insecure defaults or mock providers are configured.
  * Does NOT print secret values or connection strings in error messages.
  */
-// Reserved fictional range for dev test numbers: +91 99999 0xxxx (E.164 +91999990xxxx). Real mobile
-// numbers are not assigned to us here, so a listed number can never reach a real person; anything
-// outside this block is refused even on dev.
+// The block set aside for dev test numbers: +91 99999 0xxxx (E.164 +91999990xxxx). It is NOT reserved by the telephone
+// numbering plan: ordinary Indian mobile numbers can exist here, and the numbers are public in this repo. They are only
+// ever used with synthetic accounts on dev, and nothing is sent to them. Anything outside this block is refused even on dev.
 
 // True when the database schema is dev and the bucket is the dev bucket (or memory storage).
 // Mirrors the dev branch of check 9 in validateProductionConfig.
@@ -373,6 +377,22 @@ export function validateProductionConfig(
         violations.push(`${name} must be set when WHATSAPP_SENDER is "meta".`);
       }
     }
+  }
+
+  // The security alert template is optional, but a value that is set must be a real name (not blank or a placeholder), and
+  // only means something with the Meta sender.
+  const alertTemplate = config.META_WHATSAPP_SECURITY_ALERT_TEMPLATE_NAME;
+  if (alertTemplate !== undefined) {
+    if (alertTemplate.trim() === '' || alertTemplate.includes('REPLACE_ME')) {
+      violations.push('META_WHATSAPP_SECURITY_ALERT_TEMPLATE_NAME must be a template name, or left unset.');
+    } else if (whatsappSender !== 'meta') {
+      violations.push('META_WHATSAPP_SECURITY_ALERT_TEMPLATE_NAME needs WHATSAPP_SENDER "meta".');
+    }
+  }
+
+  // L4 (December 2026 review): CORS reflects any origin when CLIENT_URL is "*", with credentials. Never in production.
+  if (config.CLIENT_URL?.trim() === '*') {
+    violations.push('CLIENT_URL must be the real web origin in production, not "*".');
   }
 
   // 9. dev and prod share one AWS account: keep each deployment on its own data.

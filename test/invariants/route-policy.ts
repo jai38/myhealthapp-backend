@@ -42,6 +42,10 @@ export const ROUTE_POLICY: Record<string, Policy> = {
   [`POST ${API}/auth/account/restore`]: { kind: 'public' },
   [`POST ${API}/auth/account/delete-instead`]: { kind: 'public' },
   [`POST ${API}/auth/account/keep-deletion`]: { kind: 'public' },
+  // EG-11: web account deletion. Public by design: a code to a number, then a deletion-only token; cases are in test/web-deletion.test.ts.
+  [`POST ${API}/public/account-deletion/code`]: { kind: 'public' },
+  [`POST ${API}/public/account-deletion/verify`]: { kind: 'public' },
+  [`POST ${API}/public/account-deletion/request`]: { kind: 'public' },
   [`GET ${API}/webhooks/whatsapp/`]: { kind: 'public' },
   [`POST ${API}/webhooks/whatsapp/`]: { kind: 'public' },
 

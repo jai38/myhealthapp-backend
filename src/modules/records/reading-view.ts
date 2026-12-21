@@ -7,6 +7,8 @@ import {
   nameMatchesProfile,
   nameOnDocumentOf,
   providerOf,
+  rowExtraOf,
+  type RowExtra,
   type FieldLike,
   type ItemLike,
   type Progress,
@@ -226,4 +228,13 @@ export function toReadingDto(
     createdAt: reading.createdAt.toISOString(),
     updatedAt: reading.updatedAt.toISOString(),
   };
+}
+
+/** Row line 2's extra ("4 medicines", "12 results", a bill's total), from checked items only; null until the type is confirmed and something is checked. */
+export function rowExtraFor(confirmedType: DocumentType | null, reading: ReadingLite | undefined): RowExtra | null {
+  if (!confirmedType || !reading || typeOrNull(reading.extractedType) !== confirmedType) return null;
+  return rowExtraOf(
+    confirmedType,
+    reading.items.map((i) => ({ group: i.groupKey, kind: i.kind, state: i.state, fields: i.fields })),
+  );
 }

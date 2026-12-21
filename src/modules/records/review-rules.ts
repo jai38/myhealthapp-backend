@@ -213,6 +213,34 @@ export function providerOf(type: DocumentType, items: readonly ItemLike[]): stri
   return null;
 }
 
+/**
+ * Row line 2 on Documents and Recently added: what the record holds, from the items the person kept (never from an
+ * unchecked reading, rule 10). "4 medicines" (prescription), "12 results" (lab report), "5 doses" (vaccination) or the bill's
+ * total as the person confirmed it. Null when the type has no such extra or nothing is checked yet.
+ */
+export type RowExtra = { kind: 'medicines' | 'results' | 'doses'; count: number } | { kind: 'bill_total'; amount: string };
+const KEPT: ReadonlySet<string> = new Set(['confirmed', 'edited', 'added_by_you']);
+export function rowExtraOf(type: DocumentType, items: readonly ItemLike[]): RowExtra | null {
+  const count = (group: string, kind: string) => items.filter((i) => i.group === group && i.kind === kind && KEPT.has(i.state)).length;
+  const counted = (kind: 'medicines' | 'results' | 'doses', n: number): RowExtra | null => (n > 0 ? { kind, count: n } : null);
+  switch (type) {
+    case 'prescription':
+      return counted('medicines', count('medicines', 'medicine'));
+    case 'laboratory_report':
+      return counted('results', count('results', 'result'));
+    case 'vaccination':
+      return counted('doses', count('doses', 'dose'));
+    case 'medical_bill': {
+      const total = items.find((i) => i.group === 'amounts' && i.kind === 'total' && KEPT.has(i.state));
+      const f = total?.fields.find((x) => x.key === 'amount');
+      const amount = f ? effectiveValue(f)?.trim() : null;
+      return amount ? { kind: 'bill_total', amount } : null;
+    }
+    default:
+      return null;
+  }
+}
+
 export function nameOnDocumentOf(items: readonly ItemLike[]): string | null {
   const v = detailsValue(items, 'nameOnDocument', true);
   return v && v.trim() ? v.trim() : null;

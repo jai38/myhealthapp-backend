@@ -1,6 +1,6 @@
 /**
  * Dev-only block of fictional sign-in numbers, set as OTP_TEST_NUMBER_RANGE="<from>-<to>" in E.164, for example
- * "+919999900000-+919999909999". Both ends must sit in the reserved fictional block +91 99999 0xxxx.
+ * "+919999900000-+919999909999". Both ends must sit in the block set aside for dev test numbers, +91 99999 0xxxx (not reserved by the numbering plan; synthetic accounts on dev only).
  * validateProductionConfig refuses the setting anywhere except the dev deployment on dev data.
  */
 export const RESERVED_TEST_NUMBER = /^\+91999990\d{4}$/;

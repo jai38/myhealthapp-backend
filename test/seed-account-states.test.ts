@@ -125,7 +125,7 @@ describe('dev seed account states (database)', () => {
     expect(items).toHaveLength(1);
 
     const removed: string[] = [];
-    const result = await runPurge({ prisma, purgeStorage: async (pid) => void removed.push(pid), expireExports: async () => 0, now: () => now, log, emit: () => {}, environment: 'test' });
+    const result = await runPurge({ prisma, purgeStorage: async (pid) => void removed.push(pid), deleteObject: async () => undefined, expireExports: async () => 0, now: () => now, log, emit: () => {}, environment: 'test' });
     expect(result.purged).toBe(1);
     expect(result.failures).toBe(0);
     const dueUser = again.users.find((u) => u.phoneE164 === ACCOUNT_STATE_PHONES.due);

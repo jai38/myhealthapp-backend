@@ -8,7 +8,8 @@ export interface WhatsAppSendResult {
   providerMessageId?: string;
 }
 
-export type WhatsAppNoticeKind = 'DEACTIVATION_PURGE';
+/** DEACTIVATION_PURGE: a deactivated account will be removed. SECURITY_ALERT: a recovery code was replaced or the number changed. */
+export type WhatsAppNoticeKind = 'DEACTIVATION_PURGE' | 'SECURITY_ALERT';
 
 export interface WhatsAppSender {
   readonly enabled: boolean;
@@ -74,6 +75,8 @@ export interface MetaSenderConfig {
   templateLanguage: string;
   /** EG-03: the approved, variable-free template for account notices. Unset: sendNotice always fails (nothing is deleted unannounced). */
   noticeTemplateName?: string;
+  /** The approved, variable-free template for the security alert (a recovery code replaced, or the number changed). Unset: the alert is skipped quietly. */
+  securityAlertTemplateName?: string;
   graphApiVersion: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -87,8 +90,9 @@ export class MetaCloudWhatsAppSender implements WhatsAppSender {
   readonly enabled = true;
   constructor(private readonly config: MetaSenderConfig) {}
 
-  async sendNotice(phoneE164: string, _kind: WhatsAppNoticeKind): Promise<void> {
-    if (!this.config.noticeTemplateName) throw new WhatsAppSendError('FAILED');
+  async sendNotice(phoneE164: string, kind: WhatsAppNoticeKind): Promise<void> {
+    const templateName = kind === 'SECURITY_ALERT' ? this.config.securityAlertTemplateName : this.config.noticeTemplateName;
+    if (!templateName) throw new WhatsAppSendError('FAILED');
     const fetchImpl = this.config.fetchImpl ?? fetch;
     const url = `https://graph.facebook.com/${this.config.graphApiVersion}/${encodeURIComponent(this.config.phoneNumberId)}/messages`;
     let response: Response;
@@ -101,7 +105,7 @@ export class MetaCloudWhatsAppSender implements WhatsAppSender {
           recipient_type: 'individual',
           to: phoneE164.replace(/^\+/, ''),
           type: 'template',
-          template: { name: this.config.noticeTemplateName, language: { code: this.config.templateLanguage } },
+          template: { name: templateName, language: { code: this.config.templateLanguage } },
         }),
         signal: AbortSignal.timeout(this.config.timeoutMs ?? 10_000),
       });
@@ -165,6 +169,7 @@ export function whatsappSenderFromConfig(cfg: {
   META_WHATSAPP_PHONE_NUMBER_ID?: string;
   META_WHATSAPP_TEMPLATE_NAME?: string;
   META_WHATSAPP_NOTICE_TEMPLATE_NAME?: string;
+  META_WHATSAPP_SECURITY_ALERT_TEMPLATE_NAME?: string;
   META_WHATSAPP_TEMPLATE_LANGUAGE: string;
   META_GRAPH_API_VERSION: string;
 }): WhatsAppSender {
@@ -174,6 +179,7 @@ export function whatsappSenderFromConfig(cfg: {
       phoneNumberId: cfg.META_WHATSAPP_PHONE_NUMBER_ID ?? '',
       templateName: cfg.META_WHATSAPP_TEMPLATE_NAME ?? '',
       ...(cfg.META_WHATSAPP_NOTICE_TEMPLATE_NAME ? { noticeTemplateName: cfg.META_WHATSAPP_NOTICE_TEMPLATE_NAME } : {}),
+      ...(cfg.META_WHATSAPP_SECURITY_ALERT_TEMPLATE_NAME ? { securityAlertTemplateName: cfg.META_WHATSAPP_SECURITY_ALERT_TEMPLATE_NAME } : {}),
       templateLanguage: cfg.META_WHATSAPP_TEMPLATE_LANGUAGE,
       graphApiVersion: cfg.META_GRAPH_API_VERSION,
     });
