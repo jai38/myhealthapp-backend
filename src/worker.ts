@@ -2,6 +2,7 @@ import { validateWorkerConfig } from './config/worker-env.js';
 import { SqsMessageQueue } from './modules/ai-extraction/message-queue.js';
 import { ExtractionWorker } from './modules/ai-extraction/extraction-worker.js';
 import { GeminiReadingProvider } from './modules/ai-extraction/gemini-provider.js';
+import { VertexReadingProvider } from './modules/ai-extraction/vertex-provider.js';
 import { MockReadingProvider } from './modules/ai-extraction/mock-provider.js';
 import { S3DocumentReader } from './modules/storage/object-reader.js';
 
@@ -13,8 +14,11 @@ import { S3DocumentReader } from './modules/storage/object-reader.js';
  */
 const config = validateWorkerConfig();
 
-const provider = config.geminiApiKey
-  ? new GeminiReadingProvider(config.geminiApiKey, config.geminiModel)
+const provider =
+  config.aiProvider === 'vertex' && config.vertexProjectId && config.vertexServiceAccountJson
+    ? new VertexReadingProvider({ projectId: config.vertexProjectId, location: config.vertexLocation, serviceAccountJson: config.vertexServiceAccountJson, model: config.geminiModel })
+    : config.aiProvider === 'gemini' && config.geminiApiKey
+    ? new GeminiReadingProvider(config.geminiApiKey, config.geminiModel)
   : new MockReadingProvider();
 
 const worker = new ExtractionWorker({

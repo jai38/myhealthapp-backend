@@ -5,12 +5,18 @@
  * worker must have neither. Reads plain environment values and never prints them.
  */
 
+import { vertexViolations } from './vertex-check.js';
+
 type EnvLike = Record<string, string | undefined>;
 
 export interface WorkerConfig {
   nodeEnv: string;
   jobsQueueUrl: string;
   resultsQueueUrl: string;
+  aiProvider: 'gemini' | 'vertex';
+  vertexProjectId?: string;
+  vertexLocation?: string;
+  vertexServiceAccountJson?: string;
   geminiApiKey?: string;
   geminiModel?: string;
   processingTimeoutMs: number;
@@ -38,6 +44,9 @@ export function validateWorkerConfig(processEnv: EnvLike = process.env): WorkerC
   const nodeEnv = processEnv.NODE_ENV ?? 'development';
   const isProduction = nodeEnv === 'production';
   const violations: string[] = [];
+  const rawProvider = processEnv.AI_PROVIDER?.trim() || 'gemini';
+  if (rawProvider !== 'gemini' && rawProvider !== 'vertex') violations.push('AI_PROVIDER must be gemini or vertex.');
+  const aiProvider = rawProvider === 'vertex' ? 'vertex' : 'gemini';
 
   const jobsQueueUrl = processEnv.EXTRACTION_JOBS_QUEUE_URL?.trim() ?? '';
   const resultsQueueUrl = processEnv.EXTRACTION_RESULTS_QUEUE_URL?.trim() ?? '';
@@ -68,7 +77,9 @@ export function validateWorkerConfig(processEnv: EnvLike = process.env): WorkerC
 
     // The worker is where document content reaches the AI provider, so the approval gate lives here.
     const geminiKey = processEnv.GEMINI_API_KEY?.trim() ?? '';
-    if (!geminiKey) {
+    if (aiProvider === 'vertex') {
+      violations.push(...vertexViolations(processEnv.VERTEX_PROJECT_ID, processEnv.VERTEX_LOCATION, processEnv.VERTEX_SERVICE_ACCOUNT_JSON));
+    } else if (!geminiKey) {
       violations.push('GEMINI_API_KEY is required in production.');
     } else if (geminiKey === PARAMETER_PLACEHOLDER) {
       // Terraform creates the parameter with this value; fail at start rather than on every extraction.
@@ -96,6 +107,10 @@ export function validateWorkerConfig(processEnv: EnvLike = process.env): WorkerC
     nodeEnv,
     jobsQueueUrl,
     resultsQueueUrl,
+    aiProvider,
+    vertexProjectId: processEnv.VERTEX_PROJECT_ID?.trim() || undefined,
+    vertexLocation: processEnv.VERTEX_LOCATION?.trim() || undefined,
+    vertexServiceAccountJson: processEnv.VERTEX_SERVICE_ACCOUNT_JSON?.trim() || undefined,
     geminiApiKey: processEnv.GEMINI_API_KEY?.trim() || undefined,
     geminiModel: processEnv.GEMINI_MODEL?.trim() || undefined,
     processingTimeoutMs: timeout,
