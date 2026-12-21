@@ -87,6 +87,7 @@ import {
 } from './modules/auth/auth-adapter.js';
 import { publicNotices } from './modules/legal/notices.js';
 import { createAuthRouter } from './modules/auth/routes.js';
+import { createWebDeletionRouter } from './modules/phone-auth/web-deletion-routes.js';
 import { createAccountRouter } from './modules/account/routes.js';
 import { ExportService } from './modules/account/export/service.js';
 import { runPurge } from './modules/account/purge-runner.js';
@@ -201,14 +202,15 @@ export const createApp = (options?: AppOptions): Express => {
 
   app.use(requestId);
   app.use(helmet());
-  app.use(
-    cors({
-      origin: env.CLIENT_URL === '*' ? true : env.CLIENT_URL,
-      credentials: true,
-      // The web build checks the echoed profile before it writes to a profile's cache.
-      exposedHeaders: ['X-Profile-Id'],
-    })
-  );
+  const appCors = cors({
+    origin: env.CLIENT_URL === '*' ? true : env.CLIENT_URL,
+    credentials: true,
+    // The web build checks the echoed profile before it writes to a profile's cache.
+    exposedHeaders: ['X-Profile-Id'],
+  });
+  // EG-11: the website's account-deletion routes carry their own CORS (the website's origins only), so the app-wide one skips them.
+  const webDeletionPath = `${env.API_PREFIX}/public/account-deletion`;
+  app.use((req, res, next) => (req.path === webDeletionPath || req.path.startsWith(`${webDeletionPath}/`) ? next() : appCors(req, res, next)));
 
   // Phase 10 D11: maintenance and the minimum version, on the API prefix only (/healthz stays up). /app-status always answers.
   const appStatusConfig = options?.appStatus ?? appStatusFromEnv(env);
@@ -414,6 +416,7 @@ export const createApp = (options?: AppOptions): Express => {
   app.locals.exportService = exportService;
   app.locals.exportStore = exportStore;
 
+  app.use(webDeletionPath, createWebDeletionRouter(phoneAuth, { devOrigin: env.WEB_DELETION_DEV_ORIGIN }));
   app.use(`${env.API_PREFIX}/auth`, createPhoneAuthRouter(phoneAuth));
   app.use(`${env.API_PREFIX}/auth`, createPhoneAccountRouter(phoneAuth, ownerAuth, (userId) => exportService.deletionWaiting(userId)));
   const family = createFamilyRouter(familyService, ownerAuth, () => familyEnabled);

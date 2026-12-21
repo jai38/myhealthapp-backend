@@ -109,7 +109,7 @@ const HealthConsentSchema = z.object({ version }).strict();
 const EmptyBodySchema = z.object({}).strict();
 const AiReadingSchema = z.object({ enabled: z.boolean() }).strict();
 
-function validationError(res: Response, error: z.ZodError): void {
+export function validationError(res: Response, error: z.ZodError): void {
   res.status(400).json({
     error: { code: 'VALIDATION_ERROR', message: 'Invalid request', fields: fieldErrors(error) },
   });
@@ -130,7 +130,7 @@ export function clientIp(req: Request): string {
 type CodeRequestFailure = Exclude<Awaited<ReturnType<PhoneAuthService['requestCode']>>, { ok: true }>;
 
 /** Sends the error reply shared by sign-in and phone-change code requests. */
-function sendCodeFailure(res: Response, result: CodeRequestFailure): void {
+export function sendCodeFailure(res: Response, result: CodeRequestFailure): void {
   switch (result.error) {
     case 'INVALID_PHONE':
       res.status(400).json({ error: { code: 'INVALID_PHONE', message: 'Enter a valid mobile number' } });
@@ -173,12 +173,12 @@ function sendCodeFailure(res: Response, result: CodeRequestFailure): void {
   }
 }
 
-function sendLocked(res: Response, retryAfterSeconds: number): void {
+export function sendLocked(res: Response, retryAfterSeconds: number): void {
   res.setHeader('Retry-After', String(retryAfterSeconds));
   res.status(429).json({ error: { code: 'LOCKED', message: 'Too many tries. Try again later.', details: { retryAfterSeconds } } });
 }
 
-function codeRequestBody(result: { requestId: string; channel: string; smsAvailable: boolean }) {
+export function codeRequestBody(result: { requestId: string; channel: string; smsAvailable: boolean }) {
   return {
     requestId: result.requestId,
     codeLength: L.codeLength,

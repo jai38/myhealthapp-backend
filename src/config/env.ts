@@ -20,6 +20,8 @@ export const envSchema = z.object({
   ),
   JWT_SECRET: z.string().min(16).default('dev-insecure-jwt-secret-replace-in-production-min-32-chars-long'),
   JWT_EXPIRES_IN: z.string().default('15m'),
+  /** EG-11: one extra browser origin allowed on the public web account-deletion routes (a dev copy of the page). The website's own origins are fixed in code. */
+  WEB_DELETION_DEV_ORIGIN: z.string().url().optional(),
   CLIENT_URL: z.string().default('http://localhost:8081'),
   GEMINI_API_KEY: z.string().optional(),
   AI_EXTRACTION_PROVIDER: z.string().default('auto'),

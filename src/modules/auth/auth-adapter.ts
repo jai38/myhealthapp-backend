@@ -146,7 +146,10 @@ export class MockAuthProviderAdapter implements AuthProviderAdapter {
         userId: string;
         email: string;
         patientProfileId?: string;
+        typ?: string;
       };
+      // Like the real adapter: a token with a type (phone session, web deletion) is never an email session.
+      if (decoded.typ !== undefined || !decoded.userId) throw new Error('Invalid or expired session token');
       return { userId: decoded.userId, email: decoded.email, patientProfileId: decoded.patientProfileId || `pat_${decoded.userId}` };
     } catch {
       throw new Error('Unrecognized token format');

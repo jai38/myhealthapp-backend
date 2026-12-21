@@ -14,7 +14,7 @@ import {
   sha256Hex,
 } from './keyed-hash.js';
 import type { AccountState, PhoneAuthStore, OtpChannel, OtpDelivery, OtpPurpose, PhoneUserRow, DeviceRow, ProofKind, ProofMethod, ProofRow, ProfileView } from './phone-auth-store.js';
-import { AccountLifecycle, type ComeBackKind } from '../account/lifecycle.js';
+import { AccountLifecycle, DELETION_WINDOW_DAYS, type ComeBackKind } from '../account/lifecycle.js';
 import { asSystem } from '../persistence/patient-context.js';
 import { getPrismaClient } from '../persistence/database.js';
 import { WhatsAppSendError, type WhatsAppSender } from './whatsapp-sender.js';
@@ -164,6 +164,8 @@ export interface PhoneAuthOptions {
     claimAvailable(user: PhoneUserRow): Promise<boolean>;
   };
 }
+
+const WEB_DELETION_TOKEN_TTL_SECONDS = 10 * 60;
 
 export class PhoneAuthService {
   private readonly hasher: KeyedHasher;
@@ -652,6 +654,83 @@ export class PhoneAuthService {
       return { ok: false, error: 'WRONG_CODE', attemptsLeft: L.maxAttemptsPerCode - attempts };
     }
     return { ok: true, requestId: row.id, verifiedAt: now };
+  }
+
+  // -------------------------------------------------------------------------
+  // EG-11: web account deletion (Play requirement). A person with no app can start deletion from a page on the website:
+  // number, code, then "delete". The number is never looked up before the code is right, so a known and an unknown
+  // number get the same replies at every step. The token that comes out can only start deletion.
+  // -------------------------------------------------------------------------
+
+  async requestWebDeletionCode(input: { phone: unknown; installId: string; ip: string; channel?: OtpChannel }): Promise<RequestCodeResult> {
+    const parsed = parsePhone(input.phone, this.allowedCountries);
+    if (!parsed.ok) return { ok: false, error: parsed.error };
+    return this.issueCode(parsed.phone.e164, parsed.phone.country, input, {
+      purpose: 'WEB_DELETION',
+      termsVersion: null,
+      userId: null,
+      channel: input.channel ?? 'WHATSAPP',
+    });
+  }
+
+  /** Checks the code (three tries, ten minutes, as at sign-in), uses it up, and returns a ten-minute deletion-only token. */
+  async verifyWebDeletionCode(input: { requestId: string; code: string }): Promise<
+    | { ok: true; token: string; expiresInSeconds: number }
+    | { ok: false; error: 'CODE_EXPIRED' }
+    | { ok: false; error: 'WRONG_CODE'; attemptsLeft: number }
+    | { ok: false; error: 'LOCKED'; retryAfterSeconds: number }
+  > {
+    const { store } = this.opts;
+    const now = this.now();
+    const row = await store.getOtpRequest(input.requestId);
+    if (!row || row.purpose !== 'WEB_DELETION' || row.consumedAt || row.cancelledAt || row.expiresAt.getTime() <= now.getTime()) {
+      return { ok: false, error: 'CODE_EXPIRED' };
+    }
+    const locked = async () => ({
+      ok: false as const,
+      error: 'LOCKED' as const,
+      retryAfterSeconds: await this.secondsUntilNextCode(row.phoneHmac, now, row.phoneE164, { installIdHmac: row.installIdHmac, ipHmac: row.ipHmac }),
+    });
+    if (row.attempts >= L.maxAttemptsPerCode) return locked();
+    const attempts = await store.reserveAttempt(row.id, now);
+    if (attempts === null) {
+      const fresh = await store.getOtpRequest(row.id);
+      return fresh && !fresh.consumedAt && !fresh.cancelledAt && fresh.attempts >= L.maxAttemptsPerCode ? locked() : { ok: false, error: 'CODE_EXPIRED' };
+    }
+    if (!this.hasher.matches('code', input.code, row.codeHmac)) {
+      if (attempts >= L.maxAttemptsPerCode) return locked();
+      return { ok: false, error: 'WRONG_CODE', attemptsLeft: L.maxAttemptsPerCode - attempts };
+    }
+    if (!(await store.consumeOtpRequest(row.id, now))) return { ok: false, error: 'CODE_EXPIRED' };
+    const token = jwt.sign({ typ: 'web-deletion', rid: row.id, exp: Math.floor(now.getTime() / 1000) + WEB_DELETION_TOKEN_TTL_SECONDS }, this.opts.jwtSecret, { algorithm: 'HS256' });
+    return { ok: true, token, expiresInSeconds: WEB_DELETION_TOKEN_TTL_SECONDS };
+  }
+
+  /**
+   * Starts deletion for the number the token was issued for: the same lifecycle (and 30-day wait) as the app. The reply is
+   * the same whether or not an account exists, so the page can't be used to find out who has one.
+   */
+  async requestWebDeletion(token: string): Promise<{ ok: true; purgeAfter: Date } | { ok: false; error: 'TOKEN_EXPIRED' }> {
+    let decoded: { typ?: string; rid?: string };
+    try {
+      decoded = jwt.verify(token, this.opts.jwtSecret, { algorithms: ['HS256'], clockTimestamp: Math.floor(this.now().getTime() / 1000) }) as typeof decoded;
+    } catch {
+      return { ok: false, error: 'TOKEN_EXPIRED' };
+    }
+    if (decoded.typ !== 'web-deletion' || !decoded.rid) return { ok: false, error: 'TOKEN_EXPIRED' };
+    const { store } = this.opts;
+    const row = await store.getOtpRequest(decoded.rid);
+    if (!row || row.purpose !== 'WEB_DELETION' || !row.consumedAt) return { ok: false, error: 'TOKEN_EXPIRED' };
+    const generic = new Date(this.now().getTime() + DELETION_WINDOW_DAYS * 24 * 60 * 60 * 1000);
+    const user = await store.findUserByPhone(row.phoneE164);
+    if (!user) return { ok: true, purgeAfter: generic };
+    const done = await this.lifecycle.requestDeletion(user.id);
+    if (done.ok) {
+      await store.audit(user.id, 'ACCOUNT_DELETION_REQUESTED_WEB', 'USER', user.id);
+      return { ok: true, purgeAfter: done.purgeAfter };
+    }
+    // Already waiting for deletion (or paused): the date it already has.
+    return { ok: true, purgeAfter: user.purgeAfter ?? generic };
   }
 
   /** The keyed hash of a number, as stored in otp_requests, invites and claims. */

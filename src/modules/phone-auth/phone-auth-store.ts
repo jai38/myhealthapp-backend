@@ -4,7 +4,7 @@ export type ConsentKind = 'TERMS' | 'HEALTH_DATA' | 'AI_READING';
 export type ConsentAction = 'GRANTED' | 'WITHDRAWN';
 /** Phase 10 D1. Anything but ACTIVE answers 401 ACCOUNT_INACTIVE on every authenticated route. */
 export type AccountState = 'ACTIVE' | 'DEACTIVATED' | 'PENDING_DELETION';
-export type OtpPurpose = 'SIGN_IN' | 'PHONE_CHANGE' | 'CURRENT_NUMBER' | 'RECOVERY' | 'GRANT_CONSENT' | 'GUARDIAN_CONSENT';
+export type OtpPurpose = 'SIGN_IN' | 'PHONE_CHANGE' | 'CURRENT_NUMBER' | 'RECOVERY' | 'GRANT_CONSENT' | 'GUARDIAN_CONSENT' | 'WEB_DELETION';
 export type OtpChannel = 'WHATSAPP' | 'SMS';
 
 export interface OtpRequestRow {

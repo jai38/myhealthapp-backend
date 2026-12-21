@@ -94,6 +94,8 @@ enum OtpPurpose {
   GRANT_CONSENT
   /// Phase 12: a guardian's fresh proof of their own number, bound to one child creation or second-guardian grant.
   GUARDIAN_CONSENT
+  /// EG-11: a code to a number typed on the public web page that starts account deletion. No account is looked up.
+  WEB_DELETION
 }
 
 /// Phase 12: a person with a login, or a dependent (a child) managed by guardians until they turn 18.
