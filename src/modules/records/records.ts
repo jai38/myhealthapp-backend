@@ -6,7 +6,8 @@ import { recordAudit } from './audit.js';
 import type { StorageProvider } from '../storage/storage-provider.js';
 import { isDocumentType, type DocumentType } from '../ai-extraction/document-types.js';
 import { ReadingService } from './reading-service.js';
-import { providerFor, readingStatusOf, verificationOf, type ReadingStatusApi } from './reading-view.js';
+import type { RowExtra } from './review-rules.js';
+import { providerFor, rowExtraFor, readingStatusOf, verificationOf, type ReadingStatusApi } from './reading-view.js';
 import type { Progress } from './review-rules.js';
 import { PopplerPageRenderer, renderStorageKey, RenderUnavailableError, type PdfPageRenderer } from './page-render.js';
 
@@ -72,6 +73,8 @@ export interface RecordSummary {
   progress: Progress | null;
   /** The confirmed lab, centre, hospital, doctor or clinic, issuer or provider; null until the person confirmed it. Null on a restricted record in a list. */
   provider: string | null;
+  /** Row line 2's extra: `{ kind: 'medicines'|'results'|'doses', count }` or `{ kind: 'bill_total', amount }`, from items the person checked; null otherwise. Null on a restricted record in a list. */
+  rowExtra: RowExtra | null;
   /** Phase 8 D13: the "finish checking" reminder the person set, or null. Off by default. */
   checkReminderAt: string | null;
   createdAt: string;
@@ -148,6 +151,7 @@ export function summarize(row: RecordRow): RecordSummary {
     documentDate: isoDate(row.documentDate),
     progress: verificationOf(type, reading).progress,
     provider: providerFor(type, reading),
+    rowExtra: rowExtraFor(type, reading),
     checkReminderAt: row.checkReminderAt ? row.checkReminderAt.toISOString() : null,
     // Resolved to names (addedBy, checkedBy) by the response step, only for people who may see them.
     createdByUserId: row.createdByUserId,
@@ -265,7 +269,7 @@ export class RecordService {
     // A restricted record is never named in a list (CLR-08): the date and title stay behind the unlock.
     return rows.map((r) => {
       const s = summarize(r);
-      return r.isRestricted ? { ...s, title: 'Restricted record', titleIsDefault: false, documentDate: null, progress: null, provider: null } : s;
+      return r.isRestricted ? { ...s, title: 'Restricted record', titleIsDefault: false, documentDate: null, progress: null, provider: null, rowExtra: null } : s;
     });
   }
 

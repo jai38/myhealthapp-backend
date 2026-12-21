@@ -795,6 +795,9 @@ export class FamilyService {
           kind: i.kind,
           status: 'PENDING' as const,
           phoneMasked: i.phoneMasked,
+          // PF-04: the label the requester chose ("Dad"), kept on their side. Null when none was given.
+          displayName: i.requesterDisplayName,
+          relationship: i.requesterRelationship,
           accessLevel: i.accessLevel,
           profileId: i.patientProfileId,
           sentAt: i.createdAt.toISOString(),
@@ -810,6 +813,8 @@ export class FamilyService {
         kind: i.kind,
         status: i.status === 'CANCELLED' ? ('CANCELLED' as const) : ('EXPIRED' as const),
         phoneMasked: i.phoneMasked,
+        displayName: i.requesterDisplayName,
+        relationship: i.requesterRelationship,
         accessLevel: i.accessLevel,
         profileId: i.patientProfileId,
         sentAt: i.createdAt.toISOString(),
