@@ -96,11 +96,101 @@ describe('Phase 10 T3: data export', () => {
     const all = off.zip.getEntries().map((e) => (e.isDirectory ? '' : e.entryName + '\n' + e.getData().toString('latin1'))).join('\n');
     expect(all).not.toContain(gid);
     expect(all).not.toContain('Planted-GENETIC-title');
-    expect(off.zip.readAsText('README.txt')).toContain('Genetic reports are not included');
+    expect(off.zip.readAsText('README.txt')).toContain('1 genetic report was not included');
+    expect(JSON.parse(off.zip.readAsText('data/export-info.json')).geneticRecordsLeftOut).toBe(1);
 
     await sys(() => getPrismaClient().dataExport.updateMany({ data: { requestedAt: new Date(Date.now() - 2 * 86_400_000) } }));
     const on = await exportFor(c, c.A.token, { includeGenetic: true });
     expect(on.zip.readAsText('data/records.json')).toContain(gid);
+  });
+
+  describe('EG-08: the fuller file', () => {
+    const prisma = () => getPrismaClient();
+
+    it('lists prescriptions, plan tasks and what was decided, with prescription lines kept inactive (rule 11)', async () => {
+      const rec = res.readRecordId;
+      await sys(() => prisma().recordTask.create({ data: { patientProfileId: c.A.patientProfileId, recordId: rec, kind: 'test', title: 'Testmed lab test', dedupeKey: 'test:testmed' } }));
+      const { zip } = await exportFor(c, c.A.token);
+      const rx = JSON.parse(zip.readAsText('data/prescriptions.json')) as Array<{ doctorName: string; items: Array<{ nameAsWritten: string; isActiveMedication: boolean }> }>;
+      expect(rx.length).toBeGreaterThan(0);
+      expect(rx[0]!.doctorName).toBe(PLANTED.doctor);
+      expect(rx[0]!.items[0]!.nameAsWritten).toBe(PLANTED.drug);
+      expect(rx[0]!.items[0]!.isActiveMedication).toBe(false);
+      expect(JSON.parse(zip.readAsText('data/plan-tasks.json')).map((t: { title: string }) => t.title)).toContain('Testmed lab test');
+      expect(zip.getEntry('data/reconcile.json')).toBeTruthy();
+    });
+
+    it('shows the AI provenance: provider, read time, what was read and what was kept', async () => {
+      const { zip } = await exportFor(c, c.A.token);
+      const records = JSON.parse(zip.readAsText('data/records.json')) as Array<{ id: string; reading: { provider: string | null; status: string } | null; notChecked?: { items: Array<{ detail: Record<string, { readByAi: string | null; yourValue: string | null; source: string }> }> } }>;
+      const read = records.find((r) => r.id === res.readRecordId)!;
+      expect(read.reading?.status).toBe('read');
+      const detail = read.notChecked!.items.flatMap((i) => Object.values(i.detail));
+      expect(detail.length).toBeGreaterThan(0);
+      expect(detail.some((f) => typeof f.readByAi === 'string')).toBe(true);
+      const processing = JSON.parse(zip.readAsText('data/processing.json')) as { processors: Array<{ name: string }>; aiReadings: unknown[] };
+      expect(processing.processors.map((p) => p.name)).toContain('Amazon Web Services');
+      expect(processing.aiReadings.length).toBeGreaterThan(0);
+    });
+
+    it('gives a split record a reference to the file it was cut from, not a second copy', async () => {
+      const page = await sys(() => prisma().healthRecordPage.findFirstOrThrow({ where: { recordId: res.readRecordId } }));
+      const split = await sys(() =>
+        prisma().healthRecord.create({ data: { patientProfileId: c.A.patientProfileId, title: 'Testmed split part', splitFromRecordId: res.readRecordId, savedAt: new Date() } }),
+      );
+      await sys(() => prisma().healthRecordPage.create({ data: { recordId: split.id, patientProfileId: c.A.patientProfileId, documentId: page.documentId, position: 1, isSplitCopy: true, pdfPageFrom: 2, pdfPageTo: 3 } }));
+      const { zip } = await exportFor(c, c.A.token);
+      const records = JSON.parse(zip.readAsText('data/records.json')) as Array<{ id: string; files: string[]; pages: Array<{ file: string | null; splitCopy: boolean; pdfPageFrom: number | null; pdfPageTo: number | null }> }>;
+      const orig = records.find((r) => r.id === res.readRecordId)!;
+      const part = records.find((r) => r.id === split.id)!;
+      expect(part.pages[0]).toMatchObject({ splitCopy: true, pdfPageFrom: 2, pdfPageTo: 3 });
+      expect(part.pages[0]!.file).toBe(orig.files[0]);
+      const names = zip.getEntries().map((e) => e.entryName).filter((n) => n.startsWith('files/'));
+      expect(new Set(names).size).toBe(names.length);
+    });
+
+    it('adds local times next to UTC in JSON and CSV, and keeps calendar dates plain', async () => {
+      const { zip } = await exportFor(c, c.A.token);
+      const info = JSON.parse(zip.readAsText('data/export-info.json'));
+      expect(info.timeZone).toBe('Asia/Kolkata');
+      const doses = JSON.parse(zip.readAsText('data/doses.json')) as Array<Record<string, string>>;
+      const d = doses.find((x) => x.id === res.intakeId)!;
+      expect(d.occurredAt).toMatch(/Z$/);
+      expect(d.occurredAtLocal).toMatch(/\+05:30$/);
+      // The same instant: 5 h 30 min apart.
+      const a = Date.parse(d.occurredAt!);
+      const b = Date.parse(d.occurredAtLocal!);
+      expect(b).toBe(Math.floor(a / 1000) * 1000);
+      expect(Object.keys(d).some((k) => k === 'scheduledDateLocal')).toBe(false);
+      expect(zip.readAsText('csv/doses.csv').split('\r\n')[0]).toContain('taken_or_recorded_at_local');
+      expect(zip.readAsText('data/README-fields.txt')).toContain('xxxAtLocal');
+      expect(zip.readAsText('README.txt')).toContain('Asia/Kolkata');
+    });
+
+    it('lists profiles this person manages, invites sent and blocked numbers (masked), and who acted', async () => {
+      const grant = await sys(() =>
+        prisma().profileGrant.create({ data: { patientProfileId: c.B.patientProfileId, granteeUserId: c.A.userId, role: 'MANAGER', accessLevel: 'VIEW', status: 'ACTIVE', consentMethod: 'ADULT_OTP', consentedAt: new Date(), grantedByUserId: c.B.userId, requesterDisplayName: 'Testmed Friend' } }),
+      );
+      await sys(() => prisma().profileGrantEvent.create({ data: { grantId: grant.id, patientProfileId: c.B.patientProfileId, actorUserId: c.A.userId, event: 'REQUESTED' } }));
+      await sys(() => prisma().profileInvite.create({ data: { kind: 'ADULT_MANAGE', inviterUserId: c.A.userId, phoneHmac: 'h', phoneMasked: '+91 ••••• 00009', accessLevel: 'VIEW', expiresAt: new Date(Date.now() + 86_400_000) } }));
+      void grant;
+      await sys(() => prisma().profileBlockedNumber.create({ data: { patientProfileId: c.A.patientProfileId, phoneHmac: 'blocked-h', phoneMasked: '+91 ••••• 00008' } }));
+      const { zip } = await exportFor(c, c.A.token);
+      const access = JSON.parse(zip.readAsText('data/access.json'));
+      expect(access.managing).toHaveLength(1);
+      expect(access.managing[0]).toMatchObject({ profileName: 'Ravi Test', role: 'MANAGER', accessLevel: 'VIEW', yourLabel: 'Testmed Friend' });
+      expect(JSON.stringify(access.managing)).not.toContain(c.B.patientProfileId);
+      expect(access.invitesSent[0]).toMatchObject({ number: '+91 ••••• 00009', kind: 'ADULT_MANAGE' });
+      expect(JSON.stringify(access)).not.toContain('"h"');
+      expect(access.blockedNumbers[0].number).toBe('+91 ••••• 00008');
+      // The other person's export lists the manager, and never leaks A's own numbers.
+      const bExport = await exportFor(c, c.B.token);
+      const bAccess = JSON.parse(bExport.zip.readAsText('data/access.json'));
+      expect(bAccess.managers).toHaveLength(1);
+      expect(bAccess.events[0]).toMatchObject({ event: 'REQUESTED', by: 'the manager' });
+      expect(bAccess.blockedNumbers).toEqual([]);
+      expect(bAccess.managing).toEqual([]);
+    });
   });
 
   it('keeps unchecked reading values only under notChecked, never in the PDF or CSVs (rule 10)', async () => {
