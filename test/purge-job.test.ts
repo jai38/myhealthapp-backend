@@ -198,7 +198,7 @@ describe('Phase 10 T4: purge job', () => {
   it('logs user ids and counts only, and writes one EMF metric line (rule 8)', async () => {
     await pending(c.A, new Date(Date.now() - DAY));
     await c.run();
-    for (const l of c.logs) expect(l).toMatch(/^purge (user [0-9a-f-]{36} (purged|failed)|run done purged=\d+ failures=\d+ exportsExpired=\d+ recordsPurged=\d+ itemsPurged=\d+|export expiry failed)$/);
+    for (const l of c.logs) expect(l).toMatch(/^purge (user [0-9a-f-]{36} (purged|failed)|run done purged=\d+ failures=\d+ exportsExpired=\d+ recordsPurged=\d+ itemsPurged=\d+ intentsPurged=\d+ orphanDocsPurged=\d+|export expiry failed)$/);
     const m = JSON.parse(c.metrics[0]!);
     expect(m._aws.CloudWatchMetrics[0].Namespace).toBe('Ayoreni/Jobs');
     expect(m._aws.CloudWatchMetrics[0].Dimensions).toEqual([['Environment']]);
