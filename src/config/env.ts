@@ -86,6 +86,8 @@ export const envSchema = z.object({
   META_WHATSAPP_TEMPLATE_NAME: z.string().optional(),
   /** EG-03: an approved WhatsApp template with no variables, for "your deactivated account will be removed". Optional: without it nothing is purged for exceeding the hold. */
   META_WHATSAPP_NOTICE_TEMPLATE_NAME: z.string().optional(),
+  /** An approved WhatsApp template with no variables: "your recovery code or number changed; if it wasn't you, contact support". Optional: unset, the alert is skipped. */
+  META_WHATSAPP_SECURITY_ALERT_TEMPLATE_NAME: z.string().optional(),
   META_WHATSAPP_TEMPLATE_LANGUAGE: z.string().default('en'),
   META_GRAPH_API_VERSION: z.string().regex(/^v\d+\.\d+$/).default('v23.0'),
   // Checks the X-Hub-Signature-256 header on webhook calls, and the verify token on Meta's setup call.
@@ -374,6 +376,17 @@ export function validateProductionConfig(
       if (!value || value.trim() === '' || value.includes('REPLACE_ME')) {
         violations.push(`${name} must be set when WHATSAPP_SENDER is "meta".`);
       }
+    }
+  }
+
+  // The security alert template is optional, but a value that is set must be a real name (not blank or a placeholder), and
+  // only means something with the Meta sender.
+  const alertTemplate = config.META_WHATSAPP_SECURITY_ALERT_TEMPLATE_NAME;
+  if (alertTemplate !== undefined) {
+    if (alertTemplate.trim() === '' || alertTemplate.includes('REPLACE_ME')) {
+      violations.push('META_WHATSAPP_SECURITY_ALERT_TEMPLATE_NAME must be a template name, or left unset.');
+    } else if (whatsappSender !== 'meta') {
+      violations.push('META_WHATSAPP_SECURITY_ALERT_TEMPLATE_NAME needs WHATSAPP_SENDER "meta".');
     }
   }
 

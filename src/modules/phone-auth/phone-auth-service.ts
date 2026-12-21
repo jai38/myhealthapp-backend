@@ -1259,6 +1259,8 @@ export class PhoneAuthService {
     if (changed.status === 'taken') return { ok: false, error: 'PHONE_IN_USE' };
     if (changed.status === 'expired') return { ok: false, error: 'PROOF_EXPIRED' };
     const patientProfileId = user.patientProfileId;
+    // The alert goes to the number the account just left (the person who owns it may not be the one who changed it).
+    this.sendSecurityAlert(user.phoneE164);
     await this.emit({ type: 'phone_changed', userId: user.id, patientProfileId, at: now });
     if (usedRecovery) await this.emit({ type: 'recovery_code_used', userId: user.id, patientProfileId, at: now });
     await this.emit({ type: 'other_devices_revoked', userId: user.id, currentDeviceId: input.deviceId });
@@ -1416,6 +1418,7 @@ export class PhoneAuthService {
       expiresAt: now.getTime() + L.accessTokenTtlSeconds * 1000,
       deviceId: done.device.id,
     };
+    this.sendSecurityAlert(user.phoneE164);
     await this.emit({ type: 'phone_changed', userId: user.id, patientProfileId: user.patientProfileId, at: now });
     await this.emit({ type: 'recovery_code_used', userId: user.id, patientProfileId: user.patientProfileId, at: now });
     await this.emit({ type: 'other_devices_revoked', userId: user.id, currentDeviceId: done.device.id });
@@ -1462,6 +1465,17 @@ export class PhoneAuthService {
    * the owner's saved code for one it knows. Making the first code (or one after the old one was used up) replaces
    * nothing, so it needs no proof. A replacement tells the bell and the account's other phones.
    */
+  /**
+   * A fixed-text WhatsApp alert ("your recovery code or number changed"), so a person whose account was changed by someone
+   * else finds out. Never blocks or fails the change: skipped quietly when WhatsApp is off, the number is a dev test number or
+   * no alert template is set. Carries no code, name or detail.
+   */
+  private sendSecurityAlert(phoneE164: string): void {
+    const sender = this.opts.sender;
+    if (!sender.enabled || !sender.sendNotice || this.isFixedCodeNumber(phoneE164)) return;
+    sender.sendNotice(phoneE164, 'SECURITY_ALERT').catch(() => undefined);
+  }
+
   async createRecoveryCode(
     userId: string,
     deviceId: string,
@@ -1483,6 +1497,7 @@ export class PhoneAuthService {
     const code = generateRecoveryCode();
     await store.setRecoveryCode(userId, this.hasher.hash('recovery', normalizeRecoveryCode(code)!), now);
     await store.audit(userId, replacing ? 'RECOVERY_CODE_REPLACED' : 'RECOVERY_CODE_CREATED', 'USER', userId);
+    if (replacing) this.sendSecurityAlert(user.phoneE164);
     if (replacing) await this.emit({ type: 'recovery_code_changed', userId, patientProfileId: user.patientProfileId, at: now, currentDeviceId: deviceId });
     return { ok: true, code };
   }
