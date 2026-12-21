@@ -57,6 +57,8 @@ import { MockReadingProvider } from './modules/ai-extraction/mock-provider.js';
 import { ReadingDispatcher } from './modules/ai-extraction/messages.js';
 import { SqsMessageQueue, type MessageQueue } from './modules/ai-extraction/message-queue.js';
 import { QueueReadingDispatcher } from './modules/ai-extraction/queue-dispatcher.js';
+import { VertexReadingProvider } from './modules/ai-extraction/vertex-provider.js';
+import { originLock } from './middleware/origin-lock.js';
 import { GeminiReadingProvider, DEFAULT_GEMINI_MODEL } from './modules/ai-extraction/gemini-provider.js';
 import { DocumentService } from './modules/documents/document-service.js';
 import { PrescriptionService } from './modules/prescriptions/prescription-service.js';
@@ -200,7 +202,11 @@ function emitOtpMetric(name: string, value: number): void {
 export const createApp = (options?: AppOptions): Express => {
   const app = express();
 
+  // Proxies in front of the app (API Gateway; also CloudFront behind the edge) that append to X-Forwarded-For.
+  app.set('trust proxy', env.TRUST_PROXY_HOPS);
   app.use(requestId);
+  // Origin lock: with ORIGIN_VERIFY_SECRET set, only requests carrying the edge's header are served (/healthz stays open).
+  app.use(originLock(env.ORIGIN_VERIFY_SECRET));
   app.use(helmet());
   const appCors = cors({
     origin: env.CLIENT_URL === '*' ? true : env.CLIENT_URL,
@@ -375,8 +381,10 @@ export const createApp = (options?: AppOptions): Express => {
   const readingProvider =
     options?.readingProvider ??
     (readingDispatcher
-      ? new QueuedReadingProvider(`gemini-${process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL}`)
-      : geminiApiKey && (!isTest || process.env.AI_EXTRACTION_PROVIDER === 'gemini') && (process.env.AI_EXTRACTION_PROVIDER === 'gemini' || process.env.AI_EXTRACTION_PROVIDER === 'auto' || !process.env.AI_EXTRACTION_PROVIDER)
+      ? new QueuedReadingProvider(`${env.AI_PROVIDER === 'vertex' ? 'vertex' : 'gemini'}-${process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL}`)
+      : env.AI_PROVIDER === 'vertex' && env.VERTEX_PROJECT_ID && env.VERTEX_SERVICE_ACCOUNT_JSON && !isTest
+      ? new VertexReadingProvider({ projectId: env.VERTEX_PROJECT_ID, location: env.VERTEX_LOCATION, serviceAccountJson: env.VERTEX_SERVICE_ACCOUNT_JSON })
+      : env.AI_PROVIDER !== 'vertex' && geminiApiKey && (!isTest || process.env.AI_EXTRACTION_PROVIDER === 'gemini') && (process.env.AI_EXTRACTION_PROVIDER === 'gemini' || process.env.AI_EXTRACTION_PROVIDER === 'auto' || !process.env.AI_EXTRACTION_PROVIDER)
         ? new GeminiReadingProvider(geminiApiKey)
         : new MockReadingProvider());
 

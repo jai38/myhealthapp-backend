@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import express, { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
+import { env } from '../../config/env.js';
 import { fieldErrors } from '../../middleware/validation.js';
 import { PHONE_AUTH_LIMITS as L } from './limits.js';
 import type { PhoneAuthService, SignInResult } from './phone-auth-service.js';
@@ -116,14 +117,16 @@ export function validationError(res: Response, error: z.ZodError): void {
 }
 
 /**
- * The client's IP for per-IP limits. API Gateway appends the caller's address as the last
- * X-Forwarded-For entry, so earlier entries (which a client can send itself) are ignored.
+ * The client's IP for per-IP limits. Each proxy in front of the app appends the address it saw to X-Forwarded-For,
+ * so the client is the entry `TRUST_PROXY_HOPS` from the right (1 behind API Gateway, 2 behind CloudFront too).
+ * Earlier entries can be sent by the client itself and are ignored.
  */
-export function clientIp(req: Request): string {
+export function clientIp(req: Request, hops: number = env.TRUST_PROXY_HOPS): string {
   const xff = req.headers['x-forwarded-for'];
-  const header = Array.isArray(xff) ? xff[xff.length - 1] : xff;
-  const last = header?.split(',').map((s) => s.trim()).filter(Boolean).pop();
-  return last || req.socket.remoteAddress || 'unknown';
+  const header = Array.isArray(xff) ? xff.join(',') : xff;
+  const entries = header?.split(',').map((s) => s.trim()).filter(Boolean) ?? [];
+  const picked = hops > 0 ? entries[Math.max(entries.length - hops, 0)] : undefined;
+  return picked || req.socket.remoteAddress || 'unknown';
 }
 
 

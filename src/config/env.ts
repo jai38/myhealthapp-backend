@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import dotenv from 'dotenv';
+import { vertexViolations } from './vertex-check.js';
 import { RESERVED_TEST_NUMBER, parseTestNumberRange } from './test-number-range.js';
 
 dotenv.config();
@@ -25,6 +26,17 @@ export const envSchema = z.object({
   CLIENT_URL: z.string().default('http://localhost:8081'),
   GEMINI_API_KEY: z.string().optional(),
   AI_EXTRACTION_PROVIDER: z.string().default('auto'),
+  /** Which service reads documents: 'gemini' (Gemini API) or 'vertex' (Vertex AI, Mumbai). Default gemini. */
+  AI_PROVIDER: z.enum(['gemini', 'vertex']).default('gemini'),
+  VERTEX_PROJECT_ID: z.string().optional(),
+  VERTEX_LOCATION: z.string().default('asia-south1'),
+  /** Service-account key JSON for Vertex. A secret: never logged. */
+  VERTEX_SERVICE_ACCOUNT_JSON: z.string().optional(),
+  /** Set when the API sits behind the CloudFront + WAF edge: requests without the matching x-origin-verify header get 404. Secret. */
+  ORIGIN_VERIFY_SECRET: z.string().optional(),
+  EDGE_ENABLED: z.string().default('false').transform((v) => v === 'true'),
+  /** Proxies in front of the app that append to X-Forwarded-For: 1 (API Gateway), 2 behind the edge. */
+  TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(5).default(1),
   AI_PROVIDER_APPROVED: z.string().default('false').transform((v) => v === 'true'),
   // 'inline' runs extraction inside the API process (local and tests). 'sqs' hands it to the separate worker.
   EXTRACTION_MODE: z.enum(['inline', 'sqs']).default('inline'),
@@ -270,6 +282,16 @@ export function validateProductionConfig(
   // 5. AI provider approval check
   if (config.AI_EXTRACTION_PROVIDER === 'gemini' && !config.AI_PROVIDER_APPROVED) {
     violations.push('AI_PROVIDER_APPROVED must be true when using Gemini as extraction provider in production. Set to true only after verifying BAA/DPA/zero-training terms with provider.');
+  }
+
+  // 5b. Vertex AI reading needs its project, credentials and the Mumbai region
+  if (config.AI_PROVIDER === 'vertex') {
+    violations.push(...vertexViolations(config.VERTEX_PROJECT_ID, config.VERTEX_LOCATION, config.VERTEX_SERVICE_ACCOUNT_JSON));
+  }
+
+  // 5c. The edge lock cannot be switched on without its secret
+  if (config.EDGE_ENABLED && !config.ORIGIN_VERIFY_SECRET?.trim()) {
+    violations.push('ORIGIN_VERIFY_SECRET is required when EDGE_ENABLED is true.');
   }
 
   // 8. Queue-backed extraction needs both queue URLs, and they must be real AWS queues
