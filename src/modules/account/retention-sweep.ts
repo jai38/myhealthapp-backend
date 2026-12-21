@@ -143,3 +143,83 @@ async function sweepAsSystem(deps: SweepDeps): Promise<SweepResult> {
   }
   return result;
 }
+
+/**
+ * Backend review M4 (beyond EG-02): objects nobody owns any more.
+ *
+ * - An upload intent that was never confirmed (the person left, the app crashed, the file was rejected) keeps its stored
+ *   object. After ORPHAN_GRACE_HOURS (24) the object and the intent row go.
+ * - A document that no record page, prescription, prescription line or timeline event points at (a confirmed upload that
+ *   never became a record, or whose record was removed) goes the same way after the same wait, so an upload in the middle of
+ *   being made into a record is never touched.
+ *
+ * Objects are deleted through the storage provider (`deleteObject`), which refuses any key that is not exactly
+ * documents/<patientProfileId>/<uuid> for that patient, and a failed delete leaves the row for the next run. Audit rows hold
+ * ids and a code only.
+ */
+export const ORPHAN_GRACE_HOURS = 24;
+const HOUR_MS = 3_600_000;
+
+export interface OrphanSweepResult {
+  intentsPurged: number;
+  documentsPurged: number;
+  failures: number;
+}
+
+export async function sweepOrphans(deps: SweepDeps): Promise<OrphanSweepResult> {
+  return runAsSystem(() => sweepOrphansAsSystem(deps));
+}
+
+async function sweepOrphansAsSystem(deps: SweepDeps): Promise<OrphanSweepResult> {
+  const now = (deps.now ?? (() => new Date()))();
+  const cutoff = new Date(now.getTime() - ORPHAN_GRACE_HOURS * HOUR_MS);
+  const result: OrphanSweepResult = { intentsPurged: 0, documentsPurged: 0, failures: 0 };
+  const actorOf = async (pid: string) => (await runAsSystem(() => deps.prisma.patientProfile.findUnique({ where: { id: pid }, select: { userId: true } })))?.userId ?? SYSTEM_ACTOR;
+
+  const intents = await runAsSystem(() =>
+    deps.prisma.uploadIntent.findMany({ where: { consumed: false, createdAt: { lt: cutoff } }, orderBy: { createdAt: 'asc' }, select: { id: true, storageKey: true, patientProfileId: true } }),
+  );
+  for (const intent of intents) {
+    try {
+      // A confirmed upload has a document row on the same key; that is the document sweep's business, not this one's.
+      if (await runAsSystem(() => deps.prisma.document.findUnique({ where: { storageKey: intent.storageKey }, select: { id: true } }))) continue;
+      await deps.deleteObject(intent.patientProfileId, intent.storageKey);
+      const userId = await actorOf(intent.patientProfileId);
+      await runAsSystem(() =>
+        runTransaction(deps.prisma, async (tx) => {
+          await tx.uploadIntent.delete({ where: { id: intent.id } });
+          await tx.auditEvent.create({ data: { userId, action: 'UPLOAD_INTENT_PURGED', resourceType: 'UPLOAD_INTENT', resourceId: intent.id, patientProfileId: intent.patientProfileId } });
+        }),
+      );
+      result.intentsPurged += 1;
+    } catch {
+      result.failures += 1;
+    }
+  }
+
+  const docs = await runAsSystem(() =>
+    deps.prisma.document.findMany({
+      where: { kind: 'UPLOAD', uploadedAt: { lt: cutoff }, recordPages: { none: {} }, prescriptions: { none: {} }, prescriptionItems: { none: {} }, timelineEvents: { none: {} } },
+      orderBy: { uploadedAt: 'asc' },
+      select: { id: true, storageKey: true, patientProfileId: true, pageCount: true },
+    }),
+  );
+  for (const doc of docs) {
+    try {
+      await deps.deleteObject(doc.patientProfileId, doc.storageKey);
+      for (let page = 1; page <= (doc.pageCount ?? 0); page++) await deps.deleteObject(doc.patientProfileId, renderStorageKey(doc.patientProfileId, doc.id, page));
+      const userId = await actorOf(doc.patientProfileId);
+      await runAsSystem(() =>
+        runTransaction(deps.prisma, async (tx) => {
+          await tx.uploadIntent.deleteMany({ where: { storageKey: doc.storageKey } });
+          await tx.document.delete({ where: { id: doc.id } });
+          await tx.auditEvent.create({ data: { userId, action: 'DOCUMENT_ORPHAN_PURGED', resourceType: 'DOCUMENT', resourceId: doc.id, patientProfileId: doc.patientProfileId } });
+        }),
+      );
+      result.documentsPurged += 1;
+    } catch {
+      result.failures += 1;
+    }
+  }
+  return result;
+}
