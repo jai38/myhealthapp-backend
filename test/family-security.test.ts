@@ -140,7 +140,9 @@ describe('H1: the handover cannot be taken over by the other guardian', () => {
     expect(await sys(() => db().profileClaim.count({ where: { patientProfileId: pid, status: 'PENDING' } }))).toBe(1);
     expect((await w.api('delete', `${API}/family/children/${pid}/handover`, a)).status).toBe(200);
     expect(await bell(w, b)).toContain('Asha Test cancelled Riya Test');
-    expect((await w.api('post', `${API}/family/children/${pid}/handover`, a, { phone: nextPhone() })).status).toBe(202);
+    // A has sent the two invites allowed from the birthday (R3-02); B still has theirs.
+    expect((await w.api('post', `${API}/family/children/${pid}/handover`, a, { phone: nextPhone() })).body.error.code).toBe('INVITE_LIMIT_REACHED');
+    expect((await w.api('post', `${API}/family/children/${pid}/handover`, b, { phone: nextPhone() })).status).toBe(202);
     await expect(
       sys(() => db().profileClaim.create({ data: { patientProfileId: pid, initiatedByUserId: b.userId, phoneHmac: 'x', phoneMasked: '+91 •••••0000', expiresAt: new Date(Date.now() + 86_400_000) } })),
     ).rejects.toThrow();

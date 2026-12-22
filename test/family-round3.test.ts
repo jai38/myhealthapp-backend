@@ -176,6 +176,69 @@ describe('R3-02: one objection each after the birthday', () => {
   });
 });
 
+describe('R3-02: two invites each, and a window to object', () => {
+  const two = async (w: FamilyWorld) => {
+    const a = await named(w, 'Asha Test');
+    const b = await named(w, 'Dev Test');
+    return { a, b, pid: await child([a, b]) };
+  };
+  const refused = (r: { status: number; body: any }) => [r.status, r.body.error?.code];
+
+  it('a third invite is refused, to a new number or one used before, even after closed invites are deleted', async () => {
+    const w = world();
+    const { a, pid } = await two(w);
+    const phone = nextPhone();
+    expect((await start(w, a, pid, phone)).status).toBe(202);
+    expect((await w.api('delete', `${API}/family/children/${pid}/handover`, a)).status).toBe(200);
+    expect((await start(w, a, pid, phone)).status).toBe(202);
+    expect(refused(await start(w, a, pid, nextPhone()))).toEqual([409, 'INVITE_LIMIT_REACHED']);
+    // The pending one is not replaced by the refused start.
+    expect(await sys(() => db().profileClaim.count({ where: { patientProfileId: pid, status: 'PENDING' } }))).toBe(1);
+    expect((await w.api('delete', `${API}/family/children/${pid}/handover`, a)).status).toBe(200);
+    await sys(() => db().profileClaim.deleteMany({ where: { patientProfileId: pid } }));
+    expect(refused(await start(w, a, pid, phone))).toEqual([409, 'INVITE_LIMIT_REACHED']);
+  });
+
+  it('the blocking loop ends: after its objection and two invites a guardian can hold the other out no longer', async () => {
+    const w = world();
+    const { a, b, pid } = await two(w);
+    await start(w, b, pid, nextPhone());
+    expect((await object(w, a, pid)).status).toBe(200);
+    expect((await start(w, b, pid, nextPhone())).status).toBe(202);
+    expect(refused(await object(w, a, pid))).toEqual([409, 'OBJECTION_ALREADY_USED']);
+    w.advance(14 * 24 * HOURS + 60);
+    const a2 = { ...a, ...(await w.signIn(a.phone)) };
+    const b2 = { ...b, ...(await w.signIn(b.phone)) };
+    expect(refused(await start(w, b2, pid, nextPhone()))).toEqual([409, 'INVITE_LIMIT_REACHED']);
+    const phone = nextPhone();
+    await start(w, a2, pid, phone);
+    expect((await object(w, b2, pid)).status).toBe(200);
+    const h = await start(w, a2, pid, phone);
+    expect(h.status).toBe(202);
+    const s = await signInOn(w, phone);
+    w.advance(24 * HOURS);
+    expect((await claim(w, s, h.body.data.handoverCode)).status).toBe(200);
+  });
+
+  it('an invite whose 24 hours passed can no longer be objected to', async () => {
+    const w = world();
+    const { a, b, pid } = await two(w);
+    await start(w, a, pid, nextPhone());
+    w.advance(24 * HOURS + 60);
+    const b2 = { ...b, ...(await w.signIn(b.phone)) };
+    expect((await w.api('get', `${API}/family/children/${pid}/handover`, b2)).body.data.canObject).toBe(false);
+    expect(refused(await object(w, b2, pid))).toEqual([409, 'OBJECTION_WINDOW_CLOSED']);
+    expect(await sys(() => db().profileClaim.count({ where: { patientProfileId: pid, status: 'PENDING' } }))).toBe(1);
+  });
+
+  it('invites sent before the birthday are not counted', async () => {
+    const w = world('2026-12-20T10:00:00.000Z');
+    const a = await named(w, 'Asha Test');
+    const pid = await child([a], '2009-01-08');
+    for (let i = 0; i < 3; i++) expect((await start(w, a, pid, nextPhone())).status).toBe(202);
+  });
+});
+
 describe('R3-03: finished sign-up details give way to the claimed profile', () => {
   const account = (w: FamilyWorld, s: { token: string }) => w.api('put', `${API}/auth/account`, s, { fullName: 'Riya Own', dateOfBirth: '2007-02-02', gender: 'OTHER', healthDataConsentVersion: '2026-11-health-data-v1' });
 

@@ -28,6 +28,8 @@ export const FAMILY_LIMITS = {
   maxPendingPerNumber: 3,
   /** Handovers one account may start in 24 hours. */
   maxHandoversPerDay: 5,
+  /** Claim invites one former guardian may send for one profile from the 18th birthday on, in all. */
+  maxInvitesAfter18: 2,
   /** Wrong date-of-birth tries before the handover is cancelled. */
   maxClaimTries: 3,
   /** The lead-in a handover waits before the young adult can finish the claim when the profile has a second guardian. */
