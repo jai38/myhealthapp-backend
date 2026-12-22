@@ -774,7 +774,9 @@ describe('Plan v2 T4: recovery and devices', () => {
       const rows = await db.counters();
       expect(rows.length).toBeGreaterThan(0);
       for (const r of rows) expect(r.keyHmac).toMatch(/^[0-9a-f]{64}$/);
-      expect(JSON.stringify(rows)).not.toMatch(/9876500|AAAA|recovery/i);
+      // The hash is left out of the text check: random hex can contain "aaaa" (the start of WRONG_RC).
+      const rest = rows.map(({ keyHmac: _hash, ...row }) => row);
+      expect(JSON.stringify(rest)).not.toMatch(/9876500|AAAA|recovery/i);
     });
 
     it('the recovery token is single use and lasts ten minutes', async () => {

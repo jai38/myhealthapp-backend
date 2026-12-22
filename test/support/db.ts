@@ -8,6 +8,40 @@ import { afterAll, beforeAll, beforeEach } from 'vitest';
 import { PrismaClient } from '@prisma/client';
 import { getBasePrismaClient, getPrismaClient } from '../../src/modules/persistence/database.js';
 import { runAsPatient, runAsSystem } from '../../src/modules/persistence/patient-context.js';
+import { ReadingService } from '../../src/modules/records/reading-service.js';
+import { ExportService } from '../../src/modules/account/export/service.js';
+
+/**
+ * Readings and exports run in the background of the request that started them. A reset that deletes patients while one
+ * is still writing deadlocks in Postgres (40P01), so every service that starts such work is remembered and waited for.
+ */
+const background = new Set<() => Promise<void>>();
+const idlers = new WeakSet<object>();
+function remember(service: object, idle: () => Promise<void>): void {
+  if (idlers.has(service)) return;
+  idlers.add(service);
+  background.add(idle);
+}
+const kick = ReadingService.prototype.kick;
+ReadingService.prototype.kick = function (this: ReadingService, ...args) {
+  remember(this, () => this.idle());
+  kick.apply(this, args);
+};
+const requestExport = ExportService.prototype.request;
+ExportService.prototype.request = function (this: ExportService, ...args) {
+  remember(this, () => this.whenIdle());
+  return requestExport.apply(this, args);
+};
+
+/** Waits for background work, but not for ever: a test may leave a reading that is held open on purpose. */
+async function settleBackground(): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const giveUp = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, 3_000);
+  });
+  await Promise.race([Promise.all([...background].map((idle) => idle())), giveUp]);
+  clearTimeout(timer);
+}
 
 let roots: string[] | null = null;
 let allTables: string[] = [];
@@ -19,6 +53,7 @@ let allTables: string[] = [];
  * so a new table that cascades from none of them fails here instead of leaking rows between tests.
  */
 export async function resetDb(): Promise<void> {
+  await settleBackground();
   const prisma = getBasePrismaClient();
   const bypass = prisma.$executeRaw`SELECT set_config('app.patient_id', '', true), set_config('app.rls_bypass', 'on', true)`;
   if (!roots) {
