@@ -202,7 +202,8 @@ export class AccountLifecycle {
             kind === 'RESTORE'
               ? { id: userId, accountState: 'PENDING_DELETION', purgeAfter: { gt: now } }
               : { id: userId, accountState: 'DEACTIVATED' },
-          data: { accountState: 'ACTIVE', deactivatedAt: null, deletionRequestedAt: null, purgeAfter: null, deactivationNoticeAt: null, lastActiveAt: now },
+          // T5-01: coming back stops the consent-withdrawal clock too. The person must agree again before health data is taken (T5-02).
+          data: { accountState: 'ACTIVE', deactivatedAt: null, deletionRequestedAt: null, purgeAfter: null, deactivationNoticeAt: null, healthConsentPurgeAfter: null, lastActiveAt: now },
         });
         if (returned.count !== 1) throw new Rollback('not_found');
 

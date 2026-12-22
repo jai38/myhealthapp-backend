@@ -651,6 +651,8 @@ model IntakeEntry {
   status           String
   scheduledDate    DateTime? @map("scheduled_date") @db.Date
   scheduledTime    String?   @map("scheduled_time")
+  /// T5-04: the zone scheduledDate and scheduledTime are in (the schedule version's). With them it names the dose.
+  slotTimeZone     String?   @map("slot_time_zone")
   actualAt         DateTime? @map("actual_at")
   occurredAt       DateTime  @map("occurred_at")
   /// FELT_UNWELL | DOCTOR_ADVISED | RAN_OUT | SIDE_EFFECTS | OTHER; only with skipped.
@@ -1357,7 +1359,7 @@ model Condition {
 
   patientProfile PatientProfile                 @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
   sourceRecord   HealthRecord?                  @relation(fields: [sourceRecordId], references: [id], onDelete: SetNull)
-  mergedInto     Condition?                     @relation("ConditionMerged", fields: [mergedIntoId], references: [id], onDelete: SetNull)
+  mergedInto     Condition?                     @relation("ConditionMerged", fields: [mergedIntoId], references: [id], onDelete: Cascade)
   mergedFrom     Condition[]                    @relation("ConditionMerged")
   wordings       ConditionWording[]
   recordLinks    ConditionRecordLink[]

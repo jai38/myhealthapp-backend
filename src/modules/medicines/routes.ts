@@ -114,6 +114,8 @@ const IntakeSchema = z
     status: z.enum(['taken', 'skipped', 'missed']),
     scheduledDate: DATE.optional(),
     scheduledTime: SLOT_TIME.optional(),
+    /** T5-04: the dose's own instant (the `scheduledAt` the app was shown); names the dose when two zones share a date and time. */
+    scheduledAt: when.optional(),
     actualAt: when.optional(),
     skipReason: SKIP_REASON.optional(),
     /** Phase 10 D14: the phone's own id for this action, so sending it again makes no second entry. */
@@ -123,6 +125,7 @@ const IntakeSchema = z
   .superRefine((v, ctx) => {
     const issue = (path: string, message: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message });
     if ((v.scheduledDate === undefined) !== (v.scheduledTime === undefined)) issue('scheduledTime', 'Give both the date and the time of the scheduled dose, or neither');
+    if (v.scheduledAt !== undefined && v.scheduledDate === undefined) issue('scheduledAt', 'scheduledAt goes with scheduledDate and scheduledTime');
     if (v.status !== 'taken' && v.scheduledDate === undefined) issue('scheduledDate', 'Name the scheduled dose');
     if (v.status !== 'taken' && v.actualAt !== undefined) issue('actualAt', 'A time is only for a taken dose');
     if (v.status !== 'skipped' && v.skipReason !== undefined) issue('skipReason', 'A reason is only for a skipped dose');

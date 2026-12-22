@@ -35,15 +35,16 @@ export const NOTICE_BEFORE_PURGE_HOURS = 48;
 const DAY_MS = 86_400_000;
 
 /**
- * Which accounts the purge may take at `now`: waiting for deletion and past their 30 days; or past the 30-day clock a
- * withdrawal of health-data consent started (EG-03, until consent is given again); or deactivated for the full hold with
+ * Which accounts the purge may take at `now`: waiting for deletion and past their 30 days; or still deactivated past the 30-day clock a
+ * withdrawal of health-data consent started (EG-03, until consent is given again or the person comes back); or deactivated for the full hold with
  * the notice delivered at least 48 hours ago (EG-03). Used by the claim and by the job's selection, so they agree.
  */
 export function purgeDueWhere(now: Date): Prisma.UserWhereInput {
   return {
     OR: [
       { accountState: 'PENDING_DELETION', purgeAfter: { lte: now } },
-      { accountState: { in: ['ACTIVE', 'DEACTIVATED'] }, healthConsentPurgeAfter: { lte: now } },
+      // T5-01: only an account still deactivated at purge time. One that came back is ACTIVE and is never taken by this clock.
+      { accountState: 'DEACTIVATED', healthConsentPurgeAfter: { lte: now } },
       {
         accountState: 'DEACTIVATED',
         deactivatedAt: { lte: new Date(now.getTime() - DEACTIVATION_HOLD_DAYS * DAY_MS) },

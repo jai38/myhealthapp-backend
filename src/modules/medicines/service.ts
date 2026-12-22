@@ -9,6 +9,7 @@ import {
   latestVersion,
   nextDoseAfter,
   slotKey,
+  entryForSlot,
   slotsBetween,
   type PauseSpan,
   type CourseStatus,
@@ -112,6 +113,8 @@ export interface IntakeInput {
   status: 'taken' | 'skipped' | 'missed';
   scheduledDate?: string;
   scheduledTime?: string;
+  /** T5-04: the instant of the dose, from the dose the app was shown. Names the dose when two zones share a date and a wall-clock time. */
+  scheduledAt?: Date;
   actualAt?: Date;
   skipReason?: SkipReasonCode;
   /** Phase 10 D14: the phone's id for this action. The same id sent again is the same entry. */
@@ -377,14 +380,14 @@ export class MedicineService {
         scheduledDate: { gte: isoToDate(addDays(day, -3)), lte: isoToDate(addDays(day, 3)) },
       },
     });
-    const byKey = new Map(entries.map((e) => [`${e.courseId}|${slotKey(dateToIso(e.scheduledDate!), e.scheduledTime!)}`, e]));
+    const byKey = new Map(entries.map((e) => [`${e.courseId}|${slotKey(dateToIso(e.scheduledDate!), e.scheduledTime!, e.slotTimeZone)}`, e]));
     const doses: DoseView[] = [];
     for (const c of active) {
       const versions = c.schedules.map(toFacts);
       const slots = slotsBetween(versions, from, to, pauses);
       slots.forEach((slot, i) => {
         if (doseDay(slot, timeZone) !== day) return;
-        const entry = byKey.get(`${c.id}|${slotKey(slot.date, slot.time)}`);
+        const entry = entryForSlot(byKey, c.id, slot);
         doses.push(buildDose(c, slot, slots[i + 1], entry, now, timeZone));
       });
     }
@@ -1033,9 +1036,18 @@ export class MedicineService {
 
   // ---------------------------------------------------------------- intake entries (rules 14, 15)
 
-  private slotInstant(versions: VersionFacts[], date: string, time: string, pauses: readonly PauseSpan[]): { at: Date; real: Slot | undefined; timeZone: string } {
-    const real = slotsBetween(versions, date, date, pauses).find((s) => s.date === date && s.time === time);
-    const timeZone = real ? versions.find((v) => v.id === real.versionId)!.timeZone : (latestVersion(versions)?.timeZone ?? DEFAULT_TIME_ZONE);
+  /**
+   * The scheduled dose a date and a wall-clock time name. After a schedule edit from another time zone two doses can share
+   * both (08:00 in Kolkata and 08:00 in London on one date): `pick.at` (the dose's instant) or `pick.zone` chooses between
+   * them, otherwise the first one with no entry yet, otherwise the first.
+   */
+  private slotInstant(versions: VersionFacts[], date: string, time: string, pauses: readonly PauseSpan[], pick: { at?: Date; zone?: string | null; busyZones?: ReadonlySet<string> } = {}): { at: Date; real: Slot | undefined; timeZone: string } {
+    const candidates = slotsBetween(versions, date, date, pauses).filter((s) => s.date === date && s.time === time);
+    const real =
+      (pick.at ? candidates.find((s) => s.at.getTime() === pick.at!.getTime()) : undefined) ??
+      (pick.zone ? candidates.find((s) => s.timeZone === pick.zone) : undefined) ??
+      (pick.at || pick.zone ? undefined : candidates.find((s) => !pick.busyZones?.has(s.timeZone)) ?? candidates[0]);
+    const timeZone = real ? real.timeZone : (latestVersion(versions)?.timeZone ?? DEFAULT_TIME_ZONE);
     return { at: real?.at ?? zonedToInstant(date, time, timeZone), real, timeZone };
   }
 
@@ -1059,13 +1071,16 @@ export class MedicineService {
     let scheduledDate: string | null = null;
     let scheduledTime: string | null = null;
     let slotAt: Date | null = null;
+    let slotZone: string | null = null;
     if (input.scheduledDate !== undefined && input.scheduledTime !== undefined) {
-      const { real, at, timeZone } = this.slotInstant(versions, input.scheduledDate, input.scheduledTime, pauses);
+      const busy = await this.prisma.intakeEntry.findMany({ where: { courseId, scheduledDate: isoToDate(input.scheduledDate), scheduledTime: input.scheduledTime }, select: { slotTimeZone: true } });
+      const { real, at, timeZone } = this.slotInstant(versions, input.scheduledDate, input.scheduledTime, pauses, { ...(input.scheduledAt ? { at: input.scheduledAt } : {}), busyZones: new Set(busy.flatMap((b) => (b.slotTimeZone ? [b.slotTimeZone] : []))) });
       if (!real) throw invalid('scheduledTime', 'That is not a scheduled dose of this medicine');
       if (input.scheduledDate > localDate(now, timeZone)) throw invalid('scheduledDate', 'A dose of a later day cannot be recorded yet');
       scheduledDate = input.scheduledDate;
       scheduledTime = input.scheduledTime;
       slotAt = at;
+      slotZone = timeZone;
     }
     let actualAt: Date | null = null;
     let occurredAt: Date;
@@ -1086,6 +1101,7 @@ export class MedicineService {
             status: input.status,
             scheduledDate: scheduledDate ? isoToDate(scheduledDate) : null,
             scheduledTime,
+            slotTimeZone: slotZone,
             actualAt,
             occurredAt,
             skipReason: input.status === 'skipped' ? (input.skipReason ?? null) : null,
@@ -1155,7 +1171,7 @@ export class MedicineService {
       return { entry: intakeView(entry), dose: null };
     }
     const date = old.scheduledDate ? dateToIso(old.scheduledDate) : null;
-    const slot = date && old.scheduledTime ? this.slotInstant(versions, date, old.scheduledTime, pauses) : null;
+    const slot = date && old.scheduledTime ? this.slotInstant(versions, date, old.scheduledTime, pauses, { zone: old.slotTimeZone }) : null;
     if (status !== 'taken' && !slot) throw invalid('status', 'A dose with no scheduled time can only be taken');
     if (status !== 'taken' && patch.actualAt !== undefined) throw invalid('actualAt', 'A time is only for a taken dose');
     if (status !== 'skipped' && patch.skipReason) throw invalid('skipReason', 'A reason is only for a skipped dose');
@@ -1194,21 +1210,21 @@ export class MedicineService {
         await recordMedicineAudit(tx, { userId, kind: 'COURSE_DELETED', resourceId: course.id });
       }
     });
-    const dose = old.scheduledDate && old.scheduledTime ? this.doseAt(course, course.schedules.map(toFacts), dateToIso(old.scheduledDate), old.scheduledTime, undefined, now, await this.pausesFor(pid)) : null;
+    const dose = old.scheduledDate && old.scheduledTime ? this.doseAt(course, course.schedules.map(toFacts), dateToIso(old.scheduledDate), old.scheduledTime, undefined, now, await this.pausesFor(pid), old.slotTimeZone) : null;
     return { dose };
   }
 
   /** The dose a scheduled date and time name, as it stands now. Null when it is no longer a real dose of the schedule. */
-  private doseAt(course: CourseWithVersions, versions: VersionFacts[], date: string, time: string, entry: IntakeEntry | undefined, now: Date, pauses: readonly PauseSpan[]): DoseView | null {
+  private doseAt(course: CourseWithVersions, versions: VersionFacts[], date: string, time: string, entry: IntakeEntry | undefined, now: Date, pauses: readonly PauseSpan[], zone: string | null = null): DoseView | null {
     const tz = latestVersion(versions)?.timeZone ?? DEFAULT_TIME_ZONE;
     const slots = slotsBetween(versions, addDays(date, -1), addDays(date, 2), pauses);
-    const i = slots.findIndex((s) => s.date === date && s.time === time);
+    const i = slots.findIndex((s) => s.date === date && s.time === time && (zone === null || s.timeZone === zone));
     if (i < 0) return null;
     return buildDose(course, slots[i]!, slots[i + 1], entry, now, tz);
   }
 
   private doseFor(course: CourseWithVersions, versions: VersionFacts[], entry: IntakeEntry, now: Date, pauses: readonly PauseSpan[]): DoseView | null {
-    return entry.scheduledDate && entry.scheduledTime ? this.doseAt(course, versions, dateToIso(entry.scheduledDate), entry.scheduledTime, entry, now, pauses) : null;
+    return entry.scheduledDate && entry.scheduledTime ? this.doseAt(course, versions, dateToIso(entry.scheduledDate), entry.scheduledTime, entry, now, pauses, entry.slotTimeZone) : null;
   }
 }
 

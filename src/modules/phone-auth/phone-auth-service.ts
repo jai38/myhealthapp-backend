@@ -125,6 +125,8 @@ export interface VerifiedPhoneToken {
   profileComplete: boolean;
   /** Phase 10 D1: anything but ACTIVE is answered 401 ACCOUNT_INACTIVE by the auth middleware. */
   accountState: AccountState;
+  /** T5-02: true while the latest HEALTH_DATA answer is a withdrawal. Health-data routes then answer 403 CONSENT_REQUIRED. */
+  healthConsentWithdrawn?: boolean;
 }
 
 export interface PhoneAuthOptions {
@@ -988,7 +990,11 @@ export class PhoneAuthService {
     if (decoded.typ !== 'phone') return null;
     if (!decoded.userId || !decoded.patientProfileId || !decoded.did) throw new Error('Invalid or expired session token');
 
-    const [user, device] = await Promise.all([this.opts.store.getUser(decoded.userId), this.opts.store.getDevice(decoded.did)]);
+    const [user, device, healthConsent] = await Promise.all([
+      this.opts.store.getUser(decoded.userId),
+      this.opts.store.getDevice(decoded.did),
+      this.opts.store.latestConsent(decoded.userId, 'HEALTH_DATA'),
+    ]);
     // D1: a still-valid token of a deactivated or pending-deletion account is answered ACCOUNT_INACTIVE (the change
     // itself signed every phone out, so this is checked before the device is).
     if (user && user.patientProfileId === decoded.patientProfileId && user.accountState !== 'ACTIVE' && device?.userId === user.id) {
@@ -1003,6 +1009,8 @@ export class PhoneAuthService {
       deviceId: device.id,
       profileComplete: user.profileCompletedAt !== null,
       accountState: user.accountState,
+      // T5-02: the latest health-data answer is a withdrawal (the person came back without agreeing again).
+      healthConsentWithdrawn: healthConsent?.action === 'WITHDRAWN',
     };
   }
 
