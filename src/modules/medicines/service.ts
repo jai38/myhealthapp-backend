@@ -533,8 +533,9 @@ export class MedicineService {
       endDate,
       asNeeded: false,
       timeZone,
-      // T1-18: an edit that leaves a switch out keeps it; only a new schedule starts with reminders off.
-      remindersOn: input.remindersOn ?? prev?.remindersOn ?? false,
+      // T1-18: an edit that leaves the switch out keeps it. A new timed schedule (also one that replaces when-needed)
+      // starts with reminders on; the person turns them off.
+      remindersOn: input.remindersOn ?? (prev && !prev.asNeeded ? prev.remindersOn : true),
       everyHoursReminder: input.everyHoursReminder ?? (prev?.everyHoursReminder as 'every_dose' | 'first_dose' | undefined) ?? 'every_dose',
       timeAmounts,
       intervalDays: input.intervalDays ?? null,

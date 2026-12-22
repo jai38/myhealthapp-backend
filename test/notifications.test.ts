@@ -524,13 +524,10 @@ describe('Phase 8 T1: notifications', () => {
       }
     });
 
-    it('reminders on this phone: off by default; the first phone to ask gets them; another phone stays off and names the one that rings', async () => {
+    it('reminders on this phone: the first phone to sign in has them; another phone stays off and names the one that rings', async () => {
       const one = await phoneAccount(c, A, device('Old phone', 'Pixel 6'));
       const get = async (t: string) => (await request(c.app).get(`${API}/auth/devices/current/reminders`).set(bearer(t))).body.data;
-      expect(await get(one)).toEqual({ remindersEnabled: false, lockScreenNames: false, phonesSignedIn: 1, ringsOn: null });
-      const claim = await request(c.app).put(`${API}/auth/devices/current/reminders`).set(bearer(one)).send({ useDefault: true });
-      expect(claim.body.data).toMatchObject({ remindersEnabled: true, claimed: true, phonesSignedIn: 1 });
-      expect(claim.body.data.ringsOn).toMatchObject({ name: 'Old phone', model: 'Pixel 6', current: true });
+      expect(await get(one)).toMatchObject({ remindersEnabled: true, phonesSignedIn: 1, ringsOn: { name: 'Old phone', model: 'Pixel 6', current: true } });
 
       const two = (await phoneSignIn(c, A, device('New phone', 'Pixel 7'))).accessToken as string;
       expect(await get(two)).toMatchObject({ remindersEnabled: false, phonesSignedIn: 2, ringsOn: { name: 'Old phone', current: false } });
@@ -654,7 +651,7 @@ describe('Phase 8 T1: notifications', () => {
       const spy = vi.spyOn(console, 'error').mockImplementation((...a) => void logs.push(a.map(String).join(' ')));
       const first = await phoneAccount(c, A, device('Old phone', 'Pixel 6'));
       await request(c.app).put(`${API}/auth/devices/current/push-token`).set(bearer(first)).send({ token: TOKEN1 });
-      await request(c.app).put(`${API}/auth/devices/current/reminders`).set(bearer(first)).send({ useDefault: true });
+      await request(c.app).put(`${API}/auth/devices/current/reminders`).set(bearer(first)).send({ enabled: false });
       await phoneSignIn(c, A, device('Second phone', 'Pixel 7'));
       const f = await feed(c, first);
       await post(c, first, `/notifications/${f.attention[0].id}/dismiss`);
