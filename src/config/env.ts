@@ -35,6 +35,8 @@ export const envSchema = z.object({
   /** Set when the API sits behind the CloudFront + WAF edge: requests without the matching x-origin-verify header get 404. Secret. */
   ORIGIN_VERIFY_SECRET: z.string().optional(),
   EDGE_ENABLED: z.string().default('false').transform((v) => v === 'true'),
+  /** T6-03: email sign-up and login. Unset means on everywhere except prod; prod refuses "true" at startup. */
+  EMAIL_AUTH_ENABLED: z.string().optional().transform((v) => (v === undefined || v.trim() === '' ? undefined : v.trim() === 'true')),
   /** Proxies in front of the app that append to X-Forwarded-For: 1 (API Gateway), 2 behind the edge. */
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(5).default(1),
   AI_PROVIDER_APPROVED: z.string().default('false').transform((v) => v === 'true'),
@@ -156,10 +158,14 @@ export const envSchema = z.object({
       return;
     }
   }
-}).transform((cfg) => ({
-  ...cfg,
-  DEPLOYMENT_ENV: cfg.DEPLOYMENT_ENV ?? (cfg.NODE_ENV === 'production' ? ('prod' as const) : ('local' as const)),
-}));
+}).transform((cfg) => {
+  const deploymentEnv = cfg.DEPLOYMENT_ENV ?? (cfg.NODE_ENV === 'production' ? ('prod' as const) : ('local' as const));
+  return {
+    ...cfg,
+    DEPLOYMENT_ENV: deploymentEnv,
+    EMAIL_AUTH_ENABLED: cfg.EMAIL_AUTH_ENABLED ?? deploymentEnv !== 'prod',
+  };
+});
 
 const parsed = envSchema.safeParse(process.env);
 
@@ -292,6 +298,11 @@ export function validateProductionConfig(
   // 5c. The edge lock cannot be switched on without its secret
   if (config.EDGE_ENABLED && !config.ORIGIN_VERIFY_SECRET?.trim()) {
     violations.push('ORIGIN_VERIFY_SECRET is required when EDGE_ENABLED is true.');
+  }
+
+  // 5d. T6-03: email sign-in is not a production flow. Phone and WhatsApp code only.
+  if (config.EMAIL_AUTH_ENABLED === true && (config.DEPLOYMENT_ENV ?? 'prod') === 'prod') {
+    violations.push('EMAIL_AUTH_ENABLED must not be true when DEPLOYMENT_ENV is prod. Production signs in by phone only.');
   }
 
   // 8. Queue-backed extraction needs both queue URLs, and they must be real AWS queues
@@ -443,6 +454,14 @@ export function validateProductionConfig(
     const message = `[FATAL] Production startup refused due to security configuration violations:\n${violations.map((v) => `  - ${v}`).join('\n')}`;
     throw new Error(message);
   }
+}
+
+/**
+ * T6-14: the scheduled purge is not an HTTP server, so the edge lock (EDGE_ENABLED + ORIGIN_VERIFY_SECRET) means nothing
+ * to it. It shares the API's settings, so it validates them with the edge check turned off; every other rule still applies.
+ */
+export function jobConfig(config: typeof env = env): typeof env {
+  return { ...config, EDGE_ENABLED: false };
 }
 
 // Always run: it returns at once outside production, unless AWS markers are present with another NODE_ENV (H2).

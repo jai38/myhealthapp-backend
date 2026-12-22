@@ -438,6 +438,7 @@ export const createApp = (options?: AppOptions): Express => {
       // Plan v2 Phase 10 D6: DELETE /auth/account is gone; deletion is POST /account/deletion and the purge job.
       patientProfileRepo: asSystem(patientProfileRepo),
       phoneAuth,
+      emailSignIn: env.EMAIL_AUTH_ENABLED,
     })
   );
 

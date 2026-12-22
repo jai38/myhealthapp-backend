@@ -37,6 +37,8 @@ export interface AuthRouterOptions {
   patientProfileRepo?: PatientProfileRepository;
   /** Phone sign-in (Phase 5): refresh, logout and /me also serve phone sessions. */
   phoneAuth?: PhoneAuthService;
+  /** T6-03: false answers 404 on POST /signup and /login (production). Default true. Refresh, logout and /me are unaffected. */
+  emailSignIn?: boolean;
 }
 
 function sendRateLimited(res: Response, retryAfterSeconds: number): void {
@@ -60,6 +62,12 @@ export function createAuthRouter(
   options: AuthRouterOptions = {},
 ): Router {
   const router = Router();
+
+  if (options.emailSignIn === false) {
+    router.post(['/signup', '/login'], (_req: Request, res: Response): void => {
+      res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Not found' } });
+    });
+  }
 
   // POST /auth/signup
   // The response is identical whether or not the email is already registered.
