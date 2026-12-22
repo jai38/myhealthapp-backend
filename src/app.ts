@@ -217,8 +217,12 @@ export const createApp = (options?: AppOptions): Express => {
     exposedHeaders: ['X-Profile-Id'],
   });
   // EG-11: the website's account-deletion routes carry their own CORS (the website's origins only), so the app-wide one skips them.
-  const webDeletionPath = `${env.API_PREFIX}/public/account-deletion`;
-  app.use((req, res, next) => (req.path === webDeletionPath || req.path.startsWith(`${webDeletionPath}/`) ? next() : appCors(req, res, next)));
+  // R3-10: compared in lower case, as the router matches paths in any case.
+  const webDeletionPath = `${env.API_PREFIX}/public/account-deletion`.toLowerCase();
+  app.use((req, res, next) => {
+    const path = req.path.toLowerCase();
+    return path === webDeletionPath || path.startsWith(`${webDeletionPath}/`) ? next() : appCors(req, res, next);
+  });
 
   // Phase 10 D11: maintenance and the minimum version, on the API prefix only (/healthz stays up). /app-status always answers.
   const appStatusConfig = options?.appStatus ?? appStatusFromEnv(env);
@@ -260,6 +264,7 @@ export const createApp = (options?: AppOptions): Express => {
       phoneAuth,
       childProfilesEnabled: () => options?.familyChildProfilesEnabled ?? env.FAMILY_CHILD_PROFILES_ENABLED,
       ownerPush: (pid) => familyAlerts.pushOwner(pid),
+      claimedPush: (uid, name) => familyAlerts.pushProfileClaimed(uid, name),
       inviteUrl: env.FAMILY_INVITE_URL,
       now: options?.now,
     }),

@@ -174,6 +174,7 @@ describe('a guardian and the 18th birthday', () => {
     const asked = await request(w.app).post(`${API}/auth/otp/request`).set('X-Forwarded-For', '10.91.0.1').send({ phone, installId, termsVersion: TERMS });
     const v = await request(w.app).post(`${API}/auth/otp/verify`).send({ requestId: asked.body.data.requestId, code: w.wa.lastCodeFor(phone), device: { installId, name: 'Riya phone', platform: 'android' } });
     expect(v.body.data.claimAvailable).toBe(true);
+    w.advance(24 * 3600 + 5);
     const claimed = await w.api('post', `${API}/auth/claim`, { token: v.body.data.accessToken }, { dateOfBirth: DOB, handoverCode: resent.body.data.handoverCode });
     expect(claimed.status).toBe(200);
     const riya = { token: claimed.body.data.accessToken as string };

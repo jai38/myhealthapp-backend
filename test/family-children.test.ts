@@ -300,7 +300,7 @@ describe('Phase 12 B2: turning 18', () => {
     expect(await grantRow(g2grant.id)).toMatchObject({ status: 'REVOKED', endReason: 'TURNED_18' });
     expect((await w.api('get', `${API}/today`, g1, undefined, pid)).status).toBe(404);
     expect((await w.api('get', `${API}/today`, g2, undefined, pid)).status).toBe(404);
-    expect(JSON.stringify((await w.api('get', `${API}/notifications`, g1, undefined, g1.pid)).body.data)).toContain('Riya Test took over their profile');
+    expect(JSON.stringify((await w.api('get', `${API}/notifications`, g1, undefined, g1.pid)).body.data)).toContain('Riya Test\'s profile was claimed');
     expect((await w.api('get', `${API}/family/access`, fresh)).body.data.entries).toEqual([]);
     expect((await w.api('get', `${API}/family/managed`, g1)).body.data.endedAtEighteen).toEqual([]);
   });
@@ -310,8 +310,10 @@ describe('Phase 12 B2: turning 18', () => {
     const g = await guardian(w);
     const { pid } = await adultChild(w, g);
     const existing = await w.signIn(nextPhone(), { name: 'Riya Own Test' });
+    await sys(() => db().allergy.create({ data: { patientProfileId: existing.pid, allergenAsTyped: 'Testallergen' } as any }));
     const hc1 = (await w.api('post', `${API}/family/children/${pid}/handover`, g, { phone: existing.phone })).body.data.handoverCode;
     const sign = await signInAs(w, existing.phone);
+    w.advance(24 * 3600 + 5);
     expect(sign.claimAvailable).toBe(true);
     const r = await w.api('post', `${API}/auth/claim`, { token: sign.accessToken }, { dateOfBirth: '2008-06-01', handoverCode: hc1 });
     expect(r.status).toBe(409);
@@ -327,6 +329,7 @@ describe('Phase 12 B2: turning 18', () => {
     const p2 = await adultChild(w, g, '2007-01-01');
     const hc2 = (await w.api('post', `${API}/family/children/${p2.pid}/handover`, g, { phone: holder })).body.data.handoverCode;
     const s2 = await signInAs(w, holder);
+    w.advance(24 * 3600 + 5);
     const r2 = await w.api('post', `${API}/auth/claim`, { token: s2.accessToken }, { dateOfBirth: '2007-01-01', handoverCode: hc2 });
     expect(r2.status).toBe(409);
   });

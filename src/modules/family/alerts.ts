@@ -83,6 +83,24 @@ export class FamilyAlerts {
   }
 
   /**
+   * R3-01: a former guardian hears that the profile was claimed, on their own phones. The name is on the lock screen only
+   * where that phone switched names on.
+   */
+  async pushProfileClaimed(guardianUserId: string, childName: string | null): Promise<void> {
+    if (!this.push.enabled) return;
+    const own = await this.prisma.patientProfile.findUnique({ where: { userId: guardianUserId }, select: { id: true } });
+    const tokens = await this.prisma.devicePushToken.findMany({
+      where: { userId: guardianUserId, device: { revokedAt: null, user: { accountState: 'ACTIVE' } } },
+      select: { token: true, device: { select: { lockScreenNames: true } } },
+    });
+    if (!own || tokens.length === 0) return;
+    const outcome = await this.push.send(
+      tokens.map((t) => ({ to: t.token, title: 'Ayoreni', body: t.device.lockScreenNames && childName ? `${childName}'s profile was claimed` : 'A profile you looked after was claimed', data: { type: 'family_update', patientProfileId: own.id }, channelId: 'family_alerts' })),
+    );
+    if (outcome.invalidTokens.length > 0) await this.prisma.devicePushToken.deleteMany({ where: { token: { in: outcome.invalidTokens } } });
+  }
+
+  /**
    * A manager did something the owner should hear about: changed a medicine schedule, or shared the Emergency card. The
    * owner gets a bell item with the manager's plain name (never a medicine) and a generic push; the action goes into the
    * owner's Activity as an id and an action code. Nothing is written when the actor is the owner, or the profile has no

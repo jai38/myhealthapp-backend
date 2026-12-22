@@ -191,7 +191,9 @@ const encodeRecordCursor = (r: { createdAt: Date; id: string }): string => Buffe
 export function decodeRecordCursor(cursor: string): RecordCursor | null {
   const [at = '', id = ''] = Buffer.from(cursor, 'base64url').toString().split('|');
   const date = new Date(at);
-  return !Number.isNaN(date.getTime()) && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? { at: date, id } : null;
+  // R3-09: only the exact toISOString() form with a 4-digit year (never year 0): anything else can be beyond Postgres.
+  const exact = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(at) && !at.startsWith('0000') && !Number.isNaN(date.getTime()) && date.toISOString() === at;
+  return exact && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? { at: date, id } : null;
 }
 
 export class RecordService {

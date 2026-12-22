@@ -689,6 +689,7 @@ describe('B3-9: the handover', () => {
     const { pid, grants } = await child([a, b], '2009-01-08');
     // Riya already signed up and filled in her details.
     const riya = await named(w, 'Riya Own');
+    await sys(() => db().allergy.create({ data: { patientProfileId: riya.pid, allergenAsTyped: 'Testallergen' } as any }));
     const h = await w.api('post', `${API}/family/children/${pid}/handover`, a, { phone: riya.phone });
     w.advance(25 * HOURS);
     // A wrong code from a number that merely holds the account does not end the handover.
