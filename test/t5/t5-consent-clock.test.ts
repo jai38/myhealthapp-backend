@@ -109,4 +109,20 @@ describe('T5-01/02 consent withdrawal, then Reactivate', () => {
     expect(out.purged, 'an ACTIVE account was purged by the consent-withdrawal clock').toBe(0);
     expect(await sys(() => getPrismaClient().user.findUnique({ where: { id: userId } }))).not.toBeNull();
   });
+
+  it('T5-02 after giving consent again, health data is accepted and the account is not purged', async () => {
+    const { token, userId, withdrawnAt } = await withdrawnAndBack();
+    const grant = await request(app).post(`${API}/auth/account/consents/health-data`).set(bearer(token)).send({ version: '2026-11-health-data-v1' });
+    expect(grant.status, JSON.stringify(grant.body)).toBe(200);
+    const res = await request(app).post(`${API}/courses`).set(bearer(token)).send({ kind: 'medicine', nameAsWritten: 'Testmed B 250 mg', schedule: { asNeeded: true } });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const acct = await request(app).get(`${API}/auth/account`).set(bearer(token));
+    expect(acct.body.data.healthDataConsent).toBeTruthy();
+    const out = await runPurge({
+      prisma: getPrismaClient(), purgeStorage: async () => undefined, expireExports: async () => 0, deleteObject: async () => undefined,
+      now: () => new Date(withdrawnAt.getTime() + 31 * DAY), log: () => undefined, emit: () => undefined,
+    });
+    expect(out.purged).toBe(0);
+    expect(await sys(() => getPrismaClient().user.findUnique({ where: { id: userId } }))).not.toBeNull();
+  });
 });
