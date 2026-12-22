@@ -83,9 +83,8 @@ describe('random synthetic accounts', () => {
     expect(new Set(slots).size).toBe(slots.length);
   });
 
-  it('keeps the standard seed unchanged (no random accounts, no consent rows in it)', () => {
+  it('keeps the standard seed free of random accounts', () => {
     const w = generateWorld(base);
-    expect(w.consents).toHaveLength(0);
     expect(w.users.every((u) => !String(u.email).startsWith('rand-'))).toBe(true);
   });
 });
@@ -121,6 +120,8 @@ describe('dev data tools (database)', () => {
   it('adds random accounts next to the personas, then a second run takes the next free numbers; reset-number restores one persona and frees a random number', { timeout: 120_000 }, async () => {
     await write(generateWorld(base), { reset: true });
     const personasBefore = await sys(() => prisma.user.count());
+    const termsCount = () => sys(() => prisma.consentRecord.count({ where: { kind: 'TERMS', action: 'GRANTED' } }));
+    const termsBefore = await termsCount();
 
     const taken = async () => new Set((await sys(() => prisma.user.findMany({ where: { phoneE164: { not: null } }, select: { phoneE164: true } }))).map((u) => u.phoneE164 as string));
     const first = buildRandomUsers(opts, 3, await taken());
@@ -130,7 +131,7 @@ describe('dev data tools (database)', () => {
     await write(second.world, { append: true });
     expect(await sys(() => prisma.user.count())).toBe(personasBefore + 5);
     expect(await sys(() => prisma.consentRecord.count({ where: { kind: 'AI_READING' } }))).toBe(0);
-    expect(await sys(() => prisma.consentRecord.count({ where: { kind: 'TERMS', action: 'GRANTED' } }))).toBe(5);
+    expect(await termsCount()).toBe(termsBefore + 5);
 
     // Reset a persona: the account is replaced (new row, same person), nothing else moves.
     const ramesh = TEST_PERSONA_PHONES.ramesh;
@@ -143,6 +144,7 @@ describe('dev data tools (database)', () => {
     await write(subsetWorldForPhone(generateWorld(base), ramesh)!, { append: true });
     const after = await sys(() => prisma.user.findUniqueOrThrow({ where: { phoneE164: ramesh }, include: { patientProfile: true } }));
     expect(after.patientProfile?.fullName).toBe('Ramesh Test');
+    expect(await sys(() => prisma.consentRecord.count({ where: { userId: after.id, action: 'GRANTED' } }))).toBe(2);
     expect(await sys(() => prisma.course.count({ where: { patientProfileId: after.patientProfile!.id } }))).toBe(medsBefore);
     expect(await sys(() => prisma.user.count())).toBe(personasBefore + 5);
 

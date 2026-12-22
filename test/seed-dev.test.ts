@@ -290,6 +290,14 @@ describe('dev seed family people (world)', () => {
   const riya = profileNamed('Riya Test');
   const arjun = profileNamed('Arjun Test');
 
+  it('gives Asha, the family and the account-state personas health-data and terms consent, AI reading off', () => {
+    for (const n of [1, 2, 4, 5, 6, 7]) {
+      const u = userByPhone(`+91999990000${n}`);
+      expect(world.consents.filter((c) => c.userId === u?.id).map((c) => `${c.kind}:${c.action}`).sort()).toEqual(['HEALTH_DATA:GRANTED', 'TERMS:GRANTED']);
+    }
+    expect(world.consents.some((c) => c.kind === 'AI_READING')).toBe(false);
+  });
+
   it('gives Kamala her own login on 00002 and a complete, recently active account', () => {
     const u = userByPhone(KAMALA_TEST_PHONE);
     expect(KAMALA_TEST_PHONE).toBe('+919999900002');

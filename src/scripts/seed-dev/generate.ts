@@ -18,7 +18,17 @@ export function generateWorld(opts: SeedOptions): World {
   buildBulkUsers(builder);
   // After the bulk users, so their random draws (and so their data) are unchanged.
   buildTestPersonas(builder);
+  // Last, so no earlier random draw moves. No seeded persona models a withheld or withdrawn consent.
+  grantPersonaConsents(builder);
   return builder.world;
+}
+
+/** Every account whose own profile is complete has accepted the terms and health-data notices. */
+function grantPersonaConsents(b: WorldBuilder): void {
+  const complete = new Set(b.world.profiles.filter((p) => p.profileCompletedAt).map((p) => p.userId));
+  for (const u of b.world.users) {
+    if (complete.has(u.id as string)) b.grantConsents(u.id as string, u.createdAt as Date);
+  }
 }
 
 export function worldCounts(w: World): Record<string, number> {
