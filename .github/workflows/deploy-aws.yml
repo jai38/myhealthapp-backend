@@ -6,9 +6,18 @@ on:
   workflow_dispatch:
     inputs:
       reset_schema:
-        description: "ONE-SHOT, DESTRUCTIVE: drop everything in the PROD schema (including _prisma_migrations), then migrate. Leave off."
+        description: "ONE-SHOT, DESTRUCTIVE, PRE-LAUNCH ONLY: drop the PROD schema (public, including _prisma_migrations), then migrate. Needs confirm_reset below. Refused once the repository variable PROD_LIVE is true. Leave off."
         type: boolean
         default: false
+      confirm_reset:
+        description: "Only with reset_schema: type RESET-PROD-DATA exactly. Anything else, or empty, refuses the reset."
+        type: string
+        default: ""
+      start:
+        description: "yes = after the migration, set the prod API service to 1 task and wait for it (go-live in one run). Default no: this workflow never scales prod unless asked."
+        type: choice
+        options: ["no", "yes"]
+        default: "no"
 
 permissions:
   id-token: write # OIDC token for the AWS role; no long-lived AWS keys are stored in GitHub
@@ -36,8 +45,33 @@ env:
   API_HEALTH_URL: ${{ vars.API_HEALTH_URL }}
 
 jobs:
+  # T6-01: the destructive reset is refused before anything is built or touched.
+  # PROD_LIVE is a repository variable (Settings > Secrets and variables > Actions > Variables). The owner sets it to
+  # "true" at go-live; from then on reset_schema can never run from this workflow, whatever is typed.
+  guard:
+    name: Guard the prod reset
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Refuse an unconfirmed or post-launch reset
+        env:
+          RESET: ${{ inputs.reset_schema }}
+          CONFIRM: ${{ inputs.confirm_reset }}
+          PROD_LIVE: ${{ vars.PROD_LIVE }}
+        run: |
+          set -euo pipefail
+          if [ "$RESET" != "true" ]; then echo "No reset requested."; exit 0; fi
+          if [ "$(printf '%s' "$PROD_LIVE" | tr '[:upper:]' '[:lower:]')" = "true" ]; then
+            echo "reset_schema is refused: PROD_LIVE is true, prod holds real data."; exit 1
+          fi
+          if [ "$CONFIRM" != "RESET-PROD-DATA" ]; then
+            echo "reset_schema is refused: confirm_reset must be exactly RESET-PROD-DATA."; exit 1
+          fi
+          echo "Reset confirmed (prod is not live)."
+
   test:
     name: Test & Validate
+    needs: guard
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main'
     env:
@@ -98,10 +132,25 @@ jobs:
           uri="${{ steps.ecr.outputs.registry }}/${ECR_REPOSITORY}:${GITHUB_SHA}"
           if docker manifest inspect "$uri" > /dev/null 2>&1; then
             echo "Image for ${GITHUB_SHA} already in ECR; skipping the build"
-            exit 0
+          else
+            docker build -t "$uri" .
+            docker push "$uri"
           fi
-          docker build -t "$uri" .
-          docker push "$uri"
+
+      # T6-07: prod's image keeps a second tag, prod-<sha>, so the ECR lifecycle rule for "prod-" tags (infra repo) keeps
+      # the running image pullable however many dev images are pushed. Tags are immutable, so there is no moving
+      # prod-latest; the tag is the commit. Re-running for the same commit skips it.
+      - name: Tag the image prod-<sha>
+        run: |
+          set -euo pipefail
+          tag="prod-${GITHUB_SHA}"
+          if aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids "imageTag=${tag}" > /dev/null 2>&1; then
+            echo "Tag ${tag} already present"; exit 0
+          fi
+          manifest=$(aws ecr batch-get-image --repository-name "$ECR_REPOSITORY" --image-ids "imageTag=${GITHUB_SHA}" --query 'images[0].imageManifest' --output text)
+          if [ -z "$manifest" ] || [ "$manifest" = "None" ]; then echo "No image for ${GITHUB_SHA} to tag"; exit 1; fi
+          aws ecr put-image --repository-name "$ECR_REPOSITORY" --image-tag "$tag" --image-manifest "$manifest" > /dev/null
+          echo "Tagged ${tag}"
 
   deploy:
     name: Migrate, deploy
@@ -120,6 +169,18 @@ jobs:
       - name: Log in to ECR
         id: ecr
         uses: aws-actions/amazon-ecr-login@v2
+
+      # T6-12: a stopped prod (0 tasks) would pass "stable" at once and then fail the health check with the migration
+      # already applied. Say so before touching anything.
+      - name: Refuse a stopped prod unless start=yes
+        env:
+          START: ${{ inputs.start }}
+        run: |
+          set -euo pipefail
+          count=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_API_SERVICE" --query 'services[0].desiredCount' --output text)
+          if [ "$count" = "0" ] && [ "$START" != "yes" ]; then
+            echo "Prod is stopped (desired count 0). Run again with start=yes to bring it up, or leave it stopped."; exit 1
+          fi
 
       - name: Image for this commit
         id: image
@@ -154,7 +215,7 @@ jobs:
         run: |
           set -euo pipefail
           name=$(aws ecs describe-task-definition --task-definition "${{ steps.taskdefs.outputs.migrate }}" --query 'taskDefinition.containerDefinitions[0].name' --output text)
-          overrides=$(jq -cn --arg name "$name" '{containerOverrides:[{name:$name,command:["sh","-c","echo \"DROP OWNED BY CURRENT_USER CASCADE;\" | prisma db execute --stdin --schema prisma/schema.prisma && prisma migrate deploy"]}]}')
+          overrides=$(jq -cn --arg name "$name" '{containerOverrides:[{name:$name,command:["sh","-c","node dist/scripts/reset-schema.js prod && prisma migrate deploy"]}]}')
           TASK_ARN=$(aws ecs run-task \
             --cluster "$ECS_CLUSTER" \
             --launch-type FARGATE \
@@ -194,6 +255,12 @@ jobs:
           aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_API_SERVICE"             --task-definition "${{ steps.taskdefs.outputs.api }}" > /dev/null
           # The worker's desired count belongs to the queue-depth scaling; only the image changes.
           aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_WORKER_SERVICE"             --task-definition "${{ steps.taskdefs.outputs.worker }}" > /dev/null
+
+      # Only with start=yes, and only after the migration and the new task definition are in place, so the one task
+      # that starts runs the new image. Never runs otherwise: this workflow does not scale prod unless asked.
+      - name: Start the prod API (only when start=yes)
+        if: inputs.start == 'yes'
+        run: aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_API_SERVICE" --desired-count 1 > /dev/null
 
       - name: Wait for the API to be stable
         run: aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_API_SERVICE"

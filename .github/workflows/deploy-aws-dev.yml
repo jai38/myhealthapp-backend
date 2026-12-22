@@ -104,10 +104,24 @@ jobs:
           uri="${{ steps.ecr.outputs.registry }}/${ECR_REPOSITORY}:${GITHUB_SHA}"
           if docker manifest inspect "$uri" > /dev/null 2>&1; then
             echo "Image for ${GITHUB_SHA} already in ECR; skipping the build"
-            exit 0
+          else
+            docker build -t "$uri" .
+            docker push "$uri"
           fi
-          docker build -t "$uri" .
-          docker push "$uri"
+
+      # T6-07: dev images carry a second tag, dev-<sha>, so the ECR lifecycle rules (infra repo) can age dev images
+      # separately from the prod-<sha> ones. Best effort: the deploy does not depend on it.
+      - name: Tag the image dev-<sha>
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          tag="dev-${GITHUB_SHA}"
+          if aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids "imageTag=${tag}" > /dev/null 2>&1; then
+            echo "Tag ${tag} already present"; exit 0
+          fi
+          manifest=$(aws ecr batch-get-image --repository-name "$ECR_REPOSITORY" --image-ids "imageTag=${GITHUB_SHA}" --query 'images[0].imageManifest' --output text)
+          aws ecr put-image --repository-name "$ECR_REPOSITORY" --image-tag "$tag" --image-manifest "$manifest" > /dev/null
+          echo "Tagged ${tag}"
 
   deploy:
     name: Migrate, deploy (dev)
@@ -175,14 +189,15 @@ jobs:
           chmod +x /tmp/run-task.sh
 
       # Opt-in and one-shot (reset_schema, default false). Used once to move dev onto the 0001_baseline
-      # migration. DROP OWNED removes every table, type and function the database user owns, including
-      # _prisma_migrations, then the same task runs prisma migrate deploy from scratch.
+      # migration. dist/scripts/reset-schema.js drops and recreates the schema "dev" only (T6-01; it
+      # replaced DROP OWNED, which reached every schema the login owns). It refuses unless DEPLOYMENT_ENV is dev and the
+      # connection is on schema dev. Then the same task runs prisma migrate deploy from scratch.
       - name: Reset the dev schema (only when reset_schema is ticked)
         if: inputs.reset_schema
         run: |
           set -euo pipefail
           name=$(aws ecs describe-task-definition --task-definition "${{ steps.taskdefs.outputs.migrate }}" --query 'taskDefinition.containerDefinitions[0].name' --output text)
-          overrides=$(jq -cn --arg name "$name" '{containerOverrides:[{name:$name,command:["sh","-c","echo \"DROP OWNED BY CURRENT_USER CASCADE;\" | prisma db execute --stdin --schema prisma/schema.prisma && prisma migrate deploy"]}]}')
+          overrides=$(jq -cn --arg name "$name" '{containerOverrides:[{name:$name,command:["sh","-c","node dist/scripts/reset-schema.js dev && prisma migrate deploy"]}]}')
           /tmp/run-task.sh "${{ steps.taskdefs.outputs.migrate }}" "$overrides"
 
       - name: Migrate the dev schema

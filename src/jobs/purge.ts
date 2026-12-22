@@ -1,5 +1,5 @@
 import { PrismaClient } from '@prisma/client';
-import { env, validateProductionConfig } from '../config/env.js';
+import { env, jobConfig, validateProductionConfig } from '../config/env.js';
 import { KeyedHasher } from '../modules/phone-auth/keyed-hash.js';
 import { whatsappSenderFromConfig } from '../modules/phone-auth/whatsapp-sender.js';
 import { getPrismaClient, getBasePrismaClient } from '../modules/persistence/database.js';
@@ -30,7 +30,7 @@ async function canConnect(client: PrismaClient): Promise<boolean> {
 }
 
 async function main(): Promise<number> {
-  validateProductionConfig();
+  validateProductionConfig(jobConfig());
   if (!(await canConnect(getBasePrismaClient()))) {
     console.log(emfLine(environment, { PurgeSkippedNoDatabase: 1 }));
     console.log('purge skipped: database not reachable');
