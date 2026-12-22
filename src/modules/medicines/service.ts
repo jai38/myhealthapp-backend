@@ -395,6 +395,22 @@ export class MedicineService {
     return { doses };
   }
 
+  /**
+   * T5-10: the doses of today and of the day before. A dose at 22:00 or later turns "Not confirmed" after midnight, when it
+   * is yesterday's dose and `today()` no longer lists it; the family follow-up sweep needs both days.
+   */
+  async dosesTodayAndYesterday(pid: string, timeZone: string = DEFAULT_TIME_ZONE): Promise<DoseView[]> {
+    const now = this.clock();
+    const day = localDate(now, timeZone);
+    const courses = await this.prisma.course.findMany({
+      where: { patientProfileId: pid, status: 'ACTIVE' },
+      include: { schedules: { orderBy: { version: 'asc' } } },
+    });
+    const yesterday = await this.dosesForDay(courses, now, timeZone, addDays(day, -1));
+    const today = await this.dosesForDay(courses, now, timeZone, day);
+    return [...yesterday.doses, ...today.doses];
+  }
+
   async today(pid: string, timeZone: string = DEFAULT_TIME_ZONE) {
     const now = this.clock();
     const day = localDate(now, timeZone);

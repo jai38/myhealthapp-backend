@@ -214,6 +214,16 @@ export class NotificationService {
         case 'recovery_code_used':
           if (user && user.recoveryCodeUsedAt === null) mark(n.id, 'code_renewed');
           break;
+        case 'family_not_confirmed': {
+          // T5-17: done once the person has recorded that dose (taken, skipped or missed): it is no longer "not confirmed".
+          const date = str(params.scheduledDate);
+          const time = str(params.scheduledTime);
+          if (n.courseId && date && time) {
+            const entry = await p.intakeEntry.findFirst({ where: { courseId: n.courseId, patientProfileId: pid, scheduledDate: new Date(`${date}T00:00:00.000Z`), scheduledTime: time }, select: { id: true } });
+            if (entry) mark(n.id, 'dose_recorded');
+          }
+          break;
+        }
         case 'family_request': {
           // Done once the request is no longer waiting (allowed, declined, removed or expired). A grant that can't be
           // read counts as gone.

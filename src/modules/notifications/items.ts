@@ -74,6 +74,7 @@ export type DoneReason =
   | 'downloaded'
   | 'expired'
   | 'answered'
+  | 'dose_recorded'
   | 'handed_over';
 
 const DONE_LABEL: Record<DoneReason, string> = {
@@ -89,6 +90,7 @@ const DONE_LABEL: Record<DoneReason, string> = {
   downloaded: 'Downloaded',
   expired: 'Expired',
   answered: 'Answered',
+  dose_recorded: 'Dose recorded',
   handed_over: 'Handed over',
 };
 export const doneLabel = (reason: string | null): string | null => (reason && reason in DONE_LABEL ? DONE_LABEL[reason as DoneReason] : reason ? 'Done' : null);
