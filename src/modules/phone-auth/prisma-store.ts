@@ -510,7 +510,8 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
   async latestConsent(userId: string, kind: ConsentKind): Promise<{ version: string; acceptedAt: Date; action: ConsentAction } | null> {
     return this.prisma.consentRecord.findFirst({
       where: { userId, kind },
-      orderBy: { acceptedAt: 'desc' },
+      // T5-24: two rows in the same instant: the withdrawal wins (the safe reading).
+      orderBy: [{ acceptedAt: 'desc' }, { action: 'desc' }],
       select: { version: true, acceptedAt: true, action: true },
     });
   }

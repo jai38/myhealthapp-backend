@@ -280,6 +280,7 @@ model User {
   profileInvitesSent     ProfileInvite[]
   notificationStates     NotificationUserState[]
 
+  @@index([accountState, purgeAfter], map: "users_account_state_purge_after_idx")
   @@map("users")
 }
 
@@ -527,6 +528,8 @@ model TimelineEvent {
 /// converted. status is stored as the person set it; Completed-by-end-date is worked out on read.
 model Course {
   id                     String    @id @default(uuid()) @db.Uuid
+  /// T5-18: the phone's own id for this create, so a double tap or a retry after a lost reply is one course. Null for older rows.
+  clientCourseId         String?   @map("client_course_id") @db.Uuid
   patientProfileId       String    @map("patient_profile_id") @db.Uuid
   /// medicine | supplement
   kind                   String
@@ -1069,6 +1072,7 @@ model HealthRecord {
   implantDismissals  ImplantSuggestionDismissal[]
 
   @@index([patientProfileId, deletedAt, createdAt])
+  @@index([patientProfileId, savedAt, verificationStatus], map: "health_records_patient_profile_id_saved_at_verification_status_")
   @@map("health_records")
 }
 
@@ -1239,7 +1243,7 @@ model ReconcileRequest {
   patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
   record         HealthRecord   @relation(fields: [recordId], references: [id], onDelete: Cascade)
 
-  @@unique([patientProfileId, recordId, idempotencyKey])
+  @@unique([patientProfileId, recordId, idempotencyKey], map: "reconcile_requests_patient_record_key_key")
   @@map("reconcile_requests")
 }
 
@@ -1758,7 +1762,7 @@ model ProfileBlockedNumber {
 
   patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
 
-  @@unique([patientProfileId, phoneHmac])
+  @@unique([patientProfileId, phoneHmac], map: "profile_blocked_numbers_profile_phone_key")
   @@map("profile_blocked_numbers")
 }
 

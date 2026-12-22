@@ -78,7 +78,9 @@ const extraFields = {
   systemOfMedicine: optText(50),
 };
 
-const CreateSchema = z.object({ ...detailFields, ...extraFields, schedule: ScheduleSchema }).strict();
+/** T5-18: the phone's id for this create; sending the same one again returns the course it made. */
+const clientCourseId = z.string().uuid().optional();
+const CreateSchema = z.object({ ...detailFields, ...extraFields, schedule: ScheduleSchema, clientCourseId }).strict();
 const EditDetailsSchema = z
   .object({ ...detailFields, kind: detailFields.kind.optional(), nameAsWritten: detailFields.nameAsWritten.optional() })
   .strict()
@@ -150,6 +152,7 @@ const RecordSchema = z
     systemOfMedicine: text(50),
     notes: optText(1000),
     timeZone: ZONE.optional(),
+    clientCourseId,
     when: z.discriminatedUnion('type', [
       z
         .object({
@@ -221,9 +224,9 @@ export function createMedicineRouters(service: MedicineService): { courses: Rout
   courses.post('/', handle(async (req, res) => {
     const parsed = CreateSchema.safeParse(req.body);
     if (!parsed.success) return invalid(res, parsed.error);
-    const { schedule, takenFor, suggestedBy, route, systemOfMedicine, ...details } = parsed.data;
+    const { schedule, takenFor, suggestedBy, route, systemOfMedicine, clientCourseId: clientId, ...details } = parsed.data;
     const { userId, pid } = who(req);
-    res.status(201).json({ data: await service.createCourse(userId, pid, details, schedule, undefined, { takenFor, suggestedBy, route, systemOfMedicine }) });
+    res.status(201).json({ data: await service.createCourse(userId, pid, details, schedule, undefined, stripUndefined({ takenFor, suggestedBy, route, systemOfMedicine, clientCourseId: clientId })) });
   }));
 
   courses.get('/', handle(async (req, res) => {
@@ -357,9 +360,9 @@ export function createMedicineRouters(service: MedicineService): { courses: Rout
   records.post('/', handle(async (req, res) => {
     const parsed = RecordSchema.safeParse(req.body);
     if (!parsed.success) return invalid(res, parsed.error);
-    const { when, kind, nameAsWritten, strength, form, amountPerDose, notes, takenFor, suggestedBy, route, systemOfMedicine, timeZone } = parsed.data;
+    const { when, kind, nameAsWritten, strength, form, amountPerDose, notes, takenFor, suggestedBy, route, systemOfMedicine, timeZone, clientCourseId: clientId } = parsed.data;
     const { userId, pid } = who(req);
-    const input = stripUndefined({ details: stripUndefined({ kind, nameAsWritten, strength, form, amountPerDose, notes }), takenFor, suggestedBy, route, systemOfMedicine, timeZone, when: stripUndefined(when) });
+    const input = stripUndefined({ details: stripUndefined({ kind, nameAsWritten, strength, form, amountPerDose, notes }), takenFor, suggestedBy, route, systemOfMedicine, timeZone, clientCourseId: clientId, when: stripUndefined(when) });
     res.status(201).json({ data: await service.recordMedicine(userId, pid, input as Parameters<MedicineService['recordMedicine']>[2]) });
   }));
 

@@ -689,7 +689,8 @@ export class ReconcileService {
       if (!rec) return NOT_FOUND;
     }
     const rows = await this.prisma.recordTask.findMany({
-      where: { patientProfileId: pid, status: 'planned', ...(opts.recordId ? { recordId: opts.recordId } : {}) },
+      // T5-21: a task follows a live record; one from a deleted record is not listed.
+      where: { patientProfileId: pid, status: 'planned', record: { deletedAt: null }, ...(opts.recordId ? { recordId: opts.recordId } : {}) },
       orderBy: [{ aroundDate: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }],
     });
     return { ok: true, value: rows.map(taskView) };

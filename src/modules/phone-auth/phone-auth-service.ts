@@ -1806,16 +1806,18 @@ export class PhoneAuthService {
   }
 }
 
-/** Whole years from a YYYY-MM-DD date to today (UTC); null for an invalid or future date. */
+/** Whole years from a YYYY-MM-DD date to today (the India date); null for an invalid or future date. */
 export function ageInYears(dateOfBirth: string, now: Date): number | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateOfBirth);
   if (!m) return null;
   const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
   const dob = new Date(Date.UTC(y, mo - 1, d));
   if (dob.getUTCFullYear() !== y || dob.getUTCMonth() !== mo - 1 || dob.getUTCDate() !== d) return null;
-  if (dob.getTime() > now.getTime() || y < 1900) return null;
-  let age = now.getUTCFullYear() - y;
-  const beforeBirthday = now.getUTCMonth() < mo - 1 || (now.getUTCMonth() === mo - 1 && now.getUTCDate() < d);
+  // T5-24: today is the India date (UTC+5:30), so a person born on this date is 18 from 00:00 IST, not from 05:30 IST.
+  const ist = new Date(now.getTime() + 330 * 60_000);
+  if (dob.getTime() > Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate()) || y < 1900) return null;
+  let age = ist.getUTCFullYear() - y;
+  const beforeBirthday = ist.getUTCMonth() < mo - 1 || (ist.getUTCMonth() === mo - 1 && ist.getUTCDate() < d);
   if (beforeBirthday) age -= 1;
   return age;
 }
