@@ -1,7 +1,7 @@
 import { Readable } from 'node:stream';
 import archiver from 'archiver';
 import type { ExportData, ExportFile } from './collect.js';
-import { buildSummaryPdf, courseLine, dateLabel } from './summary-pdf.js';
+import { buildSummaryPdf, courseLine, courseStatusOf, dateLabel } from './summary-pdf.js';
 import { toLocalIso, withLocalTimes } from './local-time.js';
 
 /**
@@ -53,17 +53,28 @@ export function csvFiles(d: ExportData): Record<string, string> {
   const courseName = new Map(d.courses.map((c) => [String(c.id), String(c.nameAsWritten)]));
   return {
     'medicines.csv': csv(
-      ['id', 'name_as_written', 'normalized_name', 'strength', 'form', 'amount_per_dose', 'status', 'kind', 'summary', 'created_at_utc', 'created_at_local'],
-      d.courses.map((c) => [c.id, c.nameAsWritten, c.normalizedMedicineName, c.strength, c.form, c.amountPerDose, c.status, c.kind, courseLine(c), c.createdAt, local(c.createdAt)]),
+      ['id', 'name_as_written', 'normalized_name', 'strength', 'form', 'amount_per_dose', 'status', 'kind', 'summary', 'created_at_utc', 'created_at_local', 'stored_status'],
+      // T5-07: `status` is what the app shows (a course past its end date is COMPLETED); `stored_status` is the row as stored.
+      d.courses.map((c) => {
+        const status = courseStatusOf(d, c);
+        return [c.id, c.nameAsWritten, c.normalizedMedicineName, c.strength, c.form, c.amountPerDose, status, c.kind, courseLine(c, status), c.createdAt, local(c.createdAt), c.status];
+      }),
     ),
-    // Rule 15: only entries the person recorded.
+    // Rule 15: only entries the person recorded. Rule 13: a time is given only when the person gave one (T5-16): an approximate
+    // or day-only dose has its range and precision instead, and a skipped or missed dose has no taken time.
     'doses.csv': csv(
-      ['id', 'medicine_id', 'medicine', 'status', 'scheduled_date', 'scheduled_time', 'taken_or_recorded_at_utc', 'taken_or_recorded_at_local', 'skip_reason'],
-      d.doses.map((x) => [x.id, x.courseId, courseName.get(String(x.courseId)) ?? '', x.status, day(x.scheduledDate), x.scheduledTime, x.actualAt ?? x.occurredAt, local(x.actualAt ?? x.occurredAt), x.skipReason]),
+      ['id', 'medicine_id', 'medicine', 'status', 'scheduled_date', 'scheduled_time', 'taken_or_recorded_at_utc', 'taken_or_recorded_at_local', 'skip_reason', 'precision', 'approximate', 'range_from', 'range_to', 'time_known', 'saved_at_utc', 'saved_at_local'],
+      d.doses.map((x) => {
+        const exact = x.status === 'taken' && x.actualAt !== null && x.actualAt !== undefined && (x.precision === undefined || x.precision === 'exact');
+        return [x.id, x.courseId, courseName.get(String(x.courseId)) ?? '', x.status, day(x.scheduledDate), x.scheduledTime, exact ? x.actualAt : '', exact ? local(x.actualAt) : '', x.skipReason, x.precision ?? 'exact', x.approximate === true ? 'yes' : 'no', day(x.rangeFrom), day(x.rangeTo), exact ? 'yes' : 'no', x.createdAt, local(x.createdAt)];
+      }),
     ),
     'measurements.csv': csv(
-      ['id', 'type', 'other_name', 'value', 'unit', 'pulse', 'taken_at_utc', 'taken_at_local', 'context', 'notes'],
-      live(d.measurements).map((m) => [m.id, m.type, m.otherName, m.valueText, m.unit, m.pulseText, m.takenAt, local(m.takenAt), m.context, m.notes]),
+      ['id', 'type', 'other_name', 'value', 'unit', 'pulse', 'taken_at_utc', 'taken_at_local', 'context', 'notes', 'time_known', 'taken_on'],
+      live(d.measurements).map((m) => {
+        const known = m.timeKnown !== false;
+        return [m.id, m.type, m.otherName, m.valueText, m.unit, m.pulseText, known ? m.takenAt : '', known ? local(m.takenAt) : '', m.context, m.notes, known ? 'yes' : 'no', day(m.takenAt)];
+      }),
     ),
     'allergies.csv': csv(
       ['id', 'allergen_as_typed', 'matched_name', 'category', 'reaction', 'severity', 'certainty', 'notes', 'created_at_utc', 'created_at_local'],
