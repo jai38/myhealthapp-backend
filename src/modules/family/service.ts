@@ -46,10 +46,10 @@ const isoDay = (d: Date): string => d.toISOString().slice(0, 10);
 const indiaMidnight = (day: string): Date => new Date(Date.parse(`${day}T00:00:00Z`) - 330 * 60_000);
 /** When the wait that started with a handover ends. */
 const waitEnds = (startedAt: Date): Date => new Date(startedAt.getTime() + LIM.handoverCoolingOffHours * 3_600_000);
-/** R3-02: an objection made from the 18th birthday on. A former guardian has one per profile. */
+/** R3-02: an objection made from the 18th birthday on (resource: the guardian objected to). One per former guardian per profile. */
 const OBJECTED_AT_18 = 'FAMILY_HANDOVER_OBJECTED_AT_18';
-/** R3-02: a claim invite sent from the 18th birthday on. Counted in audit rows, which outlive closed claims. */
-const STARTED_AT_18 = 'FAMILY_HANDOVER_STARTED_AT_18';
+/** R3-02: a claim invite sent by a guardian who had been objected to. Counted in audit rows, which outlive closed claims. */
+const STARTED_CONTESTED = 'FAMILY_HANDOVER_STARTED_CONTESTED';
 /** A handover can be started this many days before the 18th birthday. */
 export const HANDOVER_LEAD_DAYS = 30;
 /** The first day a handover can be started, for a child who turns 18 on `birthday18` (YYYY-MM-DD). */
@@ -1189,7 +1189,8 @@ export class FamilyService {
    * - The guardian is shown a one-time handover code, once. The young adult needs it, as well as the date of birth.
    * - With a second guardian, the claim can't finish for 24 hours, and every guardian is told at once.
    * - R3-01: a sole guardian's handover waits the same 24 hours when that wait reaches past the birthday.
-   * - R3-02: from the birthday each former guardian may send 2 invites per profile in all, to any number.
+   * - R3-02: a former guardian another one has objected to (from the birthday) may send 2 more invites, to any number.
+   *   Nobody else is capped beyond the daily limit, so a sole guardian can never strand the profile.
    */
   async startHandover(userId: string, profileId: string, input: { phone: unknown }): Promise<NumberReply & { shareText: string; handoverCode: string; expiresAt: string; claimableAfter: string | null; claimableFrom: string }> {
     await this.guardianLink(userId, profileId);
@@ -1207,15 +1208,15 @@ export class FamilyService {
       if (!(await tx.profileGrant.findFirst({ where: { patientProfileId: profileId, granteeUserId: userId, ...GUARDIAN_LINK }, select: { id: true } }))) throw notFound();
       const pending = await tx.profileClaim.findFirst({ where: { patientProfileId: profileId, status: 'PENDING', expiresAt: { gt: now } }, select: { initiatedByUserId: true } });
       if (pending && pending.initiatedByUserId !== userId) throw new FamilyError(409, 'HANDOVER_PENDING', 'A handover is already waiting for this profile', { startedByYou: false });
-      const after18 = turns18 <= indiaDate(now);
-      if (after18 && (await tx.auditEvent.count({ where: { userId, patientProfileId: profileId, action: STARTED_AT_18 } })) >= LIM.maxInvitesAfter18) {
+      const others = await tx.profileGrant.count({ where: { patientProfileId: profileId, ...GUARDIAN_LINK, granteeUserId: { not: userId } } });
+      const contested = others > 0 && (await tx.auditEvent.count({ where: { patientProfileId: profileId, action: OBJECTED_AT_18, resourceId: userId } })) > 0;
+      if (contested && (await tx.auditEvent.count({ where: { userId, patientProfileId: profileId, action: STARTED_CONTESTED } })) >= LIM.maxInvitesAfter18) {
         throw new FamilyError(409, 'INVITE_LIMIT_REACHED', 'You have sent all the handover invites allowed for this profile', { max: LIM.maxInvitesAfter18 });
       }
       // The starter starts again: the old code stops working at once.
       if (pending) await tx.profileClaim.updateMany({ where: { patientProfileId: profileId, status: 'PENDING' }, data: { status: 'CANCELLED', cancelledByUserId: userId, endReason: 'REPLACED' } });
       const started = await tx.profileClaim.count({ where: { initiatedByUserId: userId, createdAt: { gte: new Date(now.getTime() - DAY_MS) } } });
       if (started >= LIM.maxHandoversPerDay) throw new FamilyError(429, 'RATE_LIMITED', 'Too many handovers started. Try again tomorrow.', { retryAfterSeconds: 3600 });
-      const others = await tx.profileGrant.count({ where: { patientProfileId: profileId, ...GUARDIAN_LINK, granteeUserId: { not: userId } } });
       const claimableAfter = others > 0 || waitEnds(now) > indiaMidnight(turns18) ? waitEnds(now) : null;
       const expiresAt = new Date(now.getTime() + LIM.claimTtlDays * DAY_MS);
       const id = crypto.randomUUID();
@@ -1223,7 +1224,7 @@ export class FamilyService {
         data: { id, patientProfileId: profileId, initiatedByUserId: userId, phoneHmac: this.opts.phoneAuth.phoneHash(e164), phoneMasked: maskNumber(e164), expiresAt, codeHash: FamilyService.hashCode(id, code), claimableAfter },
       });
       await this.audit(tx, userId, 'FAMILY_HANDOVER_STARTED', profileId, c.id, 'PROFILE_CLAIM');
-      if (after18) await this.audit(tx, userId, STARTED_AT_18, profileId, c.id, 'PROFILE_CLAIM');
+      if (contested) await this.audit(tx, userId, STARTED_CONTESTED, profileId, c.id, 'PROFILE_CLAIM');
       const used = await tx.auditEvent.findMany({ where: { patientProfileId: profileId, action: OBJECTED_AT_18 }, select: { userId: true } });
       await this.tellGuardians(tx, { id: profileId, fullName: profile?.fullName ?? null }, c.id, 'started', userId, { coolingOff: others > 0, ...(pending ? { replaced: true } : {}) }, new Set(used.map((u) => u.userId)));
       return { id: c.id, expiresAt, claimableAfter };
@@ -1282,7 +1283,7 @@ export class FamilyService {
       const r = await tx.profileClaim.updateMany({ where: { id: c.id, status: 'PENDING' }, data: { status: 'CANCELLED', cancelledByUserId: userId, endReason: byStarter ? 'CANCELLED' : 'OBJECTED' } });
       if (r.count !== 1) throw notFound();
       await this.audit(tx, userId, byStarter ? 'FAMILY_HANDOVER_CANCELLED' : 'FAMILY_HANDOVER_OBJECTED', profileId, c.id, 'PROFILE_CLAIM');
-      if (after18) await this.audit(tx, userId, OBJECTED_AT_18, profileId, c.id, 'PROFILE_CLAIM');
+      if (after18) await this.audit(tx, userId, OBJECTED_AT_18, profileId, c.initiatedByUserId, 'USER');
       await this.tellGuardians(tx, child, c.id, byStarter ? 'withdrawn' : 'objected', userId);
     });
     return { profileId, status: 'CANCELLED' as const };

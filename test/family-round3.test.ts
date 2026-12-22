@@ -176,27 +176,48 @@ describe('R3-02: one objection each after the birthday', () => {
   });
 });
 
-describe('R3-02: two invites each, and a window to object', () => {
+describe('R3-02: two invites on a contested profile, and a window to object', () => {
   const two = async (w: FamilyWorld) => {
     const a = await named(w, 'Asha Test');
     const b = await named(w, 'Dev Test');
     return { a, b, pid: await child([a, b]) };
   };
   const refused = (r: { status: number; body: any }) => [r.status, r.body.error?.code];
+  const cancel = (w: FamilyWorld, g: Person, pid: string) => w.api('delete', `${API}/family/children/${pid}/handover`, g);
 
-  it('a third invite is refused, to a new number or one used before, even after closed invites are deleted', async () => {
+  it('a sole former guardian has no cap, so wrong numbers never strand the profile', async () => {
+    const w = world();
+    const a = await named(w, 'Asha Test');
+    const pid = await child([a]);
+    for (let i = 0; i < 4; i++) expect((await start(w, a, pid, nextPhone())).status).toBe(202);
+    // The daily limit still holds.
+    expect((await start(w, a, pid, nextPhone())).status).toBe(202);
+    expect(refused(await start(w, a, pid, nextPhone()))).toEqual([429, 'RATE_LIMITED']);
+  });
+
+  it('two guardians with no objection have no cap either', async () => {
     const w = world();
     const { a, pid } = await two(w);
+    for (let i = 0; i < 4; i++) expect((await start(w, a, pid, nextPhone())).status).toBe(202);
+  });
+
+  it('once objected to, two more invites: a third is refused, to any number, even after closed invites are deleted', async () => {
+    const w = world();
+    const { a, b, pid } = await two(w);
     const phone = nextPhone();
+    await start(w, a, pid, phone);
+    expect((await object(w, b, pid)).status).toBe(200);
     expect((await start(w, a, pid, phone)).status).toBe(202);
-    expect((await w.api('delete', `${API}/family/children/${pid}/handover`, a)).status).toBe(200);
+    expect((await cancel(w, a, pid)).status).toBe(200);
     expect((await start(w, a, pid, phone)).status).toBe(202);
     expect(refused(await start(w, a, pid, nextPhone()))).toEqual([409, 'INVITE_LIMIT_REACHED']);
     // The pending one is not replaced by the refused start.
     expect(await sys(() => db().profileClaim.count({ where: { patientProfileId: pid, status: 'PENDING' } }))).toBe(1);
-    expect((await w.api('delete', `${API}/family/children/${pid}/handover`, a)).status).toBe(200);
+    expect((await cancel(w, a, pid)).status).toBe(200);
     await sys(() => db().profileClaim.deleteMany({ where: { patientProfileId: pid } }));
     expect(refused(await start(w, a, pid, phone))).toEqual([409, 'INVITE_LIMIT_REACHED']);
+    // The one who objected is not capped.
+    for (let i = 0; i < 3; i++) expect((await start(w, b, pid, nextPhone())).status).toBe(202);
   });
 
   it('the blocking loop ends: after its objection and two invites a guardian can hold the other out no longer', async () => {
@@ -206,6 +227,7 @@ describe('R3-02: two invites each, and a window to object', () => {
     expect((await object(w, a, pid)).status).toBe(200);
     expect((await start(w, b, pid, nextPhone())).status).toBe(202);
     expect(refused(await object(w, a, pid))).toEqual([409, 'OBJECTION_ALREADY_USED']);
+    expect((await start(w, b, pid, nextPhone())).status).toBe(202);
     w.advance(14 * 24 * HOURS + 60);
     const a2 = { ...a, ...(await w.signIn(a.phone)) };
     const b2 = { ...b, ...(await w.signIn(b.phone)) };
@@ -220,7 +242,19 @@ describe('R3-02: two invites each, and a window to object', () => {
     expect((await claim(w, s, h.body.data.handoverCode)).status).toBe(200);
   });
 
-  it('an invite whose 24 hours passed can no longer be objected to', async () => {
+  it('a guardian left alone is no longer capped', async () => {
+    const w = world();
+    const { a, b, pid } = await two(w);
+    await start(w, a, pid, nextPhone());
+    await object(w, b, pid);
+    await start(w, a, pid, nextPhone());
+    await start(w, a, pid, nextPhone());
+    expect(refused(await start(w, a, pid, nextPhone()))).toEqual([409, 'INVITE_LIMIT_REACHED']);
+    await sys(() => db().profileGrant.deleteMany({ where: { patientProfileId: pid, granteeUserId: b.userId } }));
+    expect((await start(w, a, pid, nextPhone())).status).toBe(202);
+  });
+
+  it('an invite whose 24 hours passed can no longer be objected to, and its starter can still cancel it', async () => {
     const w = world();
     const { a, b, pid } = await two(w);
     await start(w, a, pid, nextPhone());
@@ -228,14 +262,8 @@ describe('R3-02: two invites each, and a window to object', () => {
     const b2 = { ...b, ...(await w.signIn(b.phone)) };
     expect((await w.api('get', `${API}/family/children/${pid}/handover`, b2)).body.data.canObject).toBe(false);
     expect(refused(await object(w, b2, pid))).toEqual([409, 'OBJECTION_WINDOW_CLOSED']);
-    expect(await sys(() => db().profileClaim.count({ where: { patientProfileId: pid, status: 'PENDING' } }))).toBe(1);
-  });
-
-  it('invites sent before the birthday are not counted', async () => {
-    const w = world('2026-12-20T10:00:00.000Z');
-    const a = await named(w, 'Asha Test');
-    const pid = await child([a], '2009-01-08');
-    for (let i = 0; i < 3; i++) expect((await start(w, a, pid, nextPhone())).status).toBe(202);
+    const a2 = { ...a, ...(await w.signIn(a.phone)) };
+    expect((await cancel(w, a2, pid)).status).toBe(200);
   });
 });
 
