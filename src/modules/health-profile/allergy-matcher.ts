@@ -1,4 +1,5 @@
 import type { PrismaClient } from '@prisma/client';
+import { foldText, hasLetter } from '../text/fold.js';
 
 /**
  * The one allergy matcher and the one reader of the allergy table outside the allergy routes (Plan v2 Phase 7 D8).
@@ -10,18 +11,68 @@ import type { PrismaClient } from '@prisma/client';
  * class or ingredient guessing. A removed entry stops matching.
  */
 
-/** Lower-case, accent-insensitive words, for the plain text match. */
+/** Lower-case, accent-insensitive words of any script, for the plain text match. */
 export function foldWords(text: string): string {
-  return text.normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  return foldText(text);
 }
 
-/** The allergen's words appear in the medicine name, or the name's words in the allergen (3 letters at least). */
+/**
+ * Spellings in common use in India and the UK that differ from the list's. Reviewed by a clinician before launch (T5-13);
+ * until then the app keeps its "it can miss other names" note beside every "no match".
+ */
+const SPELLING: Readonly<Record<string, string>> = {
+  amoxycillin: 'amoxicillin',
+  amoxicilin: 'amoxicillin',
+  penicilin: 'penicillin',
+  penicillins: 'penicillin',
+  anesthetic: 'anaesthetic',
+  anesthetics: 'anaesthetic',
+  sulphonamide: 'sulfonamide',
+};
+
+/** A word in its plain form: Latin plurals dropped ("Penicillins"), common spellings joined. Other scripts are left as they are. */
+function stem(word: string): string {
+  const spelled = SPELLING[word] ?? word;
+  if (/^[a-z]+$/.test(spelled) && spelled.length >= 5 && spelled.endsWith('s') && !spelled.endsWith('ss')) return SPELLING[spelled.slice(0, -1)] ?? spelled.slice(0, -1);
+  return spelled;
+}
+
+function words(text: string): string[] {
+  return foldText(text)
+    .split(' ')
+    .filter(Boolean)
+    .map(stem);
+}
+
+/**
+ * Allergen classes the suggestion list names, and the ingredient words that belong to them. A class entry on record matches
+ * a medicine whose name holds one of the members. Medicine names only; brands are not guessed. For clinician review.
+ */
+const CLASSES: ReadonlyArray<{ keys: readonly string[]; member: RegExp }> = [
+  { keys: ['sulfa drug', 'sulfa', 'sulpha drug', 'sulpha', 'sulfonamide', 'sulfa antibiotic'], member: /^(sulfa|sulpha|sulfon|co ?trimoxazole|cotrimoxazole|trimethoprim)/ },
+  { keys: ['cephalosporin'], member: /^(cef|ceph|cefa)/ },
+  { keys: ['penicillin', 'penicillin antibiotic'], member: /(cillin|^penicil)/ },
+  { keys: ['local anaesthetic', 'local anaesthesia'], member: /^(lidocaine|lignocaine|xylocaine|bupivacaine|ropivacaine|articaine|prilocaine|mepivacaine|procaine|benzocaine|chloroprocaine)$/ },
+  { keys: ['iodine contrast', 'iodinated contrast', 'contrast dye'], member: /^(iohexol|iopamidol|iodixanol|ioversol|iopromide|iomeprol|ioxilan|ioxaglate|diatrizoate|iothalamate|omnipaque|visipaque|iopamiro)$/ },
+];
+
+function inPhrase(hay: string[], needle: string[]): boolean {
+  if (needle.length === 0 || needle.length > hay.length) return false;
+  for (let i = 0; i + needle.length <= hay.length; i++) if (needle.every((w, j) => hay[i + j] === w)) return true;
+  return false;
+}
+
+/** The allergen's words appear in the medicine name, or the name's words in the allergen (3 characters at least, and a letter among them). */
 export function nameMatchesAllergen(medicineName: string, allergen: string): boolean {
-  const name = ` ${foldWords(medicineName)} `;
-  if (name.trim() === '') return false;
-  const w = foldWords(allergen);
-  if (w.length < 3) return false;
-  return name.includes(` ${w} `) || ` ${w} `.includes(name);
+  const name = words(medicineName);
+  const want = words(allergen);
+  const nameText = name.join(' ');
+  const wantText = want.join(' ');
+  // T5-05: a number is never a name. "500" alone, or an allergen that is only a strength, matches nothing.
+  if (!hasLetter(nameText) || !hasLetter(wantText)) return false;
+  if (wantText.length < 3) return false;
+  if (inPhrase(name, want) || (nameText.length >= 3 && inPhrase(want, name))) return true;
+  return CLASSES.some((c) => c.keys.includes(wantText) && name.some((w) => c.member.test(w)));
 }
 
 export type AllergyKind = 'ALLERGY' | 'SIDE_EFFECT' | 'NOT_SURE';

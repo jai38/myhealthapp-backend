@@ -8,7 +8,7 @@ import {
   type HeightUnit,
   type WeightUnit,
 } from './units.js';
-import { foldWords, mostSevere } from './allergy-matcher.js';
+import { foldWords, mostSevere, nameMatchesAllergen } from './allergy-matcher.js';
 import { checkIfMatch, type IfMatch } from '../../middleware/if-match.js';
 import type { WeightPort } from '../measurements/weights.js';
 import type {
@@ -208,11 +208,7 @@ export class HealthProfileService {
     const row = await this.store.getAllergy(patientProfileId, id);
     if (!row) return NOT_FOUND_ALLERGY;
     const [history, courses] = await Promise.all([this.store.allergyHistory(patientProfileId, id), medicineNames(patientProfileId)]);
-    const mine = [foldWords(row.allergenAsTyped), ...(row.matchedName ? [foldWords(row.matchedName)] : [])].filter((w) => w.length >= 3);
-    const medicines = courses.filter((c) => {
-      const n = ` ${foldWords(c.nameAsWritten)} `;
-      return mine.some((w) => n.includes(` ${w} `) || ` ${w} `.includes(n));
-    });
+    const medicines = courses.filter((c) => nameMatchesAllergen(c.nameAsWritten, row.allergenAsTyped) || (row.matchedName !== null && nameMatchesAllergen(c.nameAsWritten, row.matchedName)));
     return { ok: true, value: { ...allergyView(row), history: history.map((h) => ({ action: h.action, at: h.at.toISOString() })), medicines } };
   }
 

@@ -279,6 +279,7 @@ export class ReconcileService {
       const date = o.record.documentDate ? dateToIso(o.record.documentDate) : null;
       if (!name || !date) continue;
       const key = matchKey(name);
+      if (!key) continue;
       const seen = newer.get(key);
       if (!seen || date > seen.documentDate) newer.set(key, { recordId: o.recordId, documentDate: date });
     }

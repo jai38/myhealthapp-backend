@@ -8,6 +8,8 @@
  * or converted (rules 12, 13), and a comparison that cannot be made says "unknown", never "same".
  */
 
+import { foldText, hasLetter } from '../text/fold.js';
+
 export type Decision =
   | 'link'
   | 'keep_existing'
@@ -84,7 +86,7 @@ export const isSafety = (code: LabelCode): boolean => SAFETY.has(code);
 
 /** Case, accents, spacing and punctuation folded away (D1). "Testmed-A  500" and "testmed a 500" are the same name. */
 export function foldName(text: string): string {
-  return text.normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  return foldText(text);
 }
 
 const compact = (text: string): string => foldName(text).replace(/ /g, '');
@@ -103,7 +105,9 @@ export function releaseOf(...texts: Array<string | null | undefined>): 'extended
 
 /** The name used to match: folded, with release words set aside so they are compared on their own (never "linked by name"). */
 export function matchKey(name: string): string {
-  return foldName(name).replace(RELEASE_WORDS, ' ').replace(/\s+/g, ' ').trim();
+  const key = foldName(name).replace(RELEASE_WORDS, ' ').replace(/\s+/g, ' ').trim();
+  // T5-14: a key with no letter (only a strength) is no key, so two different medicines never share "500".
+  return hasLetter(key) ? key : '';
 }
 
 // ------------------------------------------------------------------------------------------------ reading a line
