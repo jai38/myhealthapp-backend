@@ -51,7 +51,8 @@ function words(text: string): string[] {
 const CLASSES: ReadonlyArray<{ keys: readonly string[]; member: RegExp }> = [
   { keys: ['sulfa drug', 'sulfa', 'sulpha drug', 'sulpha', 'sulfonamide', 'sulfa antibiotic'], member: /^(sulfa|sulpha|sulfon|co ?trimoxazole|cotrimoxazole|trimethoprim)/ },
   { keys: ['cephalosporin'], member: /^(cef|ceph|cefa)/ },
-  { keys: ['penicillin', 'penicillin antibiotic'], member: /(cillin|^penicil)/ },
+  // R2-09: a penicillinase is the enzyme that breaks penicillin down, not a penicillin, so a word holding it is no member.
+  { keys: ['penicillin', 'penicillin antibiotic'], member: /^(?!.*cillinase)(?:.*cillin|penicil)/ },
   { keys: ['local anaesthetic', 'local anaesthesia'], member: /^(lidocaine|lignocaine|xylocaine|bupivacaine|ropivacaine|articaine|prilocaine|mepivacaine|procaine|benzocaine|chloroprocaine)$/ },
   { keys: ['iodine contrast', 'iodinated contrast', 'contrast dye'], member: /^(iohexol|iopamidol|iodixanol|ioversol|iopromide|iomeprol|ioxilan|ioxaglate|diatrizoate|iothalamate|omnipaque|visipaque|iopamiro)$/ },
 ];

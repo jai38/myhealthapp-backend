@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { fieldErrors } from '../../middleware/validation.js';
 import { requireUuidParams } from '../../middleware/ids.js';
 import { readIfMatch } from '../../middleware/if-match.js';
-import { MAX_TITLE_LENGTH, type RecordService } from './records.js';
+import { MAX_TITLE_LENGTH, MAX_PAGE_SIZE, decodeRecordCursor, type RecordService } from './records.js';
 import type { ReviewService, Out } from './review-service.js';
 import { DOCUMENT_TYPES } from '../ai-extraction/document-types.js';
 
@@ -25,7 +25,13 @@ function fail(res: Response, r: { status: number; code: string; message: string;
 }
 
 const RenderQuerySchema = z.object({ page: z.coerce.number().int().min(1).max(1000) }).strict();
-const PendingQuerySchema = z.object({ pending: z.enum(['true', 'false']).optional() }).strict();
+const ListQuerySchema = z
+  .object({
+    pending: z.enum(['true', 'false']).optional(),
+    limit: z.coerce.number().int().min(1).max(MAX_PAGE_SIZE).optional(),
+    cursor: z.string().min(1).max(200).optional(),
+  })
+  .strict();
 const ConfirmTypeSchema = z.object({ type: z.enum(DOCUMENT_TYPES), removeRestriction: z.boolean().optional() }).strict();
 const RereadSchema = z.object({ discardChecked: z.boolean().optional() }).strict();
 const SplitSchema = z
@@ -81,9 +87,14 @@ export function createRecordRouter(service: RecordService, review: ReviewService
 
   router.get('/', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const q = PendingQuerySchema.safeParse(req.query);
+      const q = ListQuerySchema.safeParse(req.query);
       if (!q.success) return invalid(res, q.error);
-      res.status(200).json({ data: await service.list(who(req).pid, { pending: q.data.pending === 'true' }) });
+      const after = q.data.cursor === undefined ? undefined : decodeRecordCursor(q.data.cursor);
+      if (after === null) return fail(res, { status: 400, code: 'VALIDATION_ERROR', message: 'Invalid request', fields: [{ path: 'cursor', message: 'Not a valid cursor' }] });
+      const paged = q.data.limit !== undefined || after !== undefined;
+      const { records, nextCursor } = await service.list(who(req).pid, { pending: q.data.pending === 'true', limit: q.data.limit, after });
+      // Without limit or cursor the body is what it was before paging existed.
+      res.status(200).json(paged ? { data: records, nextCursor } : { data: records });
     } catch (err) {
       next(err);
     }

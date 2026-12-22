@@ -59,6 +59,7 @@ async function main(): Promise<number> {
         await exportStore.deleteAll(pid);
       },
       expireExports: () => exportService.expireAllDue(),
+      auditRetentionDays: env.AUDIT_RETENTION_DAYS,
     }),
   );
   return 0;

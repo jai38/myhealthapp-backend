@@ -60,12 +60,17 @@ export interface ExportRecord {
   deletedAt: string | null;
   verificationStatus: string;
   restricted: boolean;
+  /** The "finish checking" reminder, when one was set. */
+  checkReminderAt: string | null;
+  /** The record this one is an updated copy of, and the record it was split from (ids in this file). */
+  previousVersionId: string | null;
+  splitFromRecordId: string | null;
   checked: ExportItem[];
   notChecked?: { label: string; items: ExportItem[] };
   /** Paths of the original files of this record. A record made by a split names the file it was cut from (see `pages`). */
   files: string[];
   /** G3: each page, with the page range of the file when the record was cut from a larger PDF. */
-  pages: Array<{ position: number; file: string | null; splitCopy: boolean; pdfPageFrom: number | null; pdfPageTo: number | null }>;
+  pages: Array<{ position: number; file: string | null; originalFileName?: string; splitCopy: boolean; pdfPageFrom: number | null; pdfPageTo: number | null }>;
   /** G6: the AI reading this record's items came from. Null when the record was never read. */
   reading: { provider: string | null; status: string; readAt: string | null; requestedType: string | null; suggestedType: string | null; extractedType: string | null } | null;
   /** Earlier readings made out of date by a change of type. */
@@ -97,6 +102,11 @@ export interface ExportData {
   conditionLinks: unknown[];
   conditionHistory: unknown[];
   conditionMerges: unknown[];
+  /** The words your documents used for a condition, and the suggestions from documents you dismissed. */
+  conditionWordings: unknown[];
+  dismissedSuggestions: unknown[];
+  /** Entries of the first version of the timeline, still stored. */
+  timelineEvents: unknown[];
   notifications: unknown[];
   /** Who can manage this profile: names, roles, levels, dates and the dated consent events. No health data. */
   access: {
@@ -108,6 +118,8 @@ export interface ExportData {
     invitesSent: Array<Record<string, unknown>>;
     /** Numbers this profile blocked, masked. */
     blockedNumbers: Array<Record<string, unknown>>;
+    /** Handovers of this profile to the person it is about, numbers masked. */
+    handovers: Array<Record<string, unknown>>;
   };
   accountPauses: unknown[];
   files: ExportFile[];
@@ -196,7 +208,13 @@ export async function collectExport(prisma: PrismaClient, input: { userId: strin
     const managedGrants = ownerUserId ? await prisma.profileGrant.findMany({ where: { granteeUserId: ownerUserId }, orderBy: { createdAt: 'asc' }, include: { patientProfile: { select: { fullName: true, kind: true } } } }) : [];
     const invites = ownerUserId ? await prisma.profileInvite.findMany({ where: { inviterUserId: ownerUserId }, orderBy: { createdAt: 'asc' } }) : [];
     const blocked = await prisma.profileBlockedNumber.findMany({ where: { patientProfileId: pid }, orderBy: { createdAt: 'asc' }, select: { phoneMasked: true, createdAt: true } });
+    const claims = await prisma.profileClaim.findMany({
+      where: { patientProfileId: pid },
+      orderBy: { createdAt: 'asc' },
+      select: { phoneMasked: true, status: true, endReason: true, createdAt: true, expiresAt: true, claimedAt: true },
+    });
     return {
+      handovers: claims.map((h) => ({ number: h.phoneMasked, status: h.status, endReason: h.endReason, startedAt: iso(h.createdAt), expiresAt: iso(h.expiresAt), claimedAt: iso(h.claimedAt) })),
       managers: grants.map((g) => ({
         grantId: g.id,
         name: names.get(g.granteeUserId) ?? null,
@@ -301,7 +319,7 @@ export async function collectExport(prisma: PrismaClient, input: { userId: strin
           placed.set(p.documentId, path);
         }
         if (!names.includes(path)) names.push(path);
-        pageViews.push({ position: p.position, file: path, splitCopy: p.isSplitCopy, pdfPageFrom: p.pdfPageFrom, pdfPageTo: p.pdfPageTo });
+        pageViews.push({ position: p.position, file: path, originalFileName: p.document.originalFilename, splitCopy: p.isSplitCopy, pdfPageFrom: p.pdfPageFrom, pdfPageTo: p.pdfPageTo });
       }
       const readingId = currentReading.get(r.id);
       const recItems = readingId ? items.filter((it) => it.readingId === readingId) : [];
@@ -320,6 +338,9 @@ export async function collectExport(prisma: PrismaClient, input: { userId: strin
         deletedAt: iso(r.deletedAt),
         verificationStatus: r.verificationStatus,
         restricted: r.isRestricted,
+        checkReminderAt: iso(r.checkReminderAt),
+        previousVersionId: keepRecord(r.previousVersionId) ? r.previousVersionId : null,
+        splitFromRecordId: keepRecord(r.splitFromRecordId) ? r.splitFromRecordId : null,
         checked,
         ...(unchecked.length ? { notChecked: { label: 'Read from your document. Not checked by you', items: unchecked } } : {}),
         files: names,
@@ -357,6 +378,11 @@ export async function collectExport(prisma: PrismaClient, input: { userId: strin
       prisma.reconcileDecision.findMany({ where, orderBy: { decidedAt: 'asc' } }),
     ]);
     // A prescription read from a genetic record's document stays out with it (keepDoc).
+    const [wordings, dismissals, timelineEvents] = await Promise.all([
+      prisma.conditionWording.findMany({ where, orderBy: { createdAt: 'asc' } }),
+      prisma.conditionSuggestionDismissal.findMany({ where, orderBy: { createdAt: 'asc' } }),
+      prisma.timelineEvent.findMany({ where, orderBy: { createdAt: 'asc' } }),
+    ]);
 
     // G10: who data went to. AWS always; the AI provider with the dates of each reading; the phone-number checker (Meta) and
     // the phone notification service are named as services, because their per-message dates are not kept.
@@ -415,6 +441,9 @@ export async function collectExport(prisma: PrismaClient, input: { userId: strin
       conditionLinks: [...fromKept(recLinks, 'recordId'), ...courseLinks.map(strip)],
       conditionHistory: fromKept(conditionHistory, 'recordId'),
       conditionMerges: conditionMerges.map(strip),
+      conditionWordings: fromKept(wordings, 'recordId'),
+      dismissedSuggestions: fromKept(dismissals, 'recordId'),
+      timelineEvents: timelineEvents.filter((e) => keepDoc(e.sourceDocumentId)).map(strip),
       notifications: notifications.filter((n) => keepRecord(n.recordId)),
       access,
       accountPauses: pauses,

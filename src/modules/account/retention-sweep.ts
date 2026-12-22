@@ -223,3 +223,36 @@ async function sweepOrphansAsSystem(deps: SweepDeps): Promise<OrphanSweepResult>
   }
   return result;
 }
+
+/** EG-09: how long audit rows are kept after the account (or dependent profile) they are about is purged. */
+export const AUDIT_RETENTION_DAYS = 365;
+/** The rows that say when a subject was purged: the retention clock starts at their time. */
+const PURGE_MARKERS = ['DEPENDENT_PURGED', 'ACCOUNT_PURGED'];
+
+/**
+ * EG-09: deletes the audit rows of a purged subject once `retentionDays` have passed since the purge, the purge's own row
+ * included. Every action code is treated the same: security events (RECOVERY_CODE_*, ACCOUNT_DELETION_*) are neither
+ * dropped earlier nor kept longer. Rows of an account that still exists are never touched by age.
+ *
+ * A subject's rows are those it acted in (`user_id`) and those about its profile (`patient_profile_id`, which covers what
+ * a manager did on it). Returns the number of rows deleted.
+ */
+export async function sweepAudit(prisma: PrismaClient, now: Date, retentionDays: number = AUDIT_RETENTION_DAYS): Promise<number> {
+  const cutoff = new Date(now.getTime() - retentionDays * DAY_MS);
+  return runAsSystem(async () => {
+    const markers = await prisma.auditEvent.findMany({
+      where: { action: { in: PURGE_MARKERS }, createdAt: { lt: cutoff } },
+      select: { action: true, userId: true, resourceId: true, patientProfileId: true },
+    });
+    let deleted = 0;
+    // Dependents first: their marker carries the guardian's user id, so the guardian's own step would remove it.
+    for (const m of [...markers].sort((a, b) => PURGE_MARKERS.indexOf(a.action) - PURGE_MARKERS.indexOf(b.action))) {
+      const where =
+        m.action === 'DEPENDENT_PURGED'
+          ? m.resourceId ? { patientProfileId: m.resourceId } : null
+          : { OR: [{ userId: m.userId }, ...(m.patientProfileId ? [{ patientProfileId: m.patientProfileId }] : [])] };
+      if (where) deleted += (await prisma.auditEvent.deleteMany({ where })).count;
+    }
+    return deleted;
+  });
+}

@@ -108,7 +108,8 @@ export async function purgeAccount(deps: PurgeDeps, userId: string): Promise<Pur
     if (patientProfileId) await deps.purgeStorage(patientProfileId);
 
     await runTransaction(deps.prisma, async (tx) => {
-      await tx.auditEvent.create({ data: { userId, action: 'ACCOUNT_PURGED', resourceType: 'USER', resourceId: userId } });
+      // The profile id lets the audit retention (EG-09) also remove, later, what managers did on this profile.
+      await tx.auditEvent.create({ data: { userId, action: 'ACCOUNT_PURGED', resourceType: 'USER', resourceId: userId, ...(patientProfileId ? { patientProfileId } : {}) } });
       for (const childId of dependents) {
         await tx.auditEvent.create({ data: { userId, action: 'DEPENDENT_PURGED', resourceType: 'PATIENT_PROFILE', resourceId: childId, patientProfileId: childId } });
         await tx.patientProfile.deleteMany({ where: { id: childId, kind: 'DEPENDENT', userId: null } });

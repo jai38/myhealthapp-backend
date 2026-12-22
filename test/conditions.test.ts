@@ -584,7 +584,7 @@ describe('GET /records/summary (first cut, D1, D20)', () => {
     const r = await get(w.A, '/records/summary');
     expect(r.status).toBe(200);
     const d = r.body.data;
-    expect(d.documents).toEqual({ count: 6 });
+    expect(d.documents).toEqual({ count: 6, unsaved: 1 });
     expect(d.conditions).toEqual({ current: 2, notSure: 1, past: 1, toReview: 1 });
     expect(d.recent.map((x: any) => x.title)).toEqual(['Restricted record', 'Newest', 'Third']);
     expect(d.recent[0]).toMatchObject({ isRestricted: true, documentDate: null });
@@ -593,7 +593,7 @@ describe('GET /records/summary (first cut, D1, D20)', () => {
     const text = JSON.stringify(d);
     for (const s of ['Cur2', 'HTN', 'Removed one', 'secret']) expect(text).not.toContain(s);
     expect((await get(w.A, '/records/summary?x=1')).status).toBe(400);
-    expect((await get(w.B, '/records/summary')).body.data).toEqual({ documents: { count: 0 }, conditions: { current: 0, notSure: 0, past: 0, toReview: 0 }, measurements: { readings: 0, labResults: 0, latest: null }, timeline: { count: 0, latest: null }, recent: [] });
+    expect((await get(w.B, '/records/summary')).body.data).toEqual({ documents: { count: 0, unsaved: 0 }, conditions: { current: 0, notSure: 0, past: 0, toReview: 0 }, measurements: { readings: 0, labResults: 0, latest: null }, timeline: { count: 0, latest: null }, recent: [] });
   });
 });
 
