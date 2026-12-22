@@ -140,6 +140,26 @@ export class AccountLifecycle {
     });
   }
 
+  /**
+   * T2-03: a deletion asked for on the web page (the number was proved by a code) for a DEACTIVATED account. It goes to
+   * PENDING_DELETION with its 30 days, like Delete Instead but with no proof token. The pause already open carries on.
+   */
+  async requestDeletionOfDeactivated(userId: string): Promise<DeletionResult> {
+    const now = this.now();
+    const purgeAfter = new Date(now.getTime() + DELETION_WINDOW_DAYS * DAY_MS);
+    try {
+      await runTransaction(this.prisma, async (tx) => {
+        const changed = await tx.user.updateMany({ where: { id: userId, accountState: 'DEACTIVATED' }, data: { accountState: 'PENDING_DELETION', deletionRequestedAt: now, purgeAfter, healthConsentPurgeAfter: null } });
+        if (changed.count !== 1) throw new Rollback('not_active');
+        await this.audit(tx, userId, 'ACCOUNT_DELETION_REQUESTED');
+      });
+      return { ok: true, purgeAfter };
+    } catch (err) {
+      if (err instanceof Rollback) return { ok: false, error: 'NOT_ACTIVE' };
+      throw err;
+    }
+  }
+
   /** D4 "Delete Instead", from the Reactivate prompt: the deactivated account goes to PENDING_DELETION. No session. */
   async deleteInstead(userId: string, proofId: string): Promise<{ status: 'ok'; purgeAfter: Date } | { status: 'expired' } | { status: 'not_found' }> {
     const now = this.now();
@@ -202,7 +222,8 @@ export class AccountLifecycle {
             kind === 'RESTORE'
               ? { id: userId, accountState: 'PENDING_DELETION', purgeAfter: { gt: now } }
               : { id: userId, accountState: 'DEACTIVATED' },
-          data: { accountState: 'ACTIVE', deactivatedAt: null, deletionRequestedAt: null, purgeAfter: null, deactivationNoticeAt: null, lastActiveAt: now },
+          // T5-01: coming back stops the consent-withdrawal clock too. The person must agree again before health data is taken (T5-02).
+          data: { accountState: 'ACTIVE', deactivatedAt: null, deletionRequestedAt: null, purgeAfter: null, deactivationNoticeAt: null, healthConsentPurgeAfter: null, lastActiveAt: now },
         });
         if (returned.count !== 1) throw new Rollback('not_found');
 

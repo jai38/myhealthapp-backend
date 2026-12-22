@@ -15,6 +15,11 @@ export const PHONE_AUTH_LIMITS = {
   /** Codes per number in any 24 hours, however many installs and IPs ask (review of PR #12). */
   maxCodesPerNumberPerDay: 10,
   /**
+   * T2-05: the daily cap above counts the asker's own codes and the codes that were used (a real sign-in). Codes a stranger asked for
+   * from other installs and IPs do not use up the owner's 10. This ceiling counts every code, whoever asked, to cap WhatsApp spend.
+   */
+  maxCodesPerNumberPerDayAbsolute: 30,
+  /**
    * M1: two locked codes in 24 hours lock the number for 24 hours after the latest one, FOR THE ASKER (same install or
    * same IP as the locked codes). A stranger who locks codes can therefore only lock themselves out of that number.
    */

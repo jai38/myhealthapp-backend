@@ -72,7 +72,8 @@ export async function eligibleLabResults(db: Db, pid: string): Promise<Array<Lab
       groupKey: 'results',
       state: { in: CHECKED_STATES },
       reading: { supersededAt: null },
-      record: { patientProfileId: pid, deletedAt: null, savedAt: { not: null }, isRestricted: false, documentType: 'laboratory_report' },
+      record: { patientProfileId: pid, deletedAt: null, savedAt: { not: null }, isRestricted: false, documentType: 'laboratory_report', nextVersions: { none: { deletedAt: null, savedAt: { not: null } } } },
+      // T5-20: a record the person replaced with an "updated copy" no longer counts; the newer copy's results do.
     },
     select: {
       id: true,

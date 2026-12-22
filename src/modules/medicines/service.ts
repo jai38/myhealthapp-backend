@@ -9,6 +9,7 @@ import {
   latestVersion,
   nextDoseAfter,
   slotKey,
+  entryForSlot,
   slotsBetween,
   type PauseSpan,
   type CourseStatus,
@@ -64,6 +65,8 @@ export interface CourseExtras {
   suggestedBy?: 'MYSELF' | 'DOCTOR' | 'PHARMACIST' | 'FAMILY_FRIEND' | null;
   route?: string | null;
   systemOfMedicine?: string | null;
+  /** T5-18: the phone's id for this create (a double tap or a retry is one course). */
+  clientCourseId?: string;
 }
 
 /** Either as-needed, or explicit times. There is no default time and no default length (B1, D5). */
@@ -100,6 +103,8 @@ export interface RecordInput {
   route?: string | null;
   systemOfMedicine?: string | null;
   timeZone?: string;
+  /** T5-18: the phone's id for this create (a double tap or a retry is one record). */
+  clientCourseId?: string;
   when: RecordWhen;
 }
 
@@ -112,6 +117,8 @@ export interface IntakeInput {
   status: 'taken' | 'skipped' | 'missed';
   scheduledDate?: string;
   scheduledTime?: string;
+  /** T5-04: the instant of the dose, from the dose the app was shown. Names the dose when two zones share a date and a wall-clock time. */
+  scheduledAt?: Date;
   actualAt?: Date;
   skipReason?: SkipReasonCode;
   /** Phase 10 D14: the phone's id for this action. The same id sent again is the same entry. */
@@ -377,19 +384,35 @@ export class MedicineService {
         scheduledDate: { gte: isoToDate(addDays(day, -3)), lte: isoToDate(addDays(day, 3)) },
       },
     });
-    const byKey = new Map(entries.map((e) => [`${e.courseId}|${slotKey(dateToIso(e.scheduledDate!), e.scheduledTime!)}`, e]));
+    const byKey = new Map(entries.map((e) => [`${e.courseId}|${slotKey(dateToIso(e.scheduledDate!), e.scheduledTime!, e.slotTimeZone)}`, e]));
     const doses: DoseView[] = [];
     for (const c of active) {
       const versions = c.schedules.map(toFacts);
       const slots = slotsBetween(versions, from, to, pauses);
       slots.forEach((slot, i) => {
         if (doseDay(slot, timeZone) !== day) return;
-        const entry = byKey.get(`${c.id}|${slotKey(slot.date, slot.time)}`);
+        const entry = entryForSlot(byKey, c.id, slot);
         doses.push(buildDose(c, slot, slots[i + 1], entry, now, timeZone));
       });
     }
     doses.sort((a, b) => Date.parse(a.scheduledAt) - Date.parse(b.scheduledAt) || a.nameAsWritten.localeCompare(b.nameAsWritten));
     return { doses };
+  }
+
+  /**
+   * T5-10: the doses of today and of the day before. A dose at 22:00 or later turns "Not confirmed" after midnight, when it
+   * is yesterday's dose and `today()` no longer lists it; the family follow-up sweep needs both days.
+   */
+  async dosesTodayAndYesterday(pid: string, timeZone: string = DEFAULT_TIME_ZONE): Promise<DoseView[]> {
+    const now = this.clock();
+    const day = localDate(now, timeZone);
+    const courses = await this.prisma.course.findMany({
+      where: { patientProfileId: pid, status: 'ACTIVE' },
+      include: { schedules: { orderBy: { version: 'asc' } } },
+    });
+    const yesterday = await this.dosesForDay(courses, now, timeZone, addDays(day, -1));
+    const today = await this.dosesForDay(courses, now, timeZone, day);
+    return [...yesterday.doses, ...today.doses];
   }
 
   async today(pid: string, timeZone: string = DEFAULT_TIME_ZONE) {
@@ -515,8 +538,21 @@ export class MedicineService {
   async createCourse(userId: string, pid: string, details: DetailsInput, schedule: ScheduleInput, previousCourseId?: string, extras: CourseExtras = {}) {
     const now = this.clock();
     const s = this.normalizeSchedule(schedule, now, {});
-    const id = await runTransaction(this.prisma, (tx) => this.createCourseIn(tx, userId, pid, details, s, { previousCourseId, ...extras }));
-    return this.getCourse(pid, id, s.timeZone);
+    if (extras.clientCourseId) {
+      const first = await this.prisma.course.findFirst({ where: { patientProfileId: pid, clientCourseId: extras.clientCourseId }, select: { id: true } });
+      if (first) return this.getCourse(pid, first.id, s.timeZone);
+    }
+    try {
+      const id = await runTransaction(this.prisma, (tx) => this.createCourseIn(tx, userId, pid, details, s, { previousCourseId, ...extras }));
+      return await this.getCourse(pid, id, s.timeZone);
+    } catch (err) {
+      // Two copies of the same create at once: the loser answers with the winner's course.
+      if (extras.clientCourseId && err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        const first = await this.prisma.course.findFirst({ where: { patientProfileId: pid, clientCourseId: extras.clientCourseId }, select: { id: true } });
+        if (first) return this.getCourse(pid, first.id, s.timeZone);
+      }
+      throw err;
+    }
   }
 
   /**
@@ -551,6 +587,7 @@ export class MedicineService {
         route: extra.route ?? null,
         systemOfMedicine: extra.systemOfMedicine ?? null,
         previousCourseId: extra.previousCourseId ?? null,
+        clientCourseId: extra.clientCourseId ?? null,
         ...(s ? { schedules: { create: this.versionDataFor(pid, 1, s, null) } } : {}),
       },
     });
@@ -848,6 +885,9 @@ export class MedicineService {
     const today = localDate(now, tz);
     const stoppedOn = input.stoppedOn ?? today;
     if (stoppedOn > today) throw invalid('stoppedOn', 'The stop date cannot be in the future');
+    // T5-19: a stop before the medicine started would show "Stopped" before "Started" on its timeline.
+    const startedOn = course.schedules.map((v) => dateToIso(v.startDate)).sort()[0];
+    if (startedOn && stoppedOn < startedOn) throw invalid('stoppedOn', 'The stop date cannot be before the medicine started');
     await runTransaction(this.prisma, (tx) => this.stopIn(tx, userId, id, tz, stoppedOn, input.reason));
     return this.getCourse(pid, id, tz);
   }
@@ -947,6 +987,10 @@ export class MedicineService {
     type Row = { precision: string; approximate: boolean; approxLabel: string | null; rangeFrom: Date | null; rangeTo: Date | null; actualAt: Date | null; occurredAt: Date };
     const rows: Row[] = [];
     const w = input.when;
+    const earliest = await this.earliestDay(pid);
+    const firstGiven = w.type === 'once' ? w.date : w.type === 'few_days' ? w.from : w.type === 'period' ? w.fromMonth : undefined;
+    if (firstGiven) this.checkNotTooEarly(firstGiven, earliest, w.type === 'period' ? 'when.fromMonth' : w.type === 'few_days' ? 'when.from' : 'when.date');
+    if (w.type === 'once' && w.approximate?.month) this.checkNotTooEarly(w.approximate.month, earliest, 'when.approximate.month');
     const notFuture = (date: string, path: string) => {
       if (date > today) throw invalid(path, 'The date cannot be in the future');
     };
@@ -988,10 +1032,16 @@ export class MedicineService {
       throw invalid('when', 'Say when you took it');
     }
     const d = input.details;
-    const id = await runTransaction(this.prisma, async (tx) => {
+    const sameCreate = async () => (input.clientCourseId ? this.prisma.course.findFirst({ where: { patientProfileId: pid, clientCourseId: input.clientCourseId }, select: { id: true } }) : null);
+    const existing = await sameCreate();
+    if (existing) return this.getCourse(pid, existing.id, tz);
+    let id: string;
+    try {
+    id = await runTransaction(this.prisma, async (tx) => {
       const course = await tx.course.create({
         data: {
           patientProfileId: pid,
+          clientCourseId: input.clientCourseId ?? null,
           kind: d.kind,
           nameAsWritten: d.nameAsWritten,
           normalizedMedicineName: null,
@@ -1028,15 +1078,39 @@ export class MedicineService {
       await recordMedicineAudit(tx, { userId, kind: 'MEDICINE_RECORDED', resourceId: course.id });
       return course.id;
     });
+    } catch (err) {
+      const again = input.clientCourseId && err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002' ? await sameCreate() : null;
+      if (!again) throw err;
+      return this.getCourse(pid, again.id, tz);
+    }
     return this.getCourse(pid, id, tz);
   }
 
   // ---------------------------------------------------------------- intake entries (rules 14, 15)
 
-  private slotInstant(versions: VersionFacts[], date: string, time: string, pauses: readonly PauseSpan[]): { at: Date; real: Slot | undefined; timeZone: string } {
-    const real = slotsBetween(versions, date, date, pauses).find((s) => s.date === date && s.time === time);
-    const timeZone = real ? versions.find((v) => v.id === real.versionId)!.timeZone : (latestVersion(versions)?.timeZone ?? DEFAULT_TIME_ZONE);
+  /**
+   * The scheduled dose a date and a wall-clock time name. After a schedule edit from another time zone two doses can share
+   * both (08:00 in Kolkata and 08:00 in London on one date): `pick.at` (the dose's instant) or `pick.zone` chooses between
+   * them, otherwise the first one with no entry yet, otherwise the first.
+   */
+  private slotInstant(versions: VersionFacts[], date: string, time: string, pauses: readonly PauseSpan[], pick: { at?: Date; zone?: string | null; busyZones?: ReadonlySet<string> } = {}): { at: Date; real: Slot | undefined; timeZone: string } {
+    const candidates = slotsBetween(versions, date, date, pauses).filter((s) => s.date === date && s.time === time);
+    const real =
+      (pick.at ? candidates.find((s) => s.at.getTime() === pick.at!.getTime()) : undefined) ??
+      (pick.zone ? candidates.find((s) => s.timeZone === pick.zone) : undefined) ??
+      (pick.at || pick.zone ? undefined : candidates.find((s) => !pick.busyZones?.has(s.timeZone)) ?? candidates[0]);
+    const timeZone = real ? real.timeZone : (latestVersion(versions)?.timeZone ?? DEFAULT_TIME_ZONE);
     return { at: real?.at ?? zonedToInstant(date, time, timeZone), real, timeZone };
+  }
+
+  /** T5-19: nothing is recorded before the person was born (their date of birth when known, else 1900). */
+  private async earliestDay(pid: string): Promise<string> {
+    const p = await this.prisma.patientProfile.findUnique({ where: { id: pid }, select: { dateOfBirth: true } });
+    return p?.dateOfBirth ? dateToIso(p.dateOfBirth) : '1900-01-01';
+  }
+
+  private checkNotTooEarly(day: string, earliest: string, path: string): void {
+    if (day.slice(0, earliest.length) < earliest) throw invalid(path, 'That date is too early');
   }
 
   private checkNotFuture(at: Date, now: Date, path: string): Date {
@@ -1059,18 +1133,22 @@ export class MedicineService {
     let scheduledDate: string | null = null;
     let scheduledTime: string | null = null;
     let slotAt: Date | null = null;
+    let slotZone: string | null = null;
     if (input.scheduledDate !== undefined && input.scheduledTime !== undefined) {
-      const { real, at, timeZone } = this.slotInstant(versions, input.scheduledDate, input.scheduledTime, pauses);
+      const busy = await this.prisma.intakeEntry.findMany({ where: { courseId, scheduledDate: isoToDate(input.scheduledDate), scheduledTime: input.scheduledTime }, select: { slotTimeZone: true } });
+      const { real, at, timeZone } = this.slotInstant(versions, input.scheduledDate, input.scheduledTime, pauses, { ...(input.scheduledAt ? { at: input.scheduledAt } : {}), busyZones: new Set(busy.flatMap((b) => (b.slotTimeZone ? [b.slotTimeZone] : []))) });
       if (!real) throw invalid('scheduledTime', 'That is not a scheduled dose of this medicine');
       if (input.scheduledDate > localDate(now, timeZone)) throw invalid('scheduledDate', 'A dose of a later day cannot be recorded yet');
       scheduledDate = input.scheduledDate;
       scheduledTime = input.scheduledTime;
       slotAt = at;
+      slotZone = timeZone;
     }
     let actualAt: Date | null = null;
     let occurredAt: Date;
     if (input.status === 'taken') {
       actualAt = this.checkNotFuture(input.actualAt ?? now, now, 'actualAt');
+      this.checkNotTooEarly(actualAt.toISOString().slice(0, 10), await this.earliestDay(pid), 'actualAt');
       occurredAt = actualAt;
     } else {
       if (!slotAt) throw invalid('scheduledDate', 'Name the scheduled dose');
@@ -1086,6 +1164,7 @@ export class MedicineService {
             status: input.status,
             scheduledDate: scheduledDate ? isoToDate(scheduledDate) : null,
             scheduledTime,
+            slotTimeZone: slotZone,
             actualAt,
             occurredAt,
             skipReason: input.status === 'skipped' ? (input.skipReason ?? null) : null,
@@ -1144,6 +1223,7 @@ export class MedicineService {
       if (patch.skipReason) throw invalid('skipReason', 'A reason is only for a skipped dose');
       if (patch.actualAt === undefined) throw invalid('actualAt', 'Give the exact time to change this dose');
       const at = this.checkNotFuture(patch.actualAt, now, 'actualAt');
+      this.checkNotTooEarly(at.toISOString().slice(0, 10), await this.earliestDay(pid), 'actualAt');
       const entry = await runTransaction(this.prisma, async (tx) => {
         const updated = await tx.intakeEntry.update({
           where: { id },
@@ -1155,7 +1235,7 @@ export class MedicineService {
       return { entry: intakeView(entry), dose: null };
     }
     const date = old.scheduledDate ? dateToIso(old.scheduledDate) : null;
-    const slot = date && old.scheduledTime ? this.slotInstant(versions, date, old.scheduledTime, pauses) : null;
+    const slot = date && old.scheduledTime ? this.slotInstant(versions, date, old.scheduledTime, pauses, { zone: old.slotTimeZone }) : null;
     if (status !== 'taken' && !slot) throw invalid('status', 'A dose with no scheduled time can only be taken');
     if (status !== 'taken' && patch.actualAt !== undefined) throw invalid('actualAt', 'A time is only for a taken dose');
     if (status !== 'skipped' && patch.skipReason) throw invalid('skipReason', 'A reason is only for a skipped dose');
@@ -1165,6 +1245,7 @@ export class MedicineService {
     let skipReason: string | null = null;
     if (status === 'taken') {
       actualAt = this.checkNotFuture(patch.actualAt ?? old.actualAt ?? now, now, 'actualAt');
+      this.checkNotTooEarly(actualAt.toISOString().slice(0, 10), await this.earliestDay(pid), 'actualAt');
       occurredAt = actualAt;
     } else {
       occurredAt = slot!.at;
@@ -1194,21 +1275,21 @@ export class MedicineService {
         await recordMedicineAudit(tx, { userId, kind: 'COURSE_DELETED', resourceId: course.id });
       }
     });
-    const dose = old.scheduledDate && old.scheduledTime ? this.doseAt(course, course.schedules.map(toFacts), dateToIso(old.scheduledDate), old.scheduledTime, undefined, now, await this.pausesFor(pid)) : null;
+    const dose = old.scheduledDate && old.scheduledTime ? this.doseAt(course, course.schedules.map(toFacts), dateToIso(old.scheduledDate), old.scheduledTime, undefined, now, await this.pausesFor(pid), old.slotTimeZone) : null;
     return { dose };
   }
 
   /** The dose a scheduled date and time name, as it stands now. Null when it is no longer a real dose of the schedule. */
-  private doseAt(course: CourseWithVersions, versions: VersionFacts[], date: string, time: string, entry: IntakeEntry | undefined, now: Date, pauses: readonly PauseSpan[]): DoseView | null {
+  private doseAt(course: CourseWithVersions, versions: VersionFacts[], date: string, time: string, entry: IntakeEntry | undefined, now: Date, pauses: readonly PauseSpan[], zone: string | null = null): DoseView | null {
     const tz = latestVersion(versions)?.timeZone ?? DEFAULT_TIME_ZONE;
     const slots = slotsBetween(versions, addDays(date, -1), addDays(date, 2), pauses);
-    const i = slots.findIndex((s) => s.date === date && s.time === time);
+    const i = slots.findIndex((s) => s.date === date && s.time === time && (zone === null || s.timeZone === zone));
     if (i < 0) return null;
     return buildDose(course, slots[i]!, slots[i + 1], entry, now, tz);
   }
 
   private doseFor(course: CourseWithVersions, versions: VersionFacts[], entry: IntakeEntry, now: Date, pauses: readonly PauseSpan[]): DoseView | null {
-    return entry.scheduledDate && entry.scheduledTime ? this.doseAt(course, versions, dateToIso(entry.scheduledDate), entry.scheduledTime, entry, now, pauses) : null;
+    return entry.scheduledDate && entry.scheduledTime ? this.doseAt(course, versions, dateToIso(entry.scheduledDate), entry.scheduledTime, entry, now, pauses, entry.slotTimeZone) : null;
   }
 }
 

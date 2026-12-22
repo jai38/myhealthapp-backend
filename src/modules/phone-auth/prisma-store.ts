@@ -112,6 +112,14 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
     return this.prisma.otpRequest.count({ where: channel ? { ...base, channel } : base });
   }
 
+  async otpRequestsForNumber(phoneHmac: string, since: Date) {
+    return this.prisma.otpRequest.findMany({
+      where: { phoneHmac, createdAt: { gte: since } },
+      select: { createdAt: true, installIdHmac: true, ipHmac: true, consumedAt: true },
+      orderBy: { createdAt: 'asc' },
+    });
+  }
+
   async otpRequestTimes(phoneHmac: string, since: Date, channel?: OtpChannel): Promise<Date[]> {
     const rows = await this.prisma.otpRequest.findMany({
       where: { phoneHmac, createdAt: { gte: since }, ...(channel ? { channel } : {}) },
@@ -150,6 +158,11 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
       orderBy: { createdAt: 'asc' },
     });
     return rows;
+  }
+
+  async useWebDeletionToken(id: string, now: Date): Promise<boolean> {
+    const done = await this.prisma.otpRequest.updateMany({ where: { id, purpose: 'WEB_DELETION', consumedAt: { not: null }, cancelledAt: null }, data: { cancelledAt: now } });
+    return done.count === 1;
   }
 
   async consumeOtpRequest(id: string, now: Date): Promise<boolean> {
@@ -497,7 +510,8 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
   async latestConsent(userId: string, kind: ConsentKind): Promise<{ version: string; acceptedAt: Date; action: ConsentAction } | null> {
     return this.prisma.consentRecord.findFirst({
       where: { userId, kind },
-      orderBy: { acceptedAt: 'desc' },
+      // T5-24: two rows in the same instant: the withdrawal wins (the safe reading).
+      orderBy: [{ acceptedAt: 'desc' }, { action: 'desc' }],
       select: { version: true, acceptedAt: true, action: true },
     });
   }

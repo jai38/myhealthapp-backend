@@ -282,21 +282,35 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
   });
 
   describe('per-number limits over 24 hours (review of PR #12)', () => {
-    it('caps a number at 10 codes in 24 hours, however many installs and IPs ask', async () => {
+    it('caps what ONE asker can use of a number at 10 codes in 24 hours, and every asker together at 30', async () => {
+      const install = crypto.randomUUID();
       for (let i = 0; i < 10; i++) {
-        const res = await requestCode(w, NUMBER, crypto.randomUUID(), `198.51.100.${i}`);
-        expect(res.status).toBe(200);
-        advance(w, 3 * 60); // never 4 in 10 minutes
+        expect((await requestCode(w, NUMBER, install, '198.51.100.7')).status).toBe(200);
+        advance(w, 2 * 3600); // never 4 in 10 minutes, never 10 an hour
       }
-      const eleventh = await requestCode(w, NUMBER, crypto.randomUUID(), '198.51.100.200');
+      const eleventh = await requestCode(w, NUMBER, install, '198.51.100.7');
       expect(eleventh.status).toBe(429);
       expect(eleventh.body.error.details.reason).toBe('TOO_MANY_CODES');
-      // Frees when the first code leaves the 24-hour window (24 h after it, 30 min ago).
-      expect(eleventh.body.error.details.retryAfterSeconds).toBe(24 * 3600 - 30 * 60);
       // Other numbers are not affected.
       expect((await requestCode(w, OTHER)).status).toBe(200);
-      advance(w, eleventh.body.error.details.retryAfterSeconds);
-      expect((await requestCode(w, NUMBER)).status).toBe(200);
+    });
+
+    it('T2-05 strangers asking for a number from other installs and IPs do not use up the owner\'s day', async () => {
+      for (let i = 0; i < 10; i++) {
+        expect((await requestCode(w, NUMBER, crypto.randomUUID(), `198.51.100.${i}`)).status).toBe(200);
+        advance(w, 3 * 60);
+      }
+      // The owner, on a new install and IP, can still ask.
+      expect((await requestCode(w, NUMBER, crypto.randomUUID(), '198.51.100.200')).status).toBe(200);
+      // The overall ceiling (30 codes in 24 hours, whoever asked) still protects the WhatsApp bill.
+      for (let i = 11; i < 30; i++) {
+        advance(w, 3 * 60);
+        expect((await requestCode(w, NUMBER, crypto.randomUUID(), `203.0.113.${i}`)).status).toBe(200);
+      }
+      advance(w, 3 * 60);
+      const over = await requestCode(w, NUMBER, crypto.randomUUID(), '203.0.113.250');
+      expect(over.status).toBe(429);
+      expect(over.body.error.details.reason).toBe('TOO_MANY_CODES');
     });
 
     async function lockOneCode() {
@@ -382,11 +396,12 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
 
     it('a normal number on the same config still hits TOO_MANY_CODES', async () => {
       const t = build({ fixedCode: '123456', testNumbers: [TEST_E164] });
+      const install = crypto.randomUUID();
       for (let i = 0; i < 10; i++) {
-        expect((await requestCode(t, NUMBER, crypto.randomUUID(), `198.51.100.${i}`)).status).toBe(200);
-        advance(t, 3 * 60);
+        expect((await requestCode(t, NUMBER, install, '198.51.100.7')).status).toBe(200);
+        advance(t, 2 * 3600);
       }
-      const res = await requestCode(t, NUMBER, crypto.randomUUID(), '198.51.100.200');
+      const res = await requestCode(t, NUMBER, install, '198.51.100.7');
       expect(res.status).toBe(429);
       expect(res.body.error.details.reason).toBe('TOO_MANY_CODES');
     });

@@ -165,6 +165,8 @@ export interface PhoneAuthStore {
   countOtpRequests(key: CountKey, since: Date, channel?: OtpChannel): Promise<number>;
   /** Creation times of this number's requests since `since`, oldest first. Without `channel`, both channels. */
   otpRequestTimes(phoneHmac: string, since: Date, channel?: OtpChannel): Promise<Date[]>;
+  /** T2-05: the code requests of a number since `since`, oldest first, with who asked (hashes) and whether the code was used. */
+  otpRequestsForNumber(phoneHmac: string, since: Date): Promise<Array<{ createdAt: Date; installIdHmac: string; ipHmac: string; consumedAt: Date | null }>>;
   /** True when a WhatsApp code was requested for this number from this install, for this purpose, since `since`. */
   hasWhatsAppAttempt(phoneHmac: string, installIdHmac: string, purpose: OtpPurpose, since: Date): Promise<boolean>;
   getOtpRequest(id: string): Promise<OtpRequestRow | null>;
@@ -176,6 +178,8 @@ export interface PhoneAuthStore {
   reserveAttempt(id: string, now: Date): Promise<number | null>;
   /** Marks the code used. True only for the single caller that consumed it. */
   consumeOtpRequest(id: string, now: Date): Promise<boolean>;
+  /** T2-03: marks a verified web-deletion request as used (its token is single-use). True only for the first call. */
+  useWebDeletionToken(id: string, now: Date): Promise<boolean>;
   /** Creation times of this number's codes since `since` that were locked (every try used, never consumed). */
   /** Codes of this number that ended locked (3 wrong tries), oldest first, with who asked for each (keyed hashes). */
   lockedOtpRequests(phoneHmac: string, since: Date): Promise<Array<{ createdAt: Date; installIdHmac: string; ipHmac: string }>>;

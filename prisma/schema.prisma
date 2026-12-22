@@ -280,6 +280,7 @@ model User {
   profileInvitesSent     ProfileInvite[]
   notificationStates     NotificationUserState[]
 
+  @@index([accountState, purgeAfter], map: "users_account_state_purge_after_idx")
   @@map("users")
 }
 
@@ -527,6 +528,8 @@ model TimelineEvent {
 /// converted. status is stored as the person set it; Completed-by-end-date is worked out on read.
 model Course {
   id                     String    @id @default(uuid()) @db.Uuid
+  /// T5-18: the phone's own id for this create, so a double tap or a retry after a lost reply is one course. Null for older rows.
+  clientCourseId         String?   @map("client_course_id") @db.Uuid
   patientProfileId       String    @map("patient_profile_id") @db.Uuid
   /// medicine | supplement
   kind                   String
@@ -651,6 +654,8 @@ model IntakeEntry {
   status           String
   scheduledDate    DateTime? @map("scheduled_date") @db.Date
   scheduledTime    String?   @map("scheduled_time")
+  /// T5-04: the zone scheduledDate and scheduledTime are in (the schedule version's). With them it names the dose.
+  slotTimeZone     String?   @map("slot_time_zone")
   actualAt         DateTime? @map("actual_at")
   occurredAt       DateTime  @map("occurred_at")
   /// FELT_UNWELL | DOCTOR_ADVISED | RAN_OUT | SIDE_EFFECTS | OTHER; only with skipped.
@@ -1067,6 +1072,7 @@ model HealthRecord {
   implantDismissals  ImplantSuggestionDismissal[]
 
   @@index([patientProfileId, deletedAt, createdAt])
+  @@index([patientProfileId, savedAt, verificationStatus], map: "health_records_patient_profile_id_saved_at_verification_status_")
   @@map("health_records")
 }
 
@@ -1237,7 +1243,7 @@ model ReconcileRequest {
   patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
   record         HealthRecord   @relation(fields: [recordId], references: [id], onDelete: Cascade)
 
-  @@unique([patientProfileId, recordId, idempotencyKey])
+  @@unique([patientProfileId, recordId, idempotencyKey], map: "reconcile_requests_patient_record_key_key")
   @@map("reconcile_requests")
 }
 
@@ -1357,7 +1363,7 @@ model Condition {
 
   patientProfile PatientProfile                 @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
   sourceRecord   HealthRecord?                  @relation(fields: [sourceRecordId], references: [id], onDelete: SetNull)
-  mergedInto     Condition?                     @relation("ConditionMerged", fields: [mergedIntoId], references: [id], onDelete: SetNull)
+  mergedInto     Condition?                     @relation("ConditionMerged", fields: [mergedIntoId], references: [id], onDelete: Cascade)
   mergedFrom     Condition[]                    @relation("ConditionMerged")
   wordings       ConditionWording[]
   recordLinks    ConditionRecordLink[]
@@ -1756,7 +1762,7 @@ model ProfileBlockedNumber {
 
   patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
 
-  @@unique([patientProfileId, phoneHmac])
+  @@unique([patientProfileId, phoneHmac], map: "profile_blocked_numbers_profile_phone_key")
   @@map("profile_blocked_numbers")
 }
 

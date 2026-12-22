@@ -78,7 +78,9 @@ const extraFields = {
   systemOfMedicine: optText(50),
 };
 
-const CreateSchema = z.object({ ...detailFields, ...extraFields, schedule: ScheduleSchema }).strict();
+/** T5-18: the phone's id for this create; sending the same one again returns the course it made. */
+const clientCourseId = z.string().uuid().optional();
+const CreateSchema = z.object({ ...detailFields, ...extraFields, schedule: ScheduleSchema, clientCourseId }).strict();
 const EditDetailsSchema = z
   .object({ ...detailFields, kind: detailFields.kind.optional(), nameAsWritten: detailFields.nameAsWritten.optional() })
   .strict()
@@ -114,6 +116,8 @@ const IntakeSchema = z
     status: z.enum(['taken', 'skipped', 'missed']),
     scheduledDate: DATE.optional(),
     scheduledTime: SLOT_TIME.optional(),
+    /** T5-04: the dose's own instant (the `scheduledAt` the app was shown); names the dose when two zones share a date and time. */
+    scheduledAt: when.optional(),
     actualAt: when.optional(),
     skipReason: SKIP_REASON.optional(),
     /** Phase 10 D14: the phone's own id for this action, so sending it again makes no second entry. */
@@ -123,6 +127,7 @@ const IntakeSchema = z
   .superRefine((v, ctx) => {
     const issue = (path: string, message: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message });
     if ((v.scheduledDate === undefined) !== (v.scheduledTime === undefined)) issue('scheduledTime', 'Give both the date and the time of the scheduled dose, or neither');
+    if (v.scheduledAt !== undefined && v.scheduledDate === undefined) issue('scheduledAt', 'scheduledAt goes with scheduledDate and scheduledTime');
     if (v.status !== 'taken' && v.scheduledDate === undefined) issue('scheduledDate', 'Name the scheduled dose');
     if (v.status !== 'taken' && v.actualAt !== undefined) issue('actualAt', 'A time is only for a taken dose');
     if (v.status !== 'skipped' && v.skipReason !== undefined) issue('skipReason', 'A reason is only for a skipped dose');
@@ -147,6 +152,7 @@ const RecordSchema = z
     systemOfMedicine: text(50),
     notes: optText(1000),
     timeZone: ZONE.optional(),
+    clientCourseId,
     when: z.discriminatedUnion('type', [
       z
         .object({
@@ -218,9 +224,9 @@ export function createMedicineRouters(service: MedicineService): { courses: Rout
   courses.post('/', handle(async (req, res) => {
     const parsed = CreateSchema.safeParse(req.body);
     if (!parsed.success) return invalid(res, parsed.error);
-    const { schedule, takenFor, suggestedBy, route, systemOfMedicine, ...details } = parsed.data;
+    const { schedule, takenFor, suggestedBy, route, systemOfMedicine, clientCourseId: clientId, ...details } = parsed.data;
     const { userId, pid } = who(req);
-    res.status(201).json({ data: await service.createCourse(userId, pid, details, schedule, undefined, { takenFor, suggestedBy, route, systemOfMedicine }) });
+    res.status(201).json({ data: await service.createCourse(userId, pid, details, schedule, undefined, stripUndefined({ takenFor, suggestedBy, route, systemOfMedicine, clientCourseId: clientId })) });
   }));
 
   courses.get('/', handle(async (req, res) => {
@@ -354,9 +360,9 @@ export function createMedicineRouters(service: MedicineService): { courses: Rout
   records.post('/', handle(async (req, res) => {
     const parsed = RecordSchema.safeParse(req.body);
     if (!parsed.success) return invalid(res, parsed.error);
-    const { when, kind, nameAsWritten, strength, form, amountPerDose, notes, takenFor, suggestedBy, route, systemOfMedicine, timeZone } = parsed.data;
+    const { when, kind, nameAsWritten, strength, form, amountPerDose, notes, takenFor, suggestedBy, route, systemOfMedicine, timeZone, clientCourseId: clientId } = parsed.data;
     const { userId, pid } = who(req);
-    const input = stripUndefined({ details: stripUndefined({ kind, nameAsWritten, strength, form, amountPerDose, notes }), takenFor, suggestedBy, route, systemOfMedicine, timeZone, when: stripUndefined(when) });
+    const input = stripUndefined({ details: stripUndefined({ kind, nameAsWritten, strength, form, amountPerDose, notes }), takenFor, suggestedBy, route, systemOfMedicine, timeZone, clientCourseId: clientId, when: stripUndefined(when) });
     res.status(201).json({ data: await service.recordMedicine(userId, pid, input as Parameters<MedicineService['recordMedicine']>[2]) });
   }));
 

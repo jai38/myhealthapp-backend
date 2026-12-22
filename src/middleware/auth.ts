@@ -11,6 +11,8 @@ export interface AuthenticatedContext {
   authMethod?: 'phone';
   deviceId?: string;
   profileComplete?: boolean;
+  /** T5-02: the latest health-data consent answer is a withdrawal; health-data routes refuse until it is given again. */
+  healthConsentWithdrawn?: boolean;
   /**
    * Phase 12, set by resolveActingProfile on patient routes. `patientProfileId` above is then the ACTING profile (so every
    * service keeps working unchanged) and `ownProfileId` is the signed-in user's own. `userId` is always the verified
@@ -29,6 +31,7 @@ export type PhoneTokenVerifier = (token: string) => Promise<{
   patientProfileId: string;
   deviceId: string;
   profileComplete: boolean;
+  healthConsentWithdrawn?: boolean;
   /** Phase 10 D1. Left out by older test doubles, which count as ACTIVE. */
   accountState?: AccountStateName;
 } | null>;
@@ -105,6 +108,7 @@ export const createAuthMiddleware = (
           authMethod: 'phone',
           deviceId: phone.deviceId,
           profileComplete: phone.profileComplete,
+          healthConsentWithdrawn: phone.healthConsentWithdrawn === true,
         };
         next();
         return;
@@ -172,6 +176,10 @@ export const requireCompletedAccount = (req: Request, res: Response, next: NextF
     res.status(403).json({
       error: { code: 'ACCOUNT_INCOMPLETE', message: 'Finish creating your account first' },
     });
+    return;
+  }
+  if (req.authContext?.authMethod === 'phone' && req.authContext.healthConsentWithdrawn) {
+    res.status(403).json({ error: { code: 'CONSENT_REQUIRED', message: 'Agree to the health-data consent again to carry on' } });
     return;
   }
   next();

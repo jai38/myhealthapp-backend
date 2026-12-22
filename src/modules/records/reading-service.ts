@@ -92,7 +92,7 @@ export class ReadingService {
       if (profile?.kind === 'DEPENDENT' && !profile.userId) return profile.aiReadingEnabled;
       if (profile?.userId) userId = profile.userId;
     }
-    const latest = await tx.consentRecord.findFirst({ where: { userId, kind: 'AI_READING' }, orderBy: { acceptedAt: 'desc' }, select: { action: true } });
+    const latest = await tx.consentRecord.findFirst({ where: { userId, kind: 'AI_READING' }, orderBy: [{ acceptedAt: 'desc' }, { action: 'desc' }], select: { action: true } });
     return latest?.action === 'GRANTED';
   }
 

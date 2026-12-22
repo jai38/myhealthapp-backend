@@ -1,5 +1,8 @@
 import PDFDocument from 'pdfkit';
+import { Prisma } from '@prisma/client';
 import type { ExportData } from './collect.js';
+import { effectiveStatus, type CourseStatus, type VersionFacts } from '../../medicines/engine.js';
+import { fromCentimetres, type HeightUnit } from '../../health-profile/units.js';
 
 /**
  * Plan v2 Phase 10 D8: `summary.pdf`, a readable summary of what the person checked or typed in. Phase 9 D1 rules apply:
@@ -7,7 +10,8 @@ import type { ExportData } from './collect.js';
  * clinical sign-off item as the emergency card (P9 O1, lead answer 11).
  *
  * Names may be in Hindi, so Noto Sans and Noto Sans Devanagari (SIL Open Font License) are bundled through
- * @fontsource and picked per line.
+ * @fontsource and picked per run of text (T5-09): Devanagari letters in the Devanagari font, everything else (Latin, digits,
+ * bullets, spaces) in the Latin font. Other scripts are not covered by the bundled fonts.
  */
 const FONT = {
   latin: require.resolve('@fontsource/noto-sans/files/noto-sans-latin-400-normal.woff'),
@@ -15,7 +19,19 @@ const FONT = {
   deva: require.resolve('@fontsource/noto-sans-devanagari/files/noto-sans-devanagari-devanagari-400-normal.woff'),
   devaBold: require.resolve('@fontsource/noto-sans-devanagari/files/noto-sans-devanagari-devanagari-700-normal.woff'),
 };
-const DEVANAGARI = /[ऀ-ॿ]/;
+const DEVANAGARI = /[\u0900-\u097F\u1CD0-\u1CFF\uA8E0-\uA8FF\u200C\u200D]/;
+
+/** Splits text into runs that each have one font: Devanagari, or Latin (with spaces following the run before them). */
+export function fontRuns(text: string): Array<{ deva: boolean; text: string }> {
+  const runs: Array<{ deva: boolean; text: string }> = [];
+  for (const ch of text) {
+    const deva = DEVANAGARI.test(ch) || (/\s/.test(ch) && (runs[runs.length - 1]?.deva ?? false));
+    const last = runs[runs.length - 1];
+    if (last && last.deva === deva) last.text += ch;
+    else runs.push({ deva, text: ch });
+  }
+  return runs;
+}
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const BLOOD: Record<string, string> = { A_POS: 'A+', A_NEG: 'A-', B_POS: 'B+', B_NEG: 'B-', AB_POS: 'AB+', AB_NEG: 'AB-', O_POS: 'O+', O_NEG: 'O-', UNKNOWN: 'Not known' };
@@ -44,13 +60,73 @@ const monthYear = (y: unknown, m: unknown): string | null =>
 const s = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : v === null || v === undefined ? null : String(v));
 const join = (...parts: Array<string | null | undefined | false>) => parts.filter(Boolean).join(' · ');
 
-export function courseLine(c: Record<string, unknown>): string {
-  const status: Record<string, string> = { ACTIVE: 'Taking', PAUSED: 'Paused', STOPPED: 'Stopped', COMPLETED: 'Finished' };
+const COURSE_WORD: Record<string, string> = { ACTIVE: 'Taking', PAUSED: 'Paused', DISCONTINUED: 'Stopped', COMPLETED: 'Finished', INACTIVE: 'Recorded, not taking' };
+
+const isoDay = (v: unknown): string | null => (v instanceof Date ? v.toISOString().slice(0, 10) : typeof v === 'string' ? v.slice(0, 10) : null);
+
+/** The schedule versions of one course as the medicine engine reads them (only what the status needs is filled in). */
+function versionsOf(data: Pick<ExportData, 'scheduleVersions'>, courseId: unknown): VersionFacts[] {
+  return ((data.scheduleVersions ?? []) as Array<Record<string, unknown>>)
+    .filter((v) => v.courseId === courseId)
+    .map((v) => ({
+      id: String(v.id ?? `${courseId}-${v.version}`),
+      version: Number(v.version ?? 0),
+      timesOfDay: Array.isArray(v.timesOfDay) ? (v.timesOfDay as string[]) : [],
+      daysOfWeek: Array.isArray(v.daysOfWeek) ? (v.daysOfWeek as number[]) : [],
+      startDate: isoDay(v.startDate) ?? '1970-01-01',
+      endDate: isoDay(v.endDate),
+      asNeeded: v.asNeeded === true,
+      timeZone: typeof v.timeZone === 'string' ? v.timeZone : 'Asia/Kolkata',
+      effectiveFrom: v.effectiveFrom instanceof Date ? v.effectiveFrom : null,
+      effectiveUntil: v.effectiveUntil instanceof Date ? v.effectiveUntil : null,
+    }));
+}
+
+/** T5-06/07: the status every screen of the app shows: a course past its end date is Completed, not Active (effectiveStatus). */
+export function courseStatusOf(data: Pick<ExportData, 'scheduleVersions' | 'generatedAt'>, course: Record<string, unknown>): string {
+  const stored = String(course.status ?? '');
+  return effectiveStatus(stored as CourseStatus, versionsOf(data, course.id), data.generatedAt);
+}
+
+export function courseLine(c: Record<string, unknown>, status: string = String(c.status)): string {
   return join(
     [s(c.nameAsWritten), s(c.strength), s(c.form)].filter(Boolean).join(' '),
     s(c.amountPerDose),
-    status[String(c.status)] ?? s(c.status),
+    COURSE_WORD[status] ?? s(status),
   );
+}
+
+const KIND_WORD: Record<string, string> = { ALLERGY: 'allergy', SIDE_EFFECT: 'side effect', NOT_SURE: 'not sure if allergy or side effect' };
+const SEVERITY_WORD: Record<string, string> = { MILD: 'mild', MODERATE: 'moderate', SEVERE: 'severe', NOT_SURE: 'severity not sure' };
+
+/** Allergy line: kind and how sure kept apart as on the emergency card, with every reaction typed under the entry (rule 13). */
+function allergyLine(a: Record<string, unknown>): string {
+  const reactions = Array.isArray(a.reactions) ? (a.reactions as Array<Record<string, unknown>>) : [];
+  const reactionTexts = reactions
+    .map((r) => join(s(r.whatHappened), s(r.severity) ? (SEVERITY_WORD[String(r.severity)] ?? String(r.severity).toLowerCase()) : null))
+    .filter(Boolean);
+  return join(
+    s(a.allergenAsTyped),
+    KIND_WORD[String(a.kind)] ?? 'not sure if allergy or side effect',
+    a.certaintySet === true ? String(a.certainty ?? '').toLowerCase() : 'how sure: not said',
+    s(a.reaction),
+    ...(reactionTexts.length ? reactionTexts : [s(a.severity) ? (SEVERITY_WORD[String(a.severity)] ?? String(a.severity).toLowerCase()) : null]),
+  );
+}
+
+function heightText(hp: Record<string, unknown> | null): string | null {
+  if (!hp?.heightCm) return null;
+  const unit = (hp.heightUnit === 'in' ? 'in' : 'cm') as HeightUnit;
+  return `Height: ${fromCentimetres(new Prisma.Decimal(String(hp.heightCm)), unit)} ${unit}`;
+}
+
+/** The latest weight reading as typed, in its own unit. Older accounts fall back to the stored kilograms. Never converted. */
+function weightText(data: ExportData): string | null {
+  const readings = (data.measurements ?? []).filter((m) => !m.deletedAt && m.type === 'WEIGHT');
+  const latest = readings.sort((x, y) => +new Date(String(y.takenAt)) - +new Date(String(x.takenAt)))[0];
+  if (latest) return `Weight: ${latest.valueText} ${latest.unit}`.trim();
+  const kg = data.healthProfile?.weightKg;
+  return kg ? `Weight: ${Number(kg).toFixed(1)} kg` : null;
 }
 
 export function buildSummaryPdf(data: ExportData): PDFKit.PDFDocument {
@@ -59,14 +135,17 @@ export function buildSummaryPdf(data: ExportData): PDFKit.PDFDocument {
   doc.registerFont('latinBold', FONT.latinBold);
   doc.registerFont('deva', FONT.deva);
   doc.registerFont('devaBold', FONT.devaBold);
-  const font = (text: string, bold = false) => doc.font(DEVANAGARI.test(text) ? (bold ? 'devaBold' : 'deva') : bold ? 'latinBold' : 'latin');
-
-  const line = (text: string, size = 11, bold = false) => {
-    font(text, bold).fontSize(size).fillColor('#0F172A').text(text, { width: 495 });
+  /** Draws one paragraph. Each run of Devanagari or Latin text gets its own font so no letter is left without a glyph (T5-09). */
+  const para = (text: string, size: number, color: string, bold = false) => {
+    const runs = fontRuns(text);
+    if (runs.length === 0) runs.push({ deva: false, text: '' });
+    runs.forEach((run, i) => {
+      doc.font(run.deva ? (bold ? 'devaBold' : 'deva') : bold ? 'latinBold' : 'latin').fontSize(size).fillColor(color);
+      doc.text(run.text, { width: 495, continued: i < runs.length - 1 });
+    });
   };
-  const mute = (text: string) => {
-    font(text).fontSize(9.5).fillColor('#475569').text(text, { width: 495 });
-  };
+  const line = (text: string, size = 11, bold = false) => para(text, size, '#0F172A', bold);
+  const mute = (text: string) => para(text, 9.5, '#475569');
   const heading = (text: string) => {
     doc.moveDown(0.8);
     line(text, 14, true);
@@ -97,8 +176,8 @@ export function buildSummaryPdf(data: ExportData): PDFKit.PDFDocument {
   list(
     [
       hp?.bloodGroup ? `Blood group: ${BLOOD[String(hp.bloodGroup)] ?? hp.bloodGroup}` : null,
-      hp?.heightCm ? `Height: ${Number(hp.heightCm).toFixed(1)} cm` : null,
-      hp?.weightKg ? `Weight: ${Number(hp.weightKg).toFixed(1)} kg` : null,
+      heightText(hp),
+      weightText(data),
     ].filter((x): x is string => Boolean(x)),
     'Not recorded.',
   );
@@ -106,18 +185,22 @@ export function buildSummaryPdf(data: ExportData): PDFKit.PDFDocument {
   heading('Allergies');
   const allergies = data.allergies.filter((x) => !x.deletedAt);
   if (!allergies.length && hp?.allergyStatus === 'NONE_KNOWN') mute('No known allergies');
-  else list(allergies.map((x) => join(s(x.allergenAsTyped), s(x.reaction), s(x.severity)?.toLowerCase())), 'Allergies not recorded');
+  else list(allergies.map(allergyLine), 'Allergies not recorded');
 
+  // T5-06/07: every course is in exactly one list, by the status the app shows (a stopped or finished course is Past; a
+  // prescribed-only or recorded-only one is listed there as "Recorded, not taking", never as a current medicine: rule 11).
+  const withStatus = data.courses.map((c) => ({ c, status: courseStatusOf(data, c) }));
+  const current = withStatus.filter((x) => x.status === 'ACTIVE' || x.status === 'PAUSED');
   heading('Current medicines');
-  list(data.courses.filter((c) => c.status === 'ACTIVE' || c.status === 'PAUSED').map(courseLine), 'No current medicines recorded.');
+  list(current.map((x) => courseLine(x.c, x.status)), 'No current medicines recorded.');
   heading('Past medicines');
-  list(data.courses.filter((c) => c.status === 'STOPPED' || c.status === 'COMPLETED').map(courseLine), 'None recorded.');
+  list(withStatus.filter((x) => !current.includes(x)).map((x) => courseLine(x.c, x.status)), 'None recorded.');
 
   heading('Conditions');
   list(
     data.conditions
       .filter((c) => !c.deletedAt && !c.mergedIntoId)
-      .map((c) => join(s(c.nameAsTyped), s(c.status)?.toLowerCase(), monthYear(c.sinceYear, c.sinceMonth) && `since ${monthYear(c.sinceYear, c.sinceMonth)}`, c.isPrivate === true && 'Private')),
+      .map((c) => join(s(c.nameAsTyped), s(c.certainty) ? String(c.certainty).toLowerCase() : null, s(c.status)?.replace(/_/g, ' ').toLowerCase(), monthYear(c.sinceYear, c.sinceMonth) && `since ${monthYear(c.sinceYear, c.sinceMonth)}`, c.isPrivate === true && 'Private')),
     'No conditions recorded.',
   );
 
@@ -138,7 +221,8 @@ export function buildSummaryPdf(data: ExportData): PDFKit.PDFDocument {
   list(
     data.records
       .filter((r) => !r.deletedAt)
-      .map((r) => join(dateLabel(r.documentDate ?? r.createdAt), RECORD_NOUN[r.documentType ?? ''] ?? 'Document', r.title, `${r.files.length} ${r.files.length === 1 ? 'file' : 'files'}`)),
+      // Rule 13: only the document's own date. When it is not known the line says so; the upload date is not shown as a document date.
+      .map((r) => join(dateLabel(r.documentDate) ?? 'Date not known', RECORD_NOUN[r.documentType ?? ''] ?? 'Document', r.title, `${r.files.length} ${r.files.length === 1 ? 'file' : 'files'}`)),
     'No records saved.',
   );
   if (data.excludedRestrictedCount > 0) {

@@ -56,6 +56,8 @@ export interface Slot {
   /** Wall-clock time in the schedule's zone, HH:mm. */
   time: string;
   at: Date;
+  /** T5-04: the zone the date and time are in. With them it names the dose: 08:00 in London is not 08:00 in Kolkata. */
+  timeZone: string;
   versionId: string;
   /** The amount typed for this time on its schedule version, or null (then the course's amountPerDose applies). */
   amount: string | null;
@@ -79,7 +81,12 @@ export function inPause(at: Date, pauses: readonly PauseSpan[]): boolean {
   return pauses.some((p) => at >= p.start && (p.end === null || at < p.end));
 }
 
-export const slotKey = (date: string, time: string): string => `${date}|${time}`;
+export const slotKey = (date: string, time: string, timeZone: string | null = null): string => `${date}|${time}|${timeZone ?? ''}`;
+
+/** The entry of a slot: the one made in the slot's own zone, else one with no zone recorded (made before T5-04 was fixed). */
+export function entryForSlot<T>(byKey: ReadonlyMap<string, T>, prefix: string, slot: Pick<Slot, 'date' | 'time' | 'timeZone'>): T | undefined {
+  return byKey.get(`${prefix}|${slotKey(slot.date, slot.time, slot.timeZone)}`) ?? byKey.get(`${prefix}|${slotKey(slot.date, slot.time)}`);
+}
 
 /** Every scheduled dose whose schedule date is in [fromDate, toDate], in time order. */
 export function slotsBetween(versions: readonly VersionFacts[], fromDate: string, toDate: string, pauses: readonly PauseSpan[] = []): Slot[] {
@@ -101,7 +108,7 @@ export function slotsBetween(versions: readonly VersionFacts[], fromDate: string
         if (next?.effectiveFrom && at >= next.effectiveFrom) continue;
         // Phase 10 D5 (rules 14 and 15): a pause makes no dose, so nothing in it can be Upcoming, Not confirmed or Missed.
         if (inPause(at, pauses)) continue;
-        out.push({ date, time, at, versionId: v.id, amount: v.timeAmounts?.[time] ?? null });
+        out.push({ date, time, at, timeZone: v.timeZone, versionId: v.id, amount: v.timeAmounts?.[time] ?? null });
       }
     }
   });

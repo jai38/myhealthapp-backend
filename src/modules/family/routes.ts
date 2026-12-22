@@ -6,12 +6,14 @@ import { clientIp } from '../phone-auth/routes.js';
 import type { FamilyService } from './service.js';
 import { FamilyError } from './errors.js';
 import { OWNER_RELATIONSHIPS, REQUESTER_RELATIONSHIPS } from './service.js';
+import { isKnownNotice } from '../legal/notices.js';
 
 type Auth = (req: Request, res: Response, next: NextFunction) => void;
 
 const uuid = z.string().uuid();
 const code = z.string().regex(/^\d{6}$/, 'code must be 6 digits');
-const notice = z.string().trim().min(1).max(40);
+/** T2-04 (EG-04): a family consent receipt cites a notice version the server's registry lists. */
+const notice = z.string().trim().min(1).max(40).refine((v) => isKnownNotice('FAMILY_ACCESS', v), { message: 'Unknown notice version' });
 const channel = z.enum(['WHATSAPP', 'SMS']);
 const level = z.enum(['FULL', 'VIEW']);
 const GENDERS = ['MALE', 'FEMALE', 'OTHER', 'SELF_DESCRIBE', 'PREFER_NOT_TO_SAY'] as const;

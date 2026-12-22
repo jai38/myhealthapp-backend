@@ -125,6 +125,8 @@ export interface VerifiedPhoneToken {
   profileComplete: boolean;
   /** Phase 10 D1: anything but ACTIVE is answered 401 ACCOUNT_INACTIVE by the auth middleware. */
   accountState: AccountState;
+  /** T5-02: true while the latest HEALTH_DATA answer is a withdrawal. Health-data routes then answer 403 CONSENT_REQUIRED. */
+  healthConsentWithdrawn?: boolean;
 }
 
 export interface PhoneAuthOptions {
@@ -454,8 +456,16 @@ export class PhoneAuthService {
       const freesAt = recent[recent.length - L.maxCodesPerNumber]!.getTime() + L.numberWindowSeconds * 1000;
       return { reason: 'TOO_MANY_CODES', retryAfterSeconds: secs(freesAt - t) };
     }
-    if (day.length >= L.maxCodesPerNumberPerDay) {
-      const freesAt = day[day.length - L.maxCodesPerNumberPerDay]!.getTime() + L.numberDayWindowSeconds * 1000;
+    // T2-05: a stranger who asks for the owner's codes from other installs and IPs must not use up the owner's day. The cap of 10
+    // counts the asker's own requests and the codes that were used; an overall ceiling still counts every code.
+    const dayRows = await store.otpRequestsForNumber(phoneHmac, daySince);
+    const attributed = asker ? dayRows.filter((r) => r.consumedAt !== null || r.installIdHmac === asker.installIdHmac || r.ipHmac === asker.ipHmac) : dayRows;
+    if (attributed.length >= L.maxCodesPerNumberPerDay) {
+      const freesAt = attributed[attributed.length - L.maxCodesPerNumberPerDay]!.createdAt.getTime() + L.numberDayWindowSeconds * 1000;
+      return { reason: 'TOO_MANY_CODES', retryAfterSeconds: secs(freesAt - t) };
+    }
+    if (dayRows.length >= L.maxCodesPerNumberPerDayAbsolute) {
+      const freesAt = dayRows[dayRows.length - L.maxCodesPerNumberPerDayAbsolute]!.createdAt.getTime() + L.numberDayWindowSeconds * 1000;
       return { reason: 'TOO_MANY_CODES', retryAfterSeconds: secs(freesAt - t) };
     }
     return null;
@@ -721,10 +731,13 @@ export class PhoneAuthService {
     const { store } = this.opts;
     const row = await store.getOtpRequest(decoded.rid);
     if (!row || row.purpose !== 'WEB_DELETION' || !row.consumedAt) return { ok: false, error: 'TOKEN_EXPIRED' };
+    // T2-03: the token is single-use. Any later use is expired, whatever the account's state.
+    if (!(await store.useWebDeletionToken(row.id, this.now()))) return { ok: false, error: 'TOKEN_EXPIRED' };
     const generic = new Date(this.now().getTime() + DELETION_WINDOW_DAYS * 24 * 60 * 60 * 1000);
     const user = await store.findUserByPhone(row.phoneE164);
     if (!user) return { ok: true, purgeAfter: generic };
-    const done = await this.lifecycle.requestDeletion(user.id);
+    // A deactivated account is put up for deletion the same way (it used to answer "scheduled" and schedule nothing).
+    const done = user.accountState === 'DEACTIVATED' ? await this.lifecycle.requestDeletionOfDeactivated(user.id) : await this.lifecycle.requestDeletion(user.id);
     if (done.ok) {
       await store.audit(user.id, 'ACCOUNT_DELETION_REQUESTED_WEB', 'USER', user.id);
       return { ok: true, purgeAfter: done.purgeAfter };
@@ -988,7 +1001,11 @@ export class PhoneAuthService {
     if (decoded.typ !== 'phone') return null;
     if (!decoded.userId || !decoded.patientProfileId || !decoded.did) throw new Error('Invalid or expired session token');
 
-    const [user, device] = await Promise.all([this.opts.store.getUser(decoded.userId), this.opts.store.getDevice(decoded.did)]);
+    const [user, device, healthConsent] = await Promise.all([
+      this.opts.store.getUser(decoded.userId),
+      this.opts.store.getDevice(decoded.did),
+      this.opts.store.latestConsent(decoded.userId, 'HEALTH_DATA'),
+    ]);
     // D1: a still-valid token of a deactivated or pending-deletion account is answered ACCOUNT_INACTIVE (the change
     // itself signed every phone out, so this is checked before the device is).
     if (user && user.patientProfileId === decoded.patientProfileId && user.accountState !== 'ACTIVE' && device?.userId === user.id) {
@@ -1003,6 +1020,8 @@ export class PhoneAuthService {
       deviceId: device.id,
       profileComplete: user.profileCompletedAt !== null,
       accountState: user.accountState,
+      // T5-02: the latest health-data answer is a withdrawal (the person came back without agreeing again).
+      healthConsentWithdrawn: healthConsent?.action === 'WITHDRAWN',
     };
   }
 
@@ -1305,7 +1324,10 @@ export class PhoneAuthService {
     const normalized = normalizeRecoveryCode(input.recoveryCode);
     const stored = user?.recoveryCodeHmac ?? this.hasher.hash('recovery', 'NO-ACCOUNT');
     const compared = this.hasher.matches('recovery', normalized ?? 'INVALID', stored);
-    if (!(compared && normalized && user?.recoveryCodeHmac)) {
+    // T2-01: a code made in the last 24 hours is not yet a proof of anything (a session could have just made it), as for P01.
+    // It answers like a wrong code, so a number's answer never says whether it has an account or how old its code is.
+    const tooNew = !!user?.recoveryCodeCreatedAt && now.getTime() - user.recoveryCodeCreatedAt.getTime() < L.recoveryCodeProofAfterSeconds * 1000;
+    if (!(compared && normalized && user?.recoveryCodeHmac) || tooNew) {
       if (tries.attempts >= L.maxRecoveryAttempts) {
         if (user) await store.audit(user.id, 'RECOVERY_CODE_LOCKED', 'USER', user.id);
         return { ok: false, error: 'LOCKED', retryAfterSeconds: L.recoveryLockSeconds };
@@ -1497,8 +1519,11 @@ export class PhoneAuthService {
     const code = generateRecoveryCode();
     await store.setRecoveryCode(userId, this.hasher.hash('recovery', normalizeRecoveryCode(code)!), now);
     await store.audit(userId, replacing ? 'RECOVERY_CODE_REPLACED' : 'RECOVERY_CODE_CREATED', 'USER', userId);
-    if (replacing) this.sendSecurityAlert(user.phoneE164);
-    if (replacing) await this.emit({ type: 'recovery_code_changed', userId, patientProfileId: user.patientProfileId, at: now, currentDeviceId: deviceId });
+    // T2-01: the first code is alerted too (bell, push, WhatsApp), so the owner hears of a code someone made from a borrowed
+    // session. A brand-new account (first 15 minutes) is not alerted about its own onboarding.
+    const onboarding = !replacing && now.getTime() - user.createdAt.getTime() < 15 * 60_000;
+    if (!onboarding) this.sendSecurityAlert(user.phoneE164);
+    if (!onboarding) await this.emit({ type: 'recovery_code_changed', userId, patientProfileId: user.patientProfileId, at: now, currentDeviceId: deviceId });
     return { ok: true, code };
   }
 
@@ -1781,16 +1806,18 @@ export class PhoneAuthService {
   }
 }
 
-/** Whole years from a YYYY-MM-DD date to today (UTC); null for an invalid or future date. */
+/** Whole years from a YYYY-MM-DD date to today (the India date); null for an invalid or future date. */
 export function ageInYears(dateOfBirth: string, now: Date): number | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateOfBirth);
   if (!m) return null;
   const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
   const dob = new Date(Date.UTC(y, mo - 1, d));
   if (dob.getUTCFullYear() !== y || dob.getUTCMonth() !== mo - 1 || dob.getUTCDate() !== d) return null;
-  if (dob.getTime() > now.getTime() || y < 1900) return null;
-  let age = now.getUTCFullYear() - y;
-  const beforeBirthday = now.getUTCMonth() < mo - 1 || (now.getUTCMonth() === mo - 1 && now.getUTCDate() < d);
+  // T5-24: today is the India date (UTC+5:30), so a person born on this date is 18 from 00:00 IST, not from 05:30 IST.
+  const ist = new Date(now.getTime() + 330 * 60_000);
+  if (dob.getTime() > Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate()) || y < 1900) return null;
+  let age = ist.getUTCFullYear() - y;
+  const beforeBirthday = ist.getUTCMonth() < mo - 1 || (ist.getUTCMonth() === mo - 1 && ist.getUTCDate() < d);
   if (beforeBirthday) age -= 1;
   return age;
 }

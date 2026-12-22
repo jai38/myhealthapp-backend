@@ -110,7 +110,7 @@ export class FamilyAlerts {
   }
 
   /** The follow-up for one dose. Once per dose: the bell item's dedupe key stops a second one. Returns whether it was new. */
-  async notifyNotConfirmed(patientProfileId: string, dose: { courseId: string; scheduledAt: string; timeLabel: string }): Promise<boolean> {
+  async notifyNotConfirmed(patientProfileId: string, dose: { courseId: string; scheduledAt: string; timeLabel: string; scheduledDate?: string; scheduledTime?: string }): Promise<boolean> {
     const profile = await this.prisma.patientProfile.findUnique({ where: { id: patientProfileId }, select: { fullName: true } });
     const name = patientNameOrNull(profile?.fullName);
     const dedupeKey = `not_confirmed:${dose.courseId}:${dose.scheduledAt}`;
@@ -118,7 +118,7 @@ export class FamilyAlerts {
       const before = await tx.notification.count({ where: { patientProfileId, dedupeKey } });
       if (before > 0) return false;
       // Ids and a name only: never the medicine (the course id is an id).
-      await createItem(tx, { patientProfileId, type: 'family_not_confirmed', dedupeKey, courseId: dose.courseId, params: { name: name ?? '', timeLabel: dose.timeLabel } });
+      await createItem(tx, { patientProfileId, type: 'family_not_confirmed', dedupeKey, courseId: dose.courseId, params: { name: name ?? '', timeLabel: dose.timeLabel, ...(dose.scheduledDate && dose.scheduledTime ? { scheduledDate: dose.scheduledDate, scheduledTime: dose.scheduledTime } : {}) } });
       return true;
     });
     if (!fresh || !this.push.enabled) return fresh;
@@ -145,12 +145,12 @@ export class FamilyAlerts {
     const rows = await this.prisma.profileGrant.findMany({ where: { status: 'ACTIVE', alertDosesNotConfirmed: true }, select: { patientProfileId: true }, distinct: ['patientProfileId'] });
     let made = 0;
     for (const { patientProfileId } of rows) {
-      const today = await runAsPatient(patientProfileId, () => medicines.today(patientProfileId));
-      const doses = [...today.groups.flatMap((g) => g.doses), ...today.compact.flatMap((c) => c.doses)];
+      // T5-10: yesterday's doses too, so a dose at 22:00 or later is seen after midnight.
+      const doses = await runAsPatient(patientProfileId, () => medicines.dosesTodayAndYesterday(patientProfileId));
       for (const d of doses) {
         if (d.status !== 'NOT_CONFIRMED') continue;
         if (now.getTime() - Date.parse(d.scheduledAt) > NOT_CONFIRMED_LOOKBACK_MS) continue;
-        if (await this.notifyNotConfirmed(patientProfileId, { courseId: d.courseId, scheduledAt: d.scheduledAt, timeLabel: timeLabel(d.displayTime) })) made += 1;
+        if (await this.notifyNotConfirmed(patientProfileId, { courseId: d.courseId, scheduledAt: d.scheduledAt, timeLabel: timeLabel(d.displayTime), scheduledDate: d.scheduledDate, scheduledTime: d.scheduledTime })) made += 1;
       }
     }
     return made;
