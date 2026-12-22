@@ -5,6 +5,7 @@ import { HandwrittenTemplate } from './handwritten-templates.js';
 import { DAY, HOUR, MINUTE, addDays, isoDay, localDay, startOfUtcDay, zonedToUtc } from './time.js';
 import type { FutureData } from './future.js';
 import { isoToDate, localDate } from '../../modules/medicines/time.js';
+import { NOTICE_VERSIONS } from '../../modules/legal/notices.js';
 
 /** Every seeded account uses this domain. `.test` is reserved (RFC 2606): it can never be a real inbox. */
 export const SEED_EMAIL_DOMAIN = 'seed.ayoreni.test';
@@ -70,7 +71,7 @@ export interface World {
   grantEvents: Prisma.ProfileGrantEventCreateManyInput[];
   profileInvites: Prisma.ProfileInviteCreateManyInput[];
   emergencyContacts: Prisma.EmergencyContactCreateManyInput[];
-  /** Consent receipts (terms, health data). Only the random-account tool writes them. */
+  /** Consent receipts (terms, health data) for every account with a completed profile. AI reading is never granted. */
   consents: Prisma.ConsentRecordCreateManyInput[];
   files: Map<string, DocFile>;
   personas: PersonaSummary[];
@@ -245,6 +246,18 @@ export class WorldBuilder {
 
     this.world.personas.push({ email, persona: spec.persona, covers: spec.covers });
     return new Patient(this, { userId, profileId, email, tz, adherence: spec.adherence ?? 'good', createdAt: spec.createdAt, hasProfile: !spec.noProfile });
+  }
+
+  /**
+   * TERMS and HEALTH_DATA granted at the current registry versions, as a real receipt. AI reading gets no row (off).
+   * Without the health-data row the app asks for consent again on every sign-in (T5-02).
+   */
+  grantConsents(userId: string, acceptedAt: Date): void {
+    for (const kind of ['TERMS', 'HEALTH_DATA'] as const) {
+      const notice = NOTICE_VERSIONS.find((v) => v.kind === kind && v.current && v.language === 'en');
+      if (!notice) throw new Error(`No current ${kind} notice in the registry`);
+      this.world.consents.push({ id: this.rng.uuid(), userId, kind, version: notice.version, action: 'GRANTED', acceptedAt, textSha256: notice.textSha256, language: notice.language });
+    }
   }
 
   /**

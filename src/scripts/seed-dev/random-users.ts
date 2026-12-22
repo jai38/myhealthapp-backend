@@ -16,7 +16,6 @@ import { WorldBuilder, type World, type DocFile } from './builder.js';
 import type { CatalogMedicine } from './catalog.js';
 import { addCondition, addMeasurement, addRecord, checked, unchecked } from './asha-timeline.js';
 import { DAY, HOUR } from './time.js';
-import { NOTICE_VERSIONS } from '../../modules/legal/notices.js';
 
 export const RANDOM_FIRST_NUMBER = 100;
 export const RANDOM_LAST_NUMBER = 9999;
@@ -88,12 +87,7 @@ export function buildRandomUser(opts: RandomOptions, phone: string): World {
   const pid = p.info.profileId;
   const uid = p.info.userId;
 
-  // Consent: terms and health data granted at the current registry versions. AI reading is not granted: no row.
-  for (const kind of ['TERMS', 'HEALTH_DATA'] as const) {
-    const notice = NOTICE_VERSIONS.find((v) => v.kind === kind && v.current && v.language === 'en');
-    if (!notice) throw new Error(`No current ${kind} notice in the registry`);
-    w.consents.push({ id: rng.uuid(), userId: uid, kind, version: notice.version, action: 'GRANTED', acceptedAt: at(createdDays, 0.1), textSha256: notice.textSha256, language: notice.language });
-  }
+  b.grantConsents(uid, at(createdDays, 0.1));
 
   // Medicines with times; the doses are only what the person recorded (rules 14 and 15).
   const medCount = rng.int(0, 5);

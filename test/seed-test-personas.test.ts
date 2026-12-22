@@ -4,6 +4,7 @@ import { TEST_PERSONA_PHONES } from '../src/scripts/seed-dev/test-personas.js';
 import { SEED_EMAIL_DOMAIN } from '../src/scripts/seed-dev/builder.js';
 import { removeSeedUsers, writeWorld } from '../src/scripts/seed-dev/write.js';
 import { getPrismaClient } from '../src/modules/persistence/database.js';
+import { findNotice } from '../src/modules/legal/notices.js';
 import { sys, useDb } from './support/db.js';
 
 // Dev test-persona library: synthetic only. Doses follow rules 14 and 15.
@@ -30,6 +31,23 @@ describe('dev test personas', () => {
     expect(new Set(all).size).toBe(all.length);
     for (const p of all) expect(p).toMatch(/^\+9199999000(0\d|[0-9]{2})$/);
     for (const p of all) expect(Number((p as string).slice(-5))).toBeLessThan(100);
+  });
+
+  it('gives every account with a completed profile current TERMS and HEALTH_DATA receipts, and never AI reading', () => {
+    const complete = new Set(world.profiles.filter((p) => p.profileCompletedAt && p.userId).map((p) => p.userId));
+    for (const u of world.users) {
+      const rows = world.consents.filter((c) => c.userId === u.id);
+      expect(rows.map((c) => c.kind).sort()).toEqual(complete.has(u.id as string) ? ['HEALTH_DATA', 'TERMS'] : []);
+      for (const r of rows) {
+        const notice = findNotice(r.kind as 'TERMS' | 'HEALTH_DATA', r.version);
+        expect(r).toMatchObject({ action: 'GRANTED', textSha256: notice?.textSha256, language: notice?.language });
+        expect(notice?.current).toBe(true);
+      }
+    }
+    for (const phone of Object.values(TEST_PERSONA_PHONES).filter((p) => p !== TEST_PERSONA_PHONES.meera)) {
+      expect(complete.has(userOf(phone).id)).toBe(true);
+    }
+    expect(world.consents.some((c) => c.kind === 'AI_READING')).toBe(false);
   });
 
   it('Neha is empty', () => {
@@ -206,6 +224,8 @@ describe('dev test personas (database)', () => {
       const u = await sys(() => prisma.user.findUniqueOrThrow({ where: { phoneE164: phone }, include: { patientProfile: true } }));
       expect(u.patientProfile?.fullName).toBe(name);
       expect(u.patientProfile?.profileCompletedAt).toBeInstanceOf(Date);
+      const consents = await sys(() => prisma.consentRecord.findMany({ where: { userId: u.id } }));
+      expect(consents.map((c) => `${c.kind}:${c.action}`).sort()).toEqual(['HEALTH_DATA:GRANTED', 'TERMS:GRANTED']);
     }
     expect(await sys(() => prisma.healthRecord.count({ where: { splitFromRecordId: { not: null } } }))).toBe(2);
     expect(await sys(() => prisma.user.count({ where: { phoneE164: TEST_PERSONA_PHONES.meera } }))).toBe(0);
