@@ -443,6 +443,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
     it('ten parallel wrong recovery codes use exactly five tries', async () => {
       const first = await signIn(w, NUMBER, device(undefined, 'Old phone'));
       await request(w.app).post(`${API}/auth/recovery-code`).set('Authorization', `Bearer ${first.accessToken}`);
+      await request(w.app).post(`${API}/auth/recovery-code/confirm`).set('Authorization', `Bearer ${first.accessToken}`);
       const req = await requestCode(w);
       const v = await verify(w, req.body.data.requestId, w.sender.lastCodeFor(E164)!, device());
       const token = v.body.data.secondFactorToken;
@@ -699,6 +700,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       const rc = await request(w.app).post(`${API}/auth/recovery-code`).set('Authorization', `Bearer ${first.accessToken}`);
       expect(rc.status).toBe(201);
       expect(rc.headers['cache-control']).toBe('no-store');
+      await request(w.app).post(`${API}/auth/recovery-code/confirm`).set('Authorization', `Bearer ${first.accessToken}`);
       return { first, code: rc.body.data.recoveryCode as string };
     }
 

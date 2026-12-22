@@ -586,7 +586,9 @@ export class PhoneAuthService {
 
     // A new device for an existing account (P2).
     const inactive = this.isInactive(user, now);
-    if (user.recoveryCodeHmac) {
+    // T3-34: only a code the person confirmed saving is asked for. One that was shown and skipped counts as no code, or
+    // they would be locked out by a code they never kept.
+    if (recoveryCodeState(user) === 'set') {
       const token = randomToken();
       await store.createChallenge({
         userId: user.id,
