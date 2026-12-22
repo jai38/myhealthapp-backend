@@ -528,12 +528,22 @@ export class PhoneAuthService {
       try {
         const row = await this.opts.store.getOtpRequest(input.requestId);
         const user = row ? await this.opts.store.findUserByPhone(row.phoneE164) : null;
-        if (user && (await this.opts.family.claimAvailable(user))) return { ok: true, result: { ...out.result, claimAvailable: true } };
+        if (user && (await this.claimWaiting(user))) return { ok: true, result: { ...out.result, claimAvailable: true } };
       } catch {
         console.error(JSON.stringify({ level: 'warn', event: 'claim_available_failed' }));
       }
     }
     return out;
+  }
+
+  /** Is a turning-18 handover waiting for this account's number? Best effort: a failure reads as no. */
+  private async claimWaiting(user: PhoneUserRow): Promise<boolean> {
+    try {
+      return (await this.opts.family?.claimAvailable(user)) ?? false;
+    } catch {
+      console.error(JSON.stringify({ level: 'warn', event: 'claim_available_failed' }));
+      return false;
+    }
   }
 
   private async verifyCodeInner(input: { requestId: string; code: string; device: DeviceInfo }): Promise<VerifyCodeResult> {
@@ -1676,6 +1686,7 @@ export class PhoneAuthService {
     const supportReference = await store.ensureSupportReference(userId);
     return {
       ...summary,
+      ...(user && (await this.claimWaiting(user)) ? { claimAvailable: true } : {}),
       accountState: user?.accountState ?? ('ACTIVE' as AccountState),
       // Left out until recorded, and while the latest answer is a withdrawal (the person must agree again).
       ...(health && health.action === 'GRANTED' ? { healthDataConsent: { version: health.version, recordedAt: health.acceptedAt.toISOString() } } : {}),

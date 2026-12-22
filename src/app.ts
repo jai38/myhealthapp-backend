@@ -272,7 +272,8 @@ export const createApp = (options?: AppOptions): Express => {
   const familyAlerts = asSystem(new FamilyAlerts(getPrismaClient(), { push: options?.pushSender ?? pushSenderFromToken(env.EXPO_ACCESS_TOKEN), now: options?.now }));
   phoneAuth.attachFamily({
     onNewUser: (user) => familyService.onNewUser(user),
-    claimAvailable: (user) => familyService.claimAvailable(user),
+    // With family profiles off, POST /auth/claim is 404, so nothing is offered.
+    claimAvailable: async (user) => familyEnabled && (await familyService.claimAvailable(user)),
   });
   app.locals.familyService = familyService;
   app.locals.familyAlerts = familyAlerts;

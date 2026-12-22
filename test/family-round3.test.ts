@@ -267,6 +267,76 @@ describe('R3-02: two invites on a contested profile, and a window to object', ()
   });
 });
 
+describe('follow-ups: invitesLeft and claimAvailable on the account', () => {
+  const ended = async (w: FamilyWorld, g: Person) => (await w.api('get', `${API}/family/managed`, g)).body.data.endedAtEighteen[0];
+  const account = async (w: FamilyWorld, s: { token: string }) => (await w.api('get', `${API}/auth/account`, s)).body.data;
+
+  it('invitesLeft is null until the guardian is objected to, then counts down to 0, and null again when left alone', async () => {
+    const w = world();
+    const a = await named(w, 'Asha Test');
+    const b = await named(w, 'Dev Test');
+    const pid = await child([a, b]);
+    await start(w, a, pid, nextPhone());
+    expect((await ended(w, a)).invitesLeft).toBeNull();
+    expect((await object(w, b, pid)).status).toBe(200);
+    expect((await ended(w, a)).invitesLeft).toBe(2);
+    // The one who objected is not capped.
+    expect((await ended(w, b)).invitesLeft).toBeNull();
+    await start(w, a, pid, nextPhone());
+    expect((await ended(w, a)).invitesLeft).toBe(1);
+    await start(w, a, pid, nextPhone());
+    expect((await ended(w, a)).invitesLeft).toBe(0);
+    await sys(() => db().profileGrant.deleteMany({ where: { patientProfileId: pid, granteeUserId: b.userId } }));
+    expect((await ended(w, a)).invitesLeft).toBeNull();
+  });
+
+  it('an already signed-in person sees claimAvailable on GET /auth/account while an invite waits', async () => {
+    const w = world();
+    const g = await named(w, 'Asha Test');
+    const pid = await child([g]);
+    const phone = nextPhone();
+    const s = await signInOn(w, phone);
+    expect(await account(w, s)).not.toHaveProperty('claimAvailable');
+    const h = await start(w, g, pid, phone);
+    expect((await account(w, s)).claimAvailable).toBe(true);
+    expect(await account(w, g)).not.toHaveProperty('claimAvailable');
+    w.advance(24 * HOURS);
+    expect((await claim(w, s, h.body.data.handoverCode)).status).toBe(200);
+  });
+
+  it('stops saying so once the handover is cancelled or has expired', async () => {
+    const w = world();
+    const g = await named(w, 'Asha Test');
+    const pid = await child([g]);
+    const phone = nextPhone();
+    const s = await signInOn(w, phone);
+    await start(w, g, pid, phone);
+    await w.api('delete', `${API}/family/children/${pid}/handover`, g);
+    expect(await account(w, s)).not.toHaveProperty('claimAvailable');
+    await start(w, g, pid, phone);
+    await sys(() => db().profileClaim.updateMany({ where: { patientProfileId: pid, status: 'PENDING' }, data: { expiresAt: new Date(0) } }));
+    expect(await account(w, s)).not.toHaveProperty('claimAvailable');
+  });
+
+  it('the claim it leads to is still refused on a guardian phone, and for an account that holds health data', async () => {
+    const w = world();
+    const g = await named(w, 'Asha Test');
+    const pid = await child([g]);
+    const phone = nextPhone();
+    const h = await start(w, g, pid, phone);
+    const onGuardians = await signInOn(w, phone, g.installId);
+    w.advance(24 * HOURS);
+    expect((await account(w, onGuardians)).claimAvailable).toBe(true);
+    expect((await claim(w, onGuardians, h.body.data.handoverCode)).body.error.code).toBe('CLAIM_NOT_ALLOWED_FROM_THIS_PHONE');
+    const own = await signInOn(w, phone);
+    const user = await sys(() => db().user.findFirstOrThrow({ where: { phoneE164: phone }, include: { patientProfile: true } }));
+    await sys(() => db().allergy.create({ data: { patientProfileId: user.patientProfile!.id, allergenAsTyped: 'Testallergen' } as any }));
+    expect((await claim(w, own, h.body.data.handoverCode)).body.error.code).toBe('CLAIM_ACCOUNT_EXISTS');
+    expect((await profileOf(pid)).userId).toBeNull();
+    expect(await account(w, own)).not.toHaveProperty('claimAvailable');
+  });
+});
+
 describe('R3-03: finished sign-up details give way to the claimed profile', () => {
   const account = (w: FamilyWorld, s: { token: string }) => w.api('put', `${API}/auth/account`, s, { fullName: 'Riya Own', dateOfBirth: '2007-02-02', gender: 'OTHER', healthDataConsentVersion: '2026-11-health-data-v1' });
 

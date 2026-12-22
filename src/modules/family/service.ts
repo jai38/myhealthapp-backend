@@ -910,9 +910,11 @@ export class FamilyService {
     for (const g of links) {
       if (!guardianAccessEnded(g.patientProfile.dateOfBirth, now)) continue;
       const c = await this.prisma.profileClaim.findFirst({ where: { patientProfileId: g.patientProfileId, status: 'PENDING', expiresAt: { gt: now } } });
+      const others = await this.prisma.profileGrant.count({ where: { patientProfileId: g.patientProfileId, ...GUARDIAN_LINK, granteeUserId: { not: userId } } });
       out.push({
         profileId: g.patientProfileId,
         name: patientNameOrNull(g.patientProfile.fullName),
+        invitesLeft: await this.invitesLeft(this.prisma, userId, g.patientProfileId, others),
         claimStatus: c ? ('INVITE_SENT' as const) : ('NOT_CLAIMED' as const),
         phoneMasked: c?.phoneMasked ?? null,
         inviteExpiresAt: c?.expiresAt.toISOString() ?? null,
@@ -1209,8 +1211,9 @@ export class FamilyService {
       const pending = await tx.profileClaim.findFirst({ where: { patientProfileId: profileId, status: 'PENDING', expiresAt: { gt: now } }, select: { initiatedByUserId: true } });
       if (pending && pending.initiatedByUserId !== userId) throw new FamilyError(409, 'HANDOVER_PENDING', 'A handover is already waiting for this profile', { startedByYou: false });
       const others = await tx.profileGrant.count({ where: { patientProfileId: profileId, ...GUARDIAN_LINK, granteeUserId: { not: userId } } });
-      const contested = others > 0 && (await tx.auditEvent.count({ where: { patientProfileId: profileId, action: OBJECTED_AT_18, resourceId: userId } })) > 0;
-      if (contested && (await tx.auditEvent.count({ where: { userId, patientProfileId: profileId, action: STARTED_CONTESTED } })) >= LIM.maxInvitesAfter18) {
+      const left = await this.invitesLeft(tx, userId, profileId, others);
+      const contested = left !== null;
+      if (left === 0) {
         throw new FamilyError(409, 'INVITE_LIMIT_REACHED', 'You have sent all the handover invites allowed for this profile', { max: LIM.maxInvitesAfter18 });
       }
       // The starter starts again: the old code stops working at once.
@@ -1252,6 +1255,16 @@ export class FamilyService {
       canCancel: mine,
       canObject: !mine && !cannotObject,
     };
+  }
+
+  /**
+   * R3-02: how many claim invites this former guardian may still send. Null when no cap applies: there is no other former
+   * guardian, or nobody has objected (from the birthday) to an invite of theirs.
+   */
+  private async invitesLeft(db: Tx | PrismaClient, userId: string, profileId: string, others: number): Promise<number | null> {
+    if (others === 0 || (await db.auditEvent.count({ where: { patientProfileId: profileId, action: OBJECTED_AT_18, resourceId: userId } })) === 0) return null;
+    const used = await db.auditEvent.count({ where: { userId, patientProfileId: profileId, action: STARTED_CONTESTED } });
+    return Math.max(0, LIM.maxInvitesAfter18 - used);
   }
 
   private async objectionUsed(db: Tx | PrismaClient, userId: string, profileId: string): Promise<boolean> {
@@ -1297,7 +1310,7 @@ export class FamilyService {
     return this.endHandover(userId, profileId, false);
   }
 
-  /** Is a handover waiting for this number? (the sign-in reply's `claimAvailable`) */
+  /** Is a handover waiting for this number? (`claimAvailable` on the sign-in reply and on GET /auth/account) */
   async claimAvailable(user: { id: string; phoneE164: string }): Promise<boolean> {
     if (await this.isReviewerAccount(user.id)) return false;
     const n = await this.prisma.profileClaim.count({ where: { phoneHmac: this.opts.phoneAuth.phoneHash(user.phoneE164), status: 'PENDING', expiresAt: { gt: this.now() } } });

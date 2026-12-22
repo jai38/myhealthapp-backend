@@ -766,6 +766,7 @@ export function createPhoneAccountRouter(
           accountState: summary.accountState,
           aiReading: summary.aiReading,
           supportReference: summary.supportReference,
+          ...(summary.claimAvailable ? { claimAvailable: true } : {}),
           ...(summary.healthDataConsent ? { healthDataConsent: summary.healthDataConsent } : {}),
           ...(summary.termsConsent ? { termsConsent: summary.termsConsent } : {}),
           ...(waiting ? { deletionWaiting: waiting } : {}),
