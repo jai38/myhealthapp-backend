@@ -176,7 +176,7 @@ describe('Plan v2 Phase 7 T1: reconcile, tasks and allergy detail', () => {
       const data = await reconcileOf(a, recordId);
       const lineA = lineByName(data, 'Testmed A');
       expect(lineA.labels.map((l: any) => l.code)).toEqual(['dose_different']);
-      expect(lineA.comparison.now).toMatchObject({ nameAsWritten: 'Testmed A', strength: '500 mg', status: 'ACTIVE', schedule: { times: ['08:00', '20:00'], remindersOn: false } });
+      expect(lineA.comparison.now).toMatchObject({ nameAsWritten: 'Testmed A', strength: '500 mg', status: 'ACTIVE', schedule: { times: ['08:00', '20:00'], remindersOn: true } });
       expect(lineA.comparison.thisPrescription).toMatchObject({ strength: '250 mg', frequency: 'twice a day' });
       expect(lineA.comparison.differences).toEqual(['strength']);
       expect(lineA.allowedDecisions).toEqual(['keep_existing', 'change', 'record_only', 'decide_later']);
@@ -277,7 +277,7 @@ describe('Plan v2 Phase 7 T1: reconcile, tasks and allergy detail', () => {
   });
 
   describe('confirm: tracking, times and reminders (D3, D4, D6)', () => {
-    it('track makes one ACTIVE course with the times the person chose, reminders off, no intake entries', async () => {
+    it('track makes one ACTIVE course with the times the person chose, reminders on by default, no intake entries', async () => {
       const { recordId } = await seed(a, 'prescription', [med('Testmed A', { timing: 'after breakfast', duration: '8 weeks' })]);
       const line = (await reconcileOf(a, recordId)).medicines[0];
       const res = await confirm(a, recordId, [track(line, { times: ['09:30', '21:00'] })]);
@@ -287,7 +287,7 @@ describe('Plan v2 Phase 7 T1: reconcile, tasks and allergy detail', () => {
       const course = (await as(a).get(`/courses/${r.courseId}`)).body.data;
       expect(course).toMatchObject({ nameAsWritten: 'Testmed A', normalizedMedicineName: null, strength: '500 mg', amountPerDose: '1 tablet', status: 'ACTIVE', source: 'PRESCRIBED', suggestedBy: 'DOCTOR' });
       // Times are exactly the person's: the prescribed timing is a hint and the duration never becomes an end date.
-      expect(course.schedule).toMatchObject({ times: ['09:30', '21:00'], endDate: null, remindersOn: false, startDate: '2026-12-11' });
+      expect(course.schedule).toMatchObject({ times: ['09:30', '21:00'], endDate: null, remindersOn: true, startDate: '2026-12-11' });
       expect((await counts()).intakes).toBe(0);
       // It is on Today and nowhere else yet; no dose is Taken.
       const today = (await as(a).get(`/today?timeZone=${KOLKATA}`)).body.data;
@@ -298,13 +298,13 @@ describe('Plan v2 Phase 7 T1: reconcile, tasks and allergy detail', () => {
       expect(again.currentUse.answeredAt).toBe(clock.toISOString());
     });
 
-    it('stores the reminder switch only when the person turns it on', async () => {
+    it('keeps reminders off when the person turns them off', async () => {
       const { recordId } = await seed(a, 'prescription', [med('Testmed A'), med('Testmed B')]);
       const data = await reconcileOf(a, recordId);
-      const res = await confirm(a, recordId, [track(lineByName(data, 'Testmed A'), { times: ['09:00'] }), track(lineByName(data, 'Testmed B'), { times: ['10:00'], remindersOn: true })]);
+      const res = await confirm(a, recordId, [track(lineByName(data, 'Testmed A'), { times: ['09:00'] }), track(lineByName(data, 'Testmed B'), { times: ['10:00'], remindersOn: false })]);
       const [ra, rb] = res.body.data.results;
-      expect((await as(a).get(`/courses/${ra.courseId}`)).body.data.schedule.remindersOn).toBe(false);
-      expect((await as(a).get(`/courses/${rb.courseId}`)).body.data.schedule.remindersOn).toBe(true);
+      expect((await as(a).get(`/courses/${ra.courseId}`)).body.data.schedule.remindersOn).toBe(true);
+      expect((await as(a).get(`/courses/${rb.courseId}`)).body.data.schedule.remindersOn).toBe(false);
     });
 
     it('never invents times: a track with no schedule, no times, or a prescribed timing in place of times is refused and creates nothing', async () => {

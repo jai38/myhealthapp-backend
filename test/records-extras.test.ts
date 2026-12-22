@@ -288,7 +288,7 @@ describe('B2: exact-copy answer, linked records, reminders on medicine lines', (
 
       const res = await decideAll(a, recordId, before, {
         'Testmed A': { decision: 'track', schedule: { times: ['09:00'], remindersOn: true } },
-        'Testmed B': { decision: 'track', schedule: { times: ['10:00'] } },
+        'Testmed B': { decision: 'track', schedule: { times: ['10:00'], remindersOn: false } },
         'Testmed C': { decision: 'record_only' },
         'Testmed D': { decision: 'decide_later' },
       });

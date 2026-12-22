@@ -626,7 +626,7 @@ model ScheduleVersion {
   effectiveFrom    DateTime? @map("effective_from")
   /// Set once, when a pause, stop or completion closes this version (the version stops governing doses from then).
   effectiveUntil   DateTime? @map("effective_until")
-  /// Phase 7 D6: the person's reminder switch, stored only (off unless they turn it on). Delivery is Phase 8.
+  /// The person's reminder switch. The service starts a timed schedule with it on (the column default is not used).
   remindersOn      Boolean   @default(false) @map("reminders_on")
   /// Phase 8 D6: for "every few hours", remind at every dose or only the first one of the day. every_dose | first_dose.
   everyHoursReminder String  @default("every_dose") @map("every_hours_reminder")
@@ -750,7 +750,7 @@ model Device {
   createdAt     DateTime  @default(now()) @map("created_at")
   lastSeenAt    DateTime  @default(now()) @map("last_seen_at")
   revokedAt     DateTime? @map("revoked_at")
-  /// Phase 8 D7: "Reminders on this phone". The first phone where a reminder is turned on gets it on; any other phone starts off.
+  /// "Reminders on this phone". A phone signing in while none has it takes it; any other phone starts off.
   remindersEnabled Boolean @default(false) @map("reminders_enabled")
   /// Phase 12: with false (the default) the lock-screen text of a notification is generic and names nobody.
   lockScreenNames  Boolean @default(false) @map("lock_screen_names")

@@ -59,14 +59,14 @@ describe('POST /courses/:id/start', () => {
     });
   const todayDoses = async () => (await as(a).get(`/today?timeZone=${ZONE}`)).body.data.groups.flatMap((g: any) => g.doses) as any[];
 
-  it('starts the same course: ACTIVE, first version, STARTED event on the start date, doses on Today, reminders off', async () => {
+  it('starts the same course: ACTIVE, first version, STARTED event on the start date, doses on Today, reminders on by default', async () => {
     const id = await inactive();
     const res = await as(a).post(`/courses/${id}/start`, { schedule: { times: ['08:00', '20:00'], startDate: '2026-12-11', timeZone: ZONE } });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.data.id).toBe(id);
     expect(res.body.data.status).toBe('ACTIVE');
     expect(res.body.data.schedule.times).toEqual(['08:00', '20:00']);
-    expect(res.body.data.schedule.remindersOn).toBe(false);
+    expect(res.body.data.schedule.remindersOn).toBe(true);
     expect(res.body.data.scheduleVersions).toHaveLength(1);
     const events = await sys(() => getPrismaClient().courseEvent.findMany({ where: { courseId: id } }));
     expect(events.map((e) => e.type)).toEqual(['STARTED']);
