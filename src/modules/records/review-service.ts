@@ -110,6 +110,11 @@ export class ReviewService {
     return tx.healthRecord.findFirst({ where: { id, patientProfileId: pid, deletedAt: null } });
   }
 
+  /** Holds the record's row until the transaction ends, so a double tap on a change of the whole record runs one at a time. */
+  private async lockRecord(tx: Tx, recordId: string): Promise<void> {
+    await tx.$queryRaw`SELECT 1 FROM health_records WHERE id = ${recordId}::uuid FOR UPDATE`;
+  }
+
   private async current(tx: Tx, recordId: string): Promise<ReadingRow | null> {
     return tx.recordReading.findFirst({ where: { recordId, supersededAt: null }, include: readingInclude });
   }
@@ -144,6 +149,7 @@ export class ReviewService {
   async confirmType(userId: string, pid: string, recordId: string, input: { type: DocumentType; removeRestriction?: boolean }): Promise<Out<ReadingDto>> {
     const kicks: Array<{ id: string }> = [];
     const out = await runTransaction(this.prisma, async (tx) => {
+      await this.lockRecord(tx, recordId);
       const record = await this.record(tx, pid, recordId);
       if (!record) return NOT_FOUND;
       const cur = await this.current(tx, recordId);
@@ -221,6 +227,7 @@ export class ReviewService {
   async split(userId: string, pid: string, recordId: string, segments: SplitSegment[]): Promise<Out<RecordDetail[]>> {
     const kicks: string[] = [];
     const out = await runTransaction(this.prisma, async (tx) => {
+      await this.lockRecord(tx, recordId);
       const record = await tx.healthRecord.findFirst({ where: { id: recordId, patientProfileId: pid, deletedAt: null }, include: { pages: { orderBy: { position: 'asc' }, include: { document: true } } } });
       if (!record) return NOT_FOUND;
       if (record.savedAt) return fail(409, 'ALREADY_SAVED', 'A saved record is not split');
@@ -289,10 +296,11 @@ export class ReviewService {
       // D15: any change to an item moves the record's updatedAt. The record is locked and compared with the person's If-Match
       // before anything is written, so a stale header writes nothing.
       await assertFresh(tx, 'health_records', recordId, opts.ifMatch);
+      const type = typeOrNull(record.documentType);
+      // T1-23: an unconfirmed type is the answer even when nothing was read (AI reading off).
+      if (!type) return fail(409, 'TYPE_NOT_CONFIRMED', 'Confirm the document type first');
       const reading = await this.current(tx, recordId);
       if (!reading) return NOT_FOUND;
-      const type = typeOrNull(record.documentType);
-      if (!type) return fail(409, 'TYPE_NOT_CONFIRMED', 'Confirm the document type first');
       if (!opts.allowWhileReading && (reading.status === 'queued' || reading.status === 'reading')) return fail(409, 'READING_IN_PROGRESS', 'Reading is still running');
       const out = await fn({ tx, record, type, reading });
       if (!out.ok) return out;

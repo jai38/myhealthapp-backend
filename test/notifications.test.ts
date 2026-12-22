@@ -192,6 +192,7 @@ describe('Phase 8 T1: notifications', () => {
       expect((await feed(c, first)).count).toBe(0); // a first phone is not "a new phone"
       // The account has a recovery code, so a new phone must use it.
       const code = (await request(c.app).post(`${API}/auth/recovery-code`).set(bearer(first))).body.data.recoveryCode;
+      await request(c.app).post(`${API}/auth/recovery-code/confirm`).set(bearer(first));
       expect((await request(c.app).put(`${API}/auth/devices/current/push-token`).set(bearer(first)).send({ token: TOKEN1 })).status).toBe(200);
 
       const newDev = device('New phone', 'Pixel 7');

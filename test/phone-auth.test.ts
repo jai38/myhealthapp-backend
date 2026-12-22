@@ -443,6 +443,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
     it('ten parallel wrong recovery codes use exactly five tries', async () => {
       const first = await signIn(w, NUMBER, device(undefined, 'Old phone'));
       await request(w.app).post(`${API}/auth/recovery-code`).set('Authorization', `Bearer ${first.accessToken}`);
+      await request(w.app).post(`${API}/auth/recovery-code/confirm`).set('Authorization', `Bearer ${first.accessToken}`);
       const req = await requestCode(w);
       const v = await verify(w, req.body.data.requestId, w.sender.lastCodeFor(E164)!, device());
       const token = v.body.data.secondFactorToken;
@@ -580,12 +581,59 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       expect(r1.status).toBe(200);
       const next = r1.body.data.session.refreshToken;
       expect(next).not.toBe(s.refreshToken);
+      // T3-08: past the grace window a replaced token is reuse.
+      advance(w, 61);
 
       const reuse = await request(w.app).post(`${API}/auth/refresh`).send({ refreshToken: s.refreshToken });
       expect(reuse.status).toBe(401);
       const afterTheft = await request(w.app).post(`${API}/auth/refresh`).send({ refreshToken: next });
       expect(afterTheft.status).toBe(401);
       expect((await db.auditEvents()).map((e) => e.action)).toContain('REFRESH_TOKEN_REUSE_DETECTED');
+    });
+
+    // T3-08 / T1-04: a lost reply, or the same refresh sent twice, must not sign the phone out.
+    const refresh = (w: World, refreshToken: string) => request(w.app).post(`${API}/auth/refresh`).send({ refreshToken });
+    const me = (w: World, accessToken: string) => request(w.app).get(`${API}/auth/me`).set('Authorization', `Bearer ${accessToken}`);
+
+    it('gives the same new pair again for 60 seconds while the new token is unused', async () => {
+      // The access token is dated from the rotation and checked against the real time.
+      w.clock.now = new Date();
+      const s = await signIn(w);
+      const first = await refresh(w, s.refreshToken);
+      expect(first.status).toBe(200);
+      advance(w, 60);
+      const again = await refresh(w, s.refreshToken);
+      expect(again.status).toBe(200);
+      expect(again.body.data.session).toEqual(first.body.data.session);
+      expect((await me(w, again.body.data.session.accessToken)).status).toBe(200);
+      expect((await refresh(w, first.body.data.session.refreshToken)).status).toBe(200);
+      expect((await db.auditEvents()).map((e) => e.action)).not.toContain('REFRESH_TOKEN_REUSE_DETECTED');
+    });
+
+    it('two refreshes at once both succeed with the same token, and the session carries on', async () => {
+      const s = await signIn(w);
+      const [a, b] = await Promise.all([refresh(w, s.refreshToken), refresh(w, s.refreshToken)]);
+      expect([a.status, b.status]).toEqual([200, 200]);
+      expect(a.body.data.session.refreshToken).toBe(b.body.data.session.refreshToken);
+      expect((await refresh(w, a.body.data.session.refreshToken)).status).toBe(200);
+    });
+
+    it('reuse after the new token was used ends the family, inside the window too, and its access tokens stop at once', async () => {
+      const s = await signIn(w);
+      const one = (await refresh(w, s.refreshToken)).body.data.session;
+      const two = (await refresh(w, one.refreshToken)).body.data.session;
+      expect((await refresh(w, s.refreshToken)).status).toBe(401);
+      expect((await refresh(w, two.refreshToken)).status).toBe(401);
+      for (const token of [s.accessToken, one.accessToken, two.accessToken]) expect((await me(w, token)).status).toBe(401);
+      expect((await db.auditEvents()).map((e) => e.action)).toContain('REFRESH_TOKEN_REUSE_DETECTED');
+    });
+
+    it('logout ends the access token at once, and no grace replay brings the session back', async () => {
+      const s = await signIn(w);
+      const one = (await refresh(w, s.refreshToken)).body.data.session;
+      await request(w.app).post(`${API}/auth/logout`).send({ refreshToken: one.refreshToken });
+      expect((await me(w, one.accessToken)).status).toBe(401);
+      expect((await refresh(w, s.refreshToken)).status).toBe(401);
     });
 
     it('lists devices and revokes one; its tokens stop working at once', async () => {
@@ -652,6 +700,7 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       const rc = await request(w.app).post(`${API}/auth/recovery-code`).set('Authorization', `Bearer ${first.accessToken}`);
       expect(rc.status).toBe(201);
       expect(rc.headers['cache-control']).toBe('no-store');
+      await request(w.app).post(`${API}/auth/recovery-code/confirm`).set('Authorization', `Bearer ${first.accessToken}`);
       return { first, code: rc.body.data.recoveryCode as string };
     }
 

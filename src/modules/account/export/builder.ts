@@ -136,7 +136,7 @@ export function readme(d: ExportData): string {
     d.includeGenetic
       ? 'Genetic reports are included, as you asked.'
       : d.excludedRestrictedCount > 0
-        ? `${d.excludedRestrictedCount} genetic ${d.excludedRestrictedCount === 1 ? 'report was' : 'reports were'} not included. Ask for a new file with them switched on.`
+        ? `${d.excludedRestrictedCount} genetic ${d.excludedRestrictedCount === 1 ? 'report was' : 'reports were'} not included. A PDF that one of them was cut from is left out whole. Ask for a new file with them switched on.`
         : 'Genetic reports are not included. You can include them when you ask for a new file. You have none saved now.',
     '',
     'Keep this file safe. It holds your health information. Once it is saved or shared, Ayoreni cannot protect it.',

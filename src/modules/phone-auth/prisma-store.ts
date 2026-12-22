@@ -112,6 +112,12 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
     return this.prisma.otpRequest.count({ where: channel ? { ...base, channel } : base });
   }
 
+  async nthOtpRequestTime(key: CountKey, since: Date, skip: number, channel?: OtpChannel): Promise<Date | null> {
+    const base = key === 'all' ? { createdAt: { gte: since } } : { ...key, createdAt: { gte: since } };
+    const row = await this.prisma.otpRequest.findFirst({ where: channel ? { ...base, channel } : base, orderBy: { createdAt: 'asc' }, skip, select: { createdAt: true } });
+    return row?.createdAt ?? null;
+  }
+
   async otpRequestsForNumber(phoneHmac: string, since: Date) {
     return this.prisma.otpRequest.findMany({
       where: { phoneHmac, createdAt: { gte: since } },
@@ -577,9 +583,19 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
     return this.prisma.refreshToken.findUnique({ where: { tokenHash } });
   }
 
-  async claimRefreshToken(id: string, now: Date): Promise<boolean> {
-    const updated = await this.prisma.refreshToken.updateMany({ where: { id, revokedAt: null }, data: { revokedAt: now } });
-    return updated.count === 1;
+  async rotateRefreshToken(id: string, now: Date, next: Omit<RefreshRow, 'id' | 'revokedAt'>): Promise<boolean> {
+    return runTransaction(this.prisma, async (tx) => {
+      // The row lock makes a second rotation wait here, then find nothing to claim once the replacement is committed.
+      const updated = await tx.refreshToken.updateMany({ where: { id, revokedAt: null }, data: { revokedAt: now } });
+      if (updated.count !== 1) return false;
+      await tx.refreshToken.create({ data: next });
+      return true;
+    });
+  }
+
+  async hasLiveRefreshToken(familyId: string): Promise<boolean> {
+    if (!isUuid(familyId)) return false;
+    return (await this.prisma.refreshToken.findFirst({ where: { familyId, revokedAt: null }, select: { id: true } })) !== null;
   }
 
   async revokeFamily(familyId: string, now: Date): Promise<void> {

@@ -5,6 +5,7 @@ import type { HealthProfileService } from './service.js';
 import { requireUuidParams } from '../../middleware/ids.js';
 import { readIfMatch } from '../../middleware/if-match.js';
 import { matchAllergies, mostSevere, type AllergyFacts } from './allergy-matcher.js';
+import { indiaDate } from '../family/service.js';
 
 const oneDecimal = (n: number) => Number.isFinite(n) && Math.round(n * 10) / 10 === n;
 const measuredValue = z.number().positive().refine(oneDecimal, 'At most one decimal place');
@@ -26,6 +27,12 @@ const reactionFields = {
     .object({ year: z.number().int().min(1900).max(2200).nullable().optional(), month: z.number().int().min(1).max(12).nullable().optional() })
     .strict()
     .refine((w) => w.month == null || w.year != null, 'A month needs a year')
+    // T1-10: the same rule as conditions. The month is India's.
+    .refine((w) => {
+      if (w.year == null) return true;
+      const [year, month] = indiaDate(new Date()).split('-').map(Number) as [number, number];
+      return w.year < year || (w.year === year && (w.month ?? 0) <= month);
+    }, 'The date can’t be in the future')
     .nullable()
     .optional(),
   whatWasDone: z.enum(['STOPPED_IT', 'TREATED_BY_DOCTOR', 'HOSPITAL_VISIT', 'NOTHING', 'OTHER']).nullable().optional(),

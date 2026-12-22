@@ -577,6 +577,14 @@ describe('B3-9: the handover', () => {
     // The young adult cannot claim before the birthday, even with the right details.
     const s = await signInEmpty(w, phone);
     expect(s.claimAvailable).toBe(true);
+    // T1-12: without the code, or with a wrong one, nothing tells the birthday.
+    const noCode = await w.api('post', `${API}/auth/claim`, { token: s.token }, { dateOfBirth: '2009-01-01' });
+    expect(noCode.body.error.code).toBe('HANDOVER_CODE_REQUIRED');
+    const wrong = await w.api('post', `${API}/auth/claim`, { token: s.token }, { dateOfBirth: '2009-01-01', handoverCode: 'AAAAAAAA' });
+    expect(wrong.body.error.code).toBe('WRONG_DATE_OF_BIRTH');
+    expect(JSON.stringify(wrong.body)).not.toContain('2027-01-01');
+    // Correct early tries are handed back: asking again and again never cancels the handover.
+    for (let i = 0; i < 4; i++) await w.api('post', `${API}/auth/claim`, { token: s.token }, { dateOfBirth: '2009-01-01', handoverCode: h.body.data.handoverCode });
     const early = await w.api('post', `${API}/auth/claim`, { token: s.token }, { dateOfBirth: '2009-01-01', handoverCode: h.body.data.handoverCode });
     expect(early.status).toBe(422);
     expect(early.body.error).toMatchObject({ code: 'NOT_YET_18', details: { availableOn: '2027-01-01' } });

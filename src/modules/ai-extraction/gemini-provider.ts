@@ -71,7 +71,7 @@ export class GeminiReadingProvider implements ReadingProvider {
   constructor(apiKey: string, model: string = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL) {
     this.apiKey = apiKey.trim();
     this.model = model;
-    this.providerName = `gemini-${model}`;
+    this.providerName = model.startsWith('gemini-') ? model : `gemini-${model}`;
   }
 
   async classify(input: ReadingInput): Promise<unknown> {

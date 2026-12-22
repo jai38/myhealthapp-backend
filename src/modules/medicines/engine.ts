@@ -148,7 +148,9 @@ export function doseStatus(slot: Slot, nextSlot: Slot | undefined, entry: EntryF
 export function nextDoseAfter(versions: readonly VersionFacts[], now: Date, pauses: readonly PauseSpan[] = []): Slot | null {
   const v = latestVersion(versions);
   if (!v || v.asNeeded) return null;
-  const from = addDays(localDate(now, v.timeZone), -1);
+  // T1-20: a course that starts far ahead is searched from its start date, not from today.
+  const yesterday = addDays(localDate(now, v.timeZone), -1);
+  const from = v.startDate > yesterday ? v.startDate : yesterday;
   const horizon = addDays(from, 400);
   const last = v.endDate !== null && v.endDate < horizon ? v.endDate : horizon;
   // Walk in short windows so a long course does not build a long list.

@@ -186,7 +186,10 @@ export class HealthProfileService {
       return { ok: true, value: allergyView(row), created: false };
     }
     // The store also sets the status to HAS_ALLERGIES: saving an allergy answers the question.
-    const row = await this.store.createAllergy(patientProfileId, { ...(checked.value as AllergyInput), reactions: reactionsOf(input, checked.value, false) }, userId);
+    const row = await this.store.createAllergy(patientProfileId, { ...(checked.value as AllergyInput), reactions: reactionsOf(input, checked.value, false) }, userId, (active) =>
+      findSameName(active, checked.value.allergenAsTyped!, checked.value.matchedName ?? null),
+    );
+    if ('alreadyListed' in row) return alreadyListed(row.alreadyListed);
     return { ok: true, value: allergyView(row), created: true };
   }
 

@@ -88,6 +88,8 @@ const AccountSchema = z
     /** EG-01: optional opt-in to AI reading of documents. Left out or false: reading stays off. */
     aiReading: z.boolean().optional(),
   })
+  // T1-22: as on PATCH, `patientProfileId` and any other unknown key is a 400.
+  .strict()
   .superRefine((v, ctx) => {
     if (v.gender === 'SELF_DESCRIBE' && !v.genderSelfDescription) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['genderSelfDescription'], message: 'Required when gender is SELF_DESCRIBE' });

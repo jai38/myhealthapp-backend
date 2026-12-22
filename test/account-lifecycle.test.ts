@@ -486,6 +486,7 @@ describe('Phase 10 T1: coming back (D4, D5)', () => {
   it('Keep Deletion on a new phone leaves the recovery code unused, the account pending, and uses up the token', async () => {
     const a = await account(c, P(31));
     const code = (await as(c, a.token).post('/auth/recovery-code')).body.data.recoveryCode as string;
+    await as(c, a.token).post('/auth/recovery-code/confirm');
     const del = await as(c, a.token).post('/account/deletion');
     const first = await verify(c, P(31), device('Recycled phone'));
     const right = await publicPost(c, '/auth/second-factor', { secondFactorToken: first.secondFactorToken, recoveryCode: code });

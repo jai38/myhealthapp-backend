@@ -108,6 +108,16 @@ const me = (w: World, token: string) => request(w.app).get(`${API}/auth/me`).set
 describe('Plan v2 T4: recovery and devices', () => {
   useDb();
   let w: World;
+
+  it('T3-34: a code never confirmed as saved is not asked for on a new phone; a confirmed one is', async () => {
+    w = build();
+    const first = await signIn(w, A);
+    await makeRecoveryCode(w, first.accessToken, { aged: false });
+    expect((await signIn(w, A)).status).toBe('SIGNED_IN');
+    expect((await request(w.app).post(`${API}/auth/recovery-code/confirm`).set(bearer(first.accessToken))).status).toBe(200);
+    // Asked for at once: the 24-hour rule is about using a code as proof for a number change, not about sign-in.
+    expect((await signIn(w, A)).status).toBe('SECOND_FACTOR_REQUIRED');
+  });
   beforeEach(() => {
     w = build();
   });
@@ -225,6 +235,7 @@ describe('Plan v2 T4: recovery and devices', () => {
     it('rides through the recovery-code step of a new-phone sign-in', async () => {
       const first = await signIn(w, A, device('Old', 'iPhone 12'));
       const code = await makeRecoveryCode(w, first.accessToken);
+      await request(w.app).post(`${API}/auth/recovery-code/confirm`).set(bearer(first.accessToken));
       const nd = device('New', 'iPhone 15');
       const req = await request(w.app).post(`${API}/auth/otp/request`).set('X-Forwarded-For', freshIp()).send({ phone: A, installId: nd.installId, termsVersion: TERMS });
       const v = await request(w.app).post(`${API}/auth/otp/verify`).send({ requestId: req.body.data.requestId, code: w.wa.lastCodeFor(A), device: nd });
@@ -561,6 +572,7 @@ describe('Plan v2 T4: recovery and devices', () => {
       it('the account’s count is shared with the new-phone sign-in: new challenges don’t start it again', async () => {
         const first = await signIn(w, A, device('Old'));
         const code = await makeRecoveryCode(w, first.accessToken);
+        await request(w.app).post(`${API}/auth/recovery-code/confirm`).set(bearer(first.accessToken));
         for (let i = 0; i < 4; i++) expect((await recoveryProof(first.accessToken, WRONG_RC)).status).toBe(400);
         const nd = device('New');
         const req = await request(w.app).post(`${API}/auth/otp/request`).set('X-Forwarded-For', freshIp()).send({ phone: A, installId: nd.installId, termsVersion: TERMS });

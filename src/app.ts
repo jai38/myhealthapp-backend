@@ -45,6 +45,7 @@ import {
 } from './modules/phone-auth/routes.js';
 import { createAppStatusHandler, AppStatusConfig, appStatusFromEnv } from './modules/app-status/app-status.js';
 import { errorHandler } from './middleware/errorHandler.js';
+import { rejectIllFormedText } from './middleware/well-formed-text.js';
 import { maintenanceGate, upgradeGate } from './middleware/app-gate.js';
 import { requestId } from './middleware/requestId.js';
 import {
@@ -278,6 +279,7 @@ export const createApp = (options?: AppOptions): Express => {
   // Security Rule: Production JSON requests only carry lightweight metadata (intents, review forms).
   // Heavy binary uploads use direct pre-signed storage URLs, eliminating 15MB+ JSON base64 payloads.
   app.use(express.json({ limit: '1mb', inflate: false }));
+  app.use(rejectIllFormedText);
 
   // Liveness & Readiness probe
   app.get('/healthz', (_req: Request, res: Response) => {

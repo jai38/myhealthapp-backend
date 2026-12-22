@@ -72,6 +72,9 @@ export function createWebDeletionRouter(service: PhoneAuthService, opts: { devOr
   // Step 3: ask for deletion. Same 30-day wait as in the app. The reply is the same whether or not the number has an account.
   router.post('/request', async (req: Request, res: Response, next: NextFunction) => {
     try {
+      // The body is empty: the token says whose account it is.
+      const body = z.object({}).strict().safeParse(req.body ?? {});
+      if (!body.success) return validationError(res, body.error);
       const header = req.headers.authorization ?? '';
       const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
       const out = token ? await service.requestWebDeletion(token) : ({ ok: false, error: 'TOKEN_EXPIRED' } as const);

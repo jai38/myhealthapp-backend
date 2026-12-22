@@ -104,6 +104,21 @@ describe('Phase 10 T3: data export', () => {
     expect(on.zip.readAsText('data/records.json')).toContain(gid);
   });
 
+  it('T1-07: a PDF that a genetic record was cut from is left out whole, unless genetic reports are included', async () => {
+    const gid = await geneticRecord(c);
+    const page = await sys(() => getPrismaClient().healthRecordPage.findFirstOrThrow({ where: { recordId: gid } }));
+    const part = await sys(() => getPrismaClient().healthRecord.create({ data: { patientProfileId: c.A.patientProfileId, title: 'Testmed other part', splitFromRecordId: gid, savedAt: new Date() } }));
+    await sys(() => getPrismaClient().healthRecordPage.create({ data: { recordId: part.id, patientProfileId: c.A.patientProfileId, documentId: page.documentId, position: 0, isSplitCopy: true, pdfPageFrom: 2, pdfPageTo: 2 } }));
+    const partOf = (zip: AdmZip) => (JSON.parse(zip.readAsText('data/records.json')) as Array<{ id: string; files: string[]; pages: Array<{ file: string | null }> }>).find((r) => r.id === part.id)!;
+
+    const off = await exportFor(c, c.A.token);
+    expect(partOf(off.zip)).toMatchObject({ files: [], pages: [{ file: null }] });
+
+    await sys(() => getPrismaClient().dataExport.updateMany({ data: { requestedAt: new Date(Date.now() - 2 * 86_400_000) } }));
+    const on = await exportFor(c, c.A.token, { includeGenetic: true });
+    expect(partOf(on.zip).pages[0]!.file).toMatch(/^files\//);
+  });
+
   describe('EG-08: the fuller file', () => {
     const prisma = () => getPrismaClient();
 
@@ -156,6 +171,8 @@ describe('Phase 10 T3: data export', () => {
       const doses = JSON.parse(zip.readAsText('data/doses.json')) as Array<Record<string, string>>;
       const d = doses.find((x) => x.id === res.intakeId)!;
       expect(d.occurredAt).toMatch(/Z$/);
+      // T1-23: no user ids of whoever recorded a dose or reading (it can be a family member's).
+      for (const file of ['data/doses.json', 'data/measurements.json']) expect(zip.readAsText(file)).not.toMatch(/recordedByUserId|createdByUserId|clientEntryId/);
       expect(d.occurredAtLocal).toMatch(/\+05:30$/);
       // The same instant: 5 h 30 min apart.
       const a = Date.parse(d.occurredAt!);

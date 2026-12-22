@@ -216,6 +216,8 @@ export class ReadingService {
     return runAsPatient(message.patientProfileId, async () => {
       try {
         return await runTransaction(this.prisma, async (tx) => {
+          // Record first, then reading: the order a change of type takes them, so the two can't deadlock.
+          await tx.$queryRaw`SELECT 1 FROM health_records WHERE id = (SELECT record_id FROM record_readings WHERE id = ${message.readingId}::uuid AND patient_profile_id = ${message.patientProfileId}::uuid) FOR UPDATE`;
           const reading = await tx.recordReading.findFirst({
             where: { id: message.readingId, patientProfileId: message.patientProfileId, supersededAt: null },
           });

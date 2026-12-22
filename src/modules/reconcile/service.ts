@@ -980,6 +980,8 @@ export class ReconcileService {
           if (d.decision === 'stop') {
             const on = d.fromDate ?? today;
             if (on > today) return rejected('DATE_IN_FUTURE', 'The stop date cannot be in the future');
+            const lastTaken = await this.medicines.lastTakenDay(tx, c.id, tz);
+            if (lastTaken && on < lastTaken) return rejected('DATE_TOO_EARLY', 'The stop date cannot be before the last dose recorded as taken');
             await this.medicines.stopIn(tx, userId, c.id, tz, on, reason);
           } else {
             // A hold has no resume date, and nothing resumes it but the person (RX-MAT-07).

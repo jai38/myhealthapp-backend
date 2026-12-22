@@ -131,10 +131,12 @@ export class EmergencyCardService {
     const reviewedAt = this.now();
     const reviewedFingerprint = fingerprintOf(current);
     await runTransaction(this.prisma, async (tx) => {
+      // T1-21: `updatedAt` is the settings' time (If-Match). A review is not a settings change, so it is kept as it was.
+      const row = await tx.emergencyCardSettings.findUnique({ where: { patientProfileId: pid }, select: { updatedAt: true } });
       await tx.emergencyCardSettings.upsert({
         where: { patientProfileId: pid },
         create: { patientProfileId: pid, reviewedAt, reviewedFingerprint },
-        update: { reviewedAt, reviewedFingerprint },
+        update: { reviewedAt, reviewedFingerprint, updatedAt: row?.updatedAt },
       });
       await recordEmergencyCardAudit(tx, { userId, kind: 'REVIEWED', resourceId: pid });
     });

@@ -1202,14 +1202,14 @@ export class FamilyService {
     const child = await this.prisma.patientProfile.findUnique({ where: { id: claim.patientProfileId }, select: { id: true, kind: true, userId: true, dateOfBirth: true, fullName: true } });
     if (!child || child.kind !== 'DEPENDENT' || child.userId !== null || !child.dateOfBirth) throw notFound();
     const birthday = eighteenthBirthday(isoDay(child.dateOfBirth));
-    if (birthday > indiaDate(now)) throw new FamilyError(422, 'NOT_YET_18', 'This profile can be taken over from the 18th birthday', { availableOn: birthday });
+    const notYet18 = birthday > indiaDate(now);
     // With a second guardian the claim waits out the cooling-off, so the other guardian can object.
     // (A second guardian who joined after the handover started brings the same wait, counted from the start.)
     let readyAt = claim.claimableAfter;
     if (!readyAt && (await this.prisma.profileGrant.count({ where: { patientProfileId: claim.patientProfileId, role: 'GUARDIAN', status: 'ACTIVE', granteeUserId: { not: claim.initiatedByUserId } } })) > 0) {
       readyAt = new Date(claim.createdAt.getTime() + LIM.handoverCoolingOffHours * 3_600_000);
     }
-    if (readyAt && readyAt > now) throw new FamilyError(409, 'HANDOVER_COOLING_OFF', 'This handover can be finished later', { availableAt: readyAt.toISOString() });
+    if (!notYet18 && readyAt && readyAt > now) throw new FamilyError(409, 'HANDOVER_COOLING_OFF', 'This handover can be finished later', { availableAt: readyAt.toISOString() });
     // The handover code is needed as well as the date of birth: only the young adult was given it.
     const typedCode = FamilyService.normaliseCode(input.handoverCode);
     if (!typedCode) throw new FamilyError(400, 'HANDOVER_CODE_REQUIRED', 'Enter the handover code the guardian was shown');
@@ -1244,6 +1244,13 @@ export class FamilyService {
         throw new FamilyError(409, 'CLAIM_CANCELLED', 'This handover was cancelled. Ask for a new one.');
       }
       throw new FamilyError(400, 'WRONG_DATE_OF_BIRTH', 'Those details do not match', { attemptsLeft: LIM.maxClaimTries - attempts });
+    }
+
+    // T1-12: the birthday is one of the two secrets, so it is told only to someone who gave both correctly. That correct
+    // try is handed back: asking early never uses the handover up.
+    if (notYet18) {
+      await runTransaction(this.prisma, (tx) => tx.$executeRaw`UPDATE "profile_claims" SET "dob_check_attempts" = "dob_check_attempts" - 1 WHERE "id" = ${claim.id}::uuid AND "dob_check_attempts" > 0`);
+      throw new FamilyError(422, 'NOT_YET_18', 'This profile can be taken over from the 18th birthday', { availableOn: birthday });
     }
 
     if (existing) {
