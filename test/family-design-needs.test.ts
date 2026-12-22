@@ -660,8 +660,8 @@ describe('B3-9: the handover', () => {
     const late = await w.api('post', `${API}/auth/claim`, { token: s.token }, { dateOfBirth: '2009-01-08', handoverCode: h.body.data.handoverCode });
     expect(late.status).toBe(404);
     expect((await sys(() => db().profileClaim.findFirstOrThrow({ where: { patientProfileId: pid } }))).endReason).toBe('WRONG_TRIES');
-    // Guardians still have access; starting again works.
-    expect((await w.api('get', `${API}/today`, a, undefined, pid)).status).toBe(200);
+    // Past the birthday the guardians have no access, but starting again works.
+    expect((await w.api('get', `${API}/today`, a, undefined, pid)).status).toBe(404);
     expect((await w.api('post', `${API}/family/children/${pid}/handover`, a, { phone })).status).toBe(202);
   });
 
@@ -682,7 +682,7 @@ describe('B3-9: the handover', () => {
     expect((await w.api('post', `${API}/auth/claim`, { token: other.token }, { dateOfBirth: '2009-01-08', handoverCode: h.body.data.handoverCode })).status).toBe(404);
   });
 
-  it('if the young adult already has an account: refused, the code stops, the guardians are told and keep access', async () => {
+  it('if the young adult already has an account: refused, the code stops, the guardians are told and may send it again', async () => {
     const w = buildFamilyWorld({ childSwitch: true, now: '2027-01-09T10:00:00.000Z' });
     const a = await named(w, 'Asha Test');
     const b = await named(w, 'Dev Test');
@@ -702,9 +702,9 @@ describe('B3-9: the handover', () => {
       const items = JSON.parse(await feed(w, g, g.pid)).updates.filter((i: any) => i.title === "Riya Test couldn't take over yet");
       expect(items).toHaveLength(1);
     }
-    // They keep access, and nothing moved.
+    // Nothing moved. They are past the birthday, so they have no access either way.
     for (const id of grants) expect((await sys(() => db().profileGrant.findUniqueOrThrow({ where: { id } }))).status).toBe('ACTIVE');
-    expect((await w.api('get', `${API}/today`, a, undefined, pid)).status).toBe(200);
+    expect((await w.api('get', `${API}/today`, a, undefined, pid)).status).toBe(404);
     expect((await sys(() => db().patientProfile.findUniqueOrThrow({ where: { id: pid } }))).userId).toBeNull();
     // The code is dead.
     expect((await w.api('post', `${API}/auth/claim`, riya, { dateOfBirth: '2009-01-08', handoverCode: h.body.data.handoverCode })).status).toBe(404);

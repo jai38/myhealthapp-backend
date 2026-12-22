@@ -300,6 +300,8 @@ export interface PhoneAuthStore {
 
   /** IDs, action codes and timestamps only (rule 8). */
   audit(userId: string, action: string, resourceType: string, resourceId?: string): Promise<void>;
+  /** Whether an audit row with this action exists for the user. */
+  hasAudit(userId: string, action: string): Promise<boolean>;
 }
 
 /** Placeholder name signup stores until S03; never shown or exported as a name. */

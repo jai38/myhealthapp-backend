@@ -4,6 +4,7 @@ import jwt from 'jsonwebtoken';
 import { PHONE_AUTH_LIMITS as L } from './limits.js';
 import { countryOf, parseAnyPhone, parsePhone } from './phone.js';
 import { cleanDeviceModel } from './device-model.js';
+import { reviewerWindowOpen, REVIEWER_ACCOUNT_CREATED, type ReviewerAccess } from './reviewer.js';
 import type { AccountEvent } from '../notifications/service.js';
 import {
   KeyedHasher,
@@ -154,6 +155,8 @@ export interface PhoneAuthOptions {
     value: number,
   ) => void;
   clock?: () => Date;
+  /** The store reviewer's sign-in (one number, one fixed code, only until a date). Unset: off. */
+  reviewer?: ReviewerAccess | null;
   /** Phase 10: deactivate, delete, reactivate and restore. Defaults to the Prisma one. */
   lifecycle?: AccountLifecycle;
   /** Phase 8: account events for the bell (new phone, recovery code used, number changed) and push cleanup. Never throws into a sign-in. */
@@ -228,6 +231,11 @@ export class PhoneAuthService {
     return Boolean(this.opts.fixedCode) && ((this.opts.testNumbers ?? []).includes(phoneE164) || inTestNumberRange(this.opts.testNumberRange, phoneE164));
   }
 
+  /** The reviewer's number, while the review window is open. */
+  private isReviewerNumber(phoneE164: string): boolean {
+    return this.opts.reviewer?.number === phoneE164 && reviewerWindowOpen(this.opts.reviewer, this.now());
+  }
+
   /** Whether SMS is on for this country right now: switched on, and today's SMS cap not reached. */
   private async smsAvailableFor(country: string | undefined, now: Date): Promise<boolean> {
     if (!this.smsSwitchedOn(country)) return false;
@@ -274,7 +282,9 @@ export class PhoneAuthService {
     const { channel } = meta;
     // A configured test number never sends, so it works while the sender is disabled (dev before Meta approval).
     const isTestNumber = this.isFixedCodeNumber(phoneE164);
-    if (channel === 'WHATSAPP' && !this.opts.sender.enabled && !isTestNumber) {
+    // The reviewer signs in with the fixed code, so nothing is sent. Unlike a test number, every limit still applies.
+    const isReviewer = meta.purpose === 'SIGN_IN' && this.isReviewerNumber(phoneE164);
+    if (channel === 'WHATSAPP' && !this.opts.sender.enabled && !isTestNumber && !isReviewer) {
       return { ok: false, error: 'OTP_UNAVAILABLE', smsAvailable: await this.smsAvailableFor(country, this.now()) };
     }
 
@@ -320,7 +330,8 @@ export class PhoneAuthService {
       now,
     );
 
-    if (isTestNumber) {
+    if (isTestNumber || isReviewer) {
+      // For the reviewer the stored code is a random one nobody is told: it only answers if the window closes meanwhile.
       await store.setDelivery(row.id, 'SENT');
     } else if (channel === 'SMS') {
       try {
@@ -549,7 +560,19 @@ export class PhoneAuthService {
         : { ok: false, error: 'CODE_EXPIRED' };
     }
 
-    if (!this.hasher.matches('code', input.code, row.codeHmac)) {
+    // In the review window the reviewer's number answers to the fixed code only (checked again here, so a closed window
+    // ends it at once), and only for the account that sign-in itself made: never an account that existed before.
+    const isReviewer = this.isReviewerNumber(row.phoneE164);
+    let right: boolean;
+    if (isReviewer) {
+      const existing = await store.findUserByPhone(row.phoneE164);
+      right =
+        this.hasher.matches('reviewer_code', input.code, this.opts.reviewer!.codeHash) &&
+        (!existing || (await store.hasAudit(existing.id, REVIEWER_ACCOUNT_CREATED)));
+    } else {
+      right = this.hasher.matches('code', input.code, row.codeHmac);
+    }
+    if (!right) {
       if (attempts >= L.maxAttemptsPerCode) return locked();
       return { ok: false, error: 'WRONG_CODE', attemptsLeft: L.maxAttemptsPerCode - attempts };
     }
@@ -565,14 +588,19 @@ export class PhoneAuthService {
 
     if (created) {
       await store.audit(user.id, 'USER_SIGNED_UP', 'USER', user.id);
+      // Marks the account for good: it takes part in no family link, and only it may be signed in by the reviewer's code.
+      if (isReviewer) await store.audit(user.id, REVIEWER_ACCOUNT_CREATED, 'USER', user.id);
       // Phase 12: invites waiting for this number become pending requests. Never stops a sign-up.
       try {
         await this.opts.family?.onNewUser(user);
       } catch {
         console.error(JSON.stringify({ level: 'warn', event: 'family_invite_match_failed' }));
       }
+      if (isReviewer) await store.audit(user.id, 'REVIEWER_SIGN_IN', 'USER', user.id);
       return { ok: true, result: await this.signIn(user, installIdHmac, input.device, { isNewUser: true, now }) };
     }
+
+    if (isReviewer) await store.audit(user.id, 'REVIEWER_SIGN_IN', 'USER', user.id);
 
     // A deactivated or pending-deletion account has had every phone signed out. The phone it was on when that happened
     // still counts as known (it is the same phone); any other is new, and A03 applies (D4).
@@ -583,6 +611,10 @@ export class PhoneAuthService {
     if (known) {
       return { ok: true, result: await this.finishSignIn(user, installIdHmac, input.device, { now, device: known }) };
     }
+
+    // The reviewer has one code and several phones: a recovery code set during a review must not lock the next one out.
+    // This account was made by the reviewer's sign-in and holds synthetic data only.
+    if (isReviewer) return { ok: true, result: await this.finishSignIn(user, installIdHmac, input.device, { now }) };
 
     // A new device for an existing account (P2).
     const inactive = this.isInactive(user, now);

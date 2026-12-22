@@ -4,6 +4,7 @@ import { isUuid } from '../../middleware/ids.js';
 import { compareVersions, parseVersion } from '../../middleware/app-gate.js';
 import { runAsPatient } from '../persistence/patient-context.js';
 import type { PatientAccessRepository } from './patient-access.js';
+import { guardianAccessEnded } from '../family/age.js';
 
 /**
  * The access guard for every patient-data route (Phase 12; it replaces requirePatientAccess).
@@ -11,7 +12,8 @@ import type { PatientAccessRepository } from './patient-access.js';
  * The profile a request acts on is named by the `X-Profile-Id` header, but the header is only a request: the server
  * decides from the verified token's user, on every request, with no cache (rule 3):
  *   - the user's own profile: the live OWNER row, as before;
- *   - any other profile: an ACTIVE grant of this user whose owner account (if the profile has one) is ACTIVE.
+ *   - any other profile: an ACTIVE grant of this user whose owner account (if the profile has one) is ACTIVE. A GUARDIAN
+ *     grant counts only until the dependent's 18th birthday.
  * Anything else, including a malformed id and any error, is 404 with one body (rule 4). A removal is a committed row
  * update, so it takes effect on the next request whatever the token's age.
  */
@@ -29,15 +31,20 @@ export interface GrantRepository {
 }
 
 export class PrismaGrantRepository implements GrantRepository {
-  constructor(private readonly prisma: PrismaClient) {}
+  constructor(
+    private readonly prisma: PrismaClient,
+    private readonly now: () => Date = () => new Date(),
+  ) {}
 
   async findActive(userId: string, patientProfileId: string): Promise<ActiveGrant | null> {
     if (!isUuid(userId) || !isUuid(patientProfileId)) return null;
     const grant = await this.prisma.profileGrant.findFirst({
       where: { granteeUserId: userId, patientProfileId, status: 'ACTIVE' },
-      select: { id: true, role: true, accessLevel: true, sharePrivateConditions: true, patientProfile: { select: { user: { select: { accountState: true } } } } },
+      select: { id: true, role: true, accessLevel: true, sharePrivateConditions: true, patientProfile: { select: { dateOfBirth: true, user: { select: { accountState: true } } } } },
     });
     if (!grant) return null;
+    // A guardian's access ends on the 18th birthday (India date), checked here on every request, before any job has run.
+    if (grant.role === 'GUARDIAN' && guardianAccessEnded(grant.patientProfile.dateOfBirth, this.now())) return null;
     // Managers lose access while the owner's account is deactivated or waiting for deletion.
     const owner = grant.patientProfile.user;
     if (owner && owner.accountState !== 'ACTIVE') return null;

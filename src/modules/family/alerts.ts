@@ -6,6 +6,7 @@ import { createItem } from '../notifications/events.js';
 import type { PushMessage, PushSender } from '../notifications/push.js';
 import { DisabledPushSender } from '../notifications/push.js';
 import type { MedicineService } from '../medicines/service.js';
+import { guardianAccessEnded } from './age.js';
 
 /**
  * Plan v2 Phase 12 (B2): who hears about a profile, and when.
@@ -45,16 +46,18 @@ export class FamilyAlerts {
   async recipients(patientProfileId: string): Promise<Recipient[]> {
     const profile = await this.prisma.patientProfile.findUnique({
       where: { id: patientProfileId },
-      select: { userId: true, user: { select: { accountState: true } } },
+      select: { userId: true, dateOfBirth: true, user: { select: { accountState: true } } },
     });
     if (!profile) return [];
     // A deactivated or waiting-for-deletion owner has no access for anyone (the guard says the same).
     if (profile.user && profile.user.accountState !== 'ACTIVE') return [];
     const grants = await this.prisma.profileGrant.findMany({
       where: { patientProfileId, status: 'ACTIVE', alertDosesNotConfirmed: true },
-      select: { granteeUserId: true },
+      select: { granteeUserId: true, role: true },
     });
-    const userIds = [...new Set([...(profile.userId ? [profile.userId] : []), ...grants.map((g) => g.granteeUserId)])];
+    // Guardians stop hearing about the dependent on the 18th birthday.
+    const ended = guardianAccessEnded(profile.dateOfBirth, this.clock());
+    const userIds = [...new Set([...(profile.userId ? [profile.userId] : []), ...grants.filter((g) => !(ended && g.role === 'GUARDIAN')).map((g) => g.granteeUserId)])];
     if (userIds.length === 0) return [];
     const tokens = await this.prisma.devicePushToken.findMany({
       where: { userId: { in: userIds }, device: { revokedAt: null, user: { accountState: 'ACTIVE' } } },

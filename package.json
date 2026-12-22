@@ -14,7 +14,8 @@
     "prisma:migrate": "prisma migrate dev",
     "seed:dev": "tsx src/scripts/seed-dev/index.ts",
     "seed:prompts": "tsx src/scripts/seed-dev/prompts.ts",
-    "job:purge": "node dist/jobs/purge.js"
+    "job:purge": "node dist/jobs/purge.js",
+    "reviewer:hash": "tsx src/scripts/reviewer-hash.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1149.0",

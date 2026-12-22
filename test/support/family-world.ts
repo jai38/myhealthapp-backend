@@ -14,6 +14,7 @@ import { MemoryWhatsAppSender } from '../../src/modules/phone-auth/whatsapp-send
 import { getPrismaClient } from '../../src/modules/persistence/database.js';
 import { asSystem } from '../../src/modules/persistence/patient-context.js';
 import type { PushMessage, PushSender } from '../../src/modules/notifications/push.js';
+import type { ReviewerAccess } from '../../src/modules/phone-auth/reviewer.js';
 import { MemoryStorageProvider } from '../../src/modules/storage/storage-provider.js';
 import { sys } from './db.js';
 
@@ -59,7 +60,7 @@ export interface FamilyWorld {
 let ipCounter = 0;
 export const freshIp = () => `10.9.${Math.floor(ipCounter / 250)}.${(ipCounter++ % 250) + 1}`;
 
-export function buildFamilyWorld(opts: { childSwitch?: boolean; familyEnabled?: boolean; now?: string } = {}): FamilyWorld {
+export function buildFamilyWorld(opts: { childSwitch?: boolean; familyEnabled?: boolean; now?: string; reviewer?: ReviewerAccess } = {}): FamilyWorld {
   const wa = new MemoryWhatsAppSender();
   const push = new RecordingPush();
   const storage = new MemoryStorageProvider();
@@ -71,6 +72,7 @@ export function buildFamilyWorld(opts: { childSwitch?: boolean; familyEnabled?: 
     jwtSecret: env.JWT_SECRET,
     dailyCap: 100000,
     clock: () => clock.now,
+    reviewer: opts.reviewer,
   });
   const app = createApp({
     phoneAuthService: service,

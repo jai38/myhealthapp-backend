@@ -633,6 +633,10 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
     return updated.count === 1;
   }
 
+  async hasAudit(userId: string, action: string): Promise<boolean> {
+    return (await this.prisma.auditEvent.count({ where: { userId, action } })) > 0;
+  }
+
   async audit(userId: string, action: string, resourceType: string, resourceId?: string): Promise<void> {
     try {
       await this.prisma.auditEvent.create({ data: { userId, action, resourceType, resourceId } });
