@@ -108,6 +108,7 @@ import { EmergencyCardService } from './modules/emergency-card/service.js';
 import { createEmergencyCardRouter } from './modules/emergency-card/routes.js';
 import { pushSenderFromToken, type PushSender } from './modules/notifications/push.js';
 import { FamilyService } from './modules/family/service.js';
+import { reviewerAccess } from './modules/phone-auth/reviewer.js';
 import { FamilyAlerts } from './modules/family/alerts.js';
 import { createFamilyRouter } from './modules/family/routes.js';
 import { attributeActors } from './modules/family/attribution.js';
@@ -245,6 +246,7 @@ export const createApp = (options?: AppOptions): Express => {
       testNumbers: (env.OTP_TEST_NUMBERS ?? '').split(',').map((n) => n.trim()).filter(Boolean),
       testNumberRange: parseTestNumberRange(env.OTP_TEST_NUMBER_RANGE),
       metric: emitOtpMetric,
+      reviewer: reviewerAccess(env),
       onAccountEvent: (event) => notificationService.onAccountEvent(event),
     });
 
@@ -320,7 +322,7 @@ export const createApp = (options?: AppOptions): Express => {
   const patientAccessRepo =
     options?.patientAccessRepo ??
     asSystem(new PrismaPatientAccessRepository(getPrismaClient()));
-  const grantRepo = options?.grantRepo ?? asSystem(new PrismaGrantRepository(getPrismaClient()));
+  const grantRepo = options?.grantRepo ?? asSystem(new PrismaGrantRepository(getPrismaClient(), options?.now));
   const patientGuard = [
     authMiddleware,
     resolveActingProfile(patientAccessRepo, grantRepo, {

@@ -1,3 +1,4 @@
+import { GUARDIAN_LINK, TURNED_18 } from '../family/age.js';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { runTransaction } from '../persistence/database.js';
 import { runAsSystem } from '../persistence/patient-context.js';
@@ -81,20 +82,22 @@ export async function purgeAccount(deps: PurgeDeps, userId: string): Promise<Pur
         where: {
           granteeUserId: userId,
           role: 'GUARDIAN',
-          OR: [{ status: 'ACTIVE' }, { status: 'REVOKED', endReason: 'ACCOUNT_DELETION' }],
+          // A profile that turned 18 and was never claimed is still the former guardian's to delete (unchanged retention).
+          OR: [{ status: 'ACTIVE' }, { status: 'REVOKED', endReason: { in: ['ACCOUNT_DELETION', TURNED_18] } }],
           patientProfile: { kind: 'DEPENDENT', userId: null },
         },
-        select: { id: true, status: true, patientProfileId: true },
+        select: { id: true, status: true, endReason: true, patientProfileId: true },
         orderBy: { patientProfileId: 'asc' },
       });
       const sole: string[] = [];
       for (const g of mine) {
         await tx.$queryRaw`SELECT id FROM patient_profiles WHERE id = ${g.patientProfileId}::uuid FOR UPDATE`;
-        const others = await tx.profileGrant.count({ where: { patientProfileId: g.patientProfileId, role: 'GUARDIAN', status: 'ACTIVE', granteeUserId: { not: userId } } });
+        const others = await tx.profileGrant.count({ where: { patientProfileId: g.patientProfileId, ...GUARDIAN_LINK, granteeUserId: { not: userId } } });
         if (others > 0) continue;
         sole.push(g.patientProfileId);
-        if (g.status === 'ACTIVE') {
-          await tx.profileGrant.updateMany({ where: { id: g.id, status: 'ACTIVE' }, data: { status: 'REVOKED', endReason: 'ACCOUNT_DELETION', revokedAt: now, revokedByUserId: userId } });
+        // Closed as ACCOUNT_DELETION, so nobody can send or finish a claim on a profile that is about to be deleted.
+        if (g.status === 'ACTIVE' || g.endReason === TURNED_18) {
+          await tx.profileGrant.updateMany({ where: { id: g.id }, data: { status: 'REVOKED', endReason: 'ACCOUNT_DELETION', revokedAt: now, revokedByUserId: userId } });
         }
         await tx.profileGrant.updateMany({ where: { patientProfileId: g.patientProfileId, status: { in: ['PENDING', 'PENDING_OWNER_DECISION'] } }, data: { status: 'REVOKED', endReason: 'ACCOUNT_DELETION', revokedAt: now } });
         await tx.profileInvite.updateMany({ where: { patientProfileId: g.patientProfileId, status: 'PENDING' }, data: { status: 'CANCELLED' } });

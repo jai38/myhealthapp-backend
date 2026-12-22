@@ -2,6 +2,7 @@ import { z } from 'zod';
 import dotenv from 'dotenv';
 import { vertexViolations } from './vertex-check.js';
 import { RESERVED_TEST_NUMBER, parseTestNumberRange } from './test-number-range.js';
+import { reviewerViolations } from '../modules/phone-auth/reviewer.js';
 
 dotenv.config();
 
@@ -145,6 +146,11 @@ export const envSchema = z.object({
   OTP_TEST_NUMBERS: z.string().optional(),
   // Dev only, like OTP_TEST_NUMBERS: "<from>-<to>" in E.164 inside +91 99999 0xxxx, for example "+919999900000-+919999909999".
   OTP_TEST_NUMBER_RANGE: z.string().optional(),
+  // Store review sign-in, on only when all three are set and the date is ahead. REVIEWER_CODE_HASH is a secret: the keyed
+  // hash of the 6-digit code (`npm run reviewer:hash`), never the code. See src/modules/phone-auth/reviewer.ts.
+  REVIEWER_NUMBER: z.string().optional(),
+  REVIEWER_CODE_HASH: z.string().optional(),
+  REVIEWER_ACCESS_UNTIL: z.string().optional(),
 }).superRefine((cfg, ctx) => {
   const allowed = countryList(cfg.OTP_ALLOWED_COUNTRIES);
   if (countryList(cfg.SMS_ENABLED_COUNTRIES).some((c) => !allowed.includes(c))) {
@@ -439,6 +445,8 @@ export function validateProductionConfig(
       }
     }
   }
+
+  violations.push(...reviewerViolations(config, processEnv));
 
   // The security alert template is optional, but a value that is set must be a real name (not blank or a placeholder), and
   // only means something with the Meta sender.

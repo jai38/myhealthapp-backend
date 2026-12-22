@@ -240,14 +240,15 @@ export function renderItem(type: ItemType, params: Params, ctx: RenderCtx): { ti
       const who = str(params.name) ?? 'Your child';
       if (params.outcome === 'cancelled') return { title: `${who}'s handover was cancelled`, detail: 'Too many wrong tries' };
       if (params.outcome === 'wrong_tries') return { title: 'The handover code was entered wrongly 3 times', detail: 'Start the handover again' };
-      if (params.outcome === 'account_exists') return { title: `${who} couldn't take over yet`, detail: 'You keep access' };
+      if (params.outcome === 'account_exists') return { title: `${who} couldn't take over yet`, detail: 'That number already has an account' };
+      if (params.outcome === 'ended_at_18') return { title: `${who} turned 18, so your access has ended`, detail: 'Send the invite so they can take over their profile' };
       const by = params.byYou === true ? 'You' : (str(params.byName) ?? 'A guardian');
       if (params.outcome === 'started') {
         return { title: `${by} ${params.replaced === true ? 'started again handing over' : 'started handing over'} ${who}'s profile`, detail: params.coolingOff === true ? (params.byYou === true ? 'The other guardian is told and can object for 24 hours' : 'You can object within 24 hours') : null };
       }
       if (params.outcome === 'withdrawn') return { title: `${by} cancelled ${who}'s handover`, detail: null };
       if (params.outcome === 'objected') return { title: `${by} objected to ${who}'s handover`, detail: 'The handover was cancelled' };
-      return { title: `${who} took over their profile`, detail: 'They decide who keeps access' };
+      return { title: `${who} took over their profile`, detail: 'They can allow your access again' };
     }
     // The owner's items: a plain name and nothing about what was changed (never a medicine).
     case 'family_schedule_changed':

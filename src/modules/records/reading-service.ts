@@ -13,6 +13,7 @@ import { recordAudit } from './audit.js';
 import { computeVerification, documentDateOf } from './review-rules.js';
 import { notifyReadingFailed, notifyReadingRead } from '../notifications/events.js';
 import { itemsAsLike, sectionsOf, typeOrNull, type ReadingRow } from './reading-view.js';
+import { guardianAccessEnded } from '../family/age.js';
 
 /**
  * Plan v2 Phase 5 T1: the life of a reading (D2).
@@ -88,8 +89,9 @@ export class ReadingService {
     // Phase 12: the switch that counts belongs to the profile's person. A dependent has no login, so its guardian's switch
     // on the profile decides (off by default); a managed adult's own consent decides, not the manager's.
     if (patientProfileId) {
-      const profile = await tx.patientProfile.findUnique({ where: { id: patientProfileId }, select: { userId: true, kind: true, aiReadingEnabled: true } });
-      if (profile?.kind === 'DEPENDENT' && !profile.userId) return profile.aiReadingEnabled;
+      const profile = await tx.patientProfile.findUnique({ where: { id: patientProfileId }, select: { userId: true, kind: true, aiReadingEnabled: true, dateOfBirth: true } });
+      // A guardian's switch stops counting on the 18th birthday: nothing more is read until the young adult claims.
+      if (profile?.kind === 'DEPENDENT' && !profile.userId) return profile.aiReadingEnabled && !guardianAccessEnded(profile.dateOfBirth, new Date());
       if (profile?.userId) userId = profile.userId;
     }
     const latest = await tx.consentRecord.findFirst({ where: { userId, kind: 'AI_READING' }, orderBy: [{ acceptedAt: 'desc' }, { action: 'desc' }], select: { action: true } });

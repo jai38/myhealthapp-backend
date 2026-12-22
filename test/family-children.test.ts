@@ -241,7 +241,7 @@ describe('Phase 12 B2: turning 18', () => {
     expect(r.body.error.code).toBe('NOT_YET_18');
   });
 
-  it('handover: number signs in (claimAvailable), confirms the date of birth, becomes the owner; guardians wait for her decision', async () => {
+  it('handover: number signs in (claimAvailable), confirms the date of birth, becomes the owner; no guardian carries over', async () => {
     const w = buildFamilyWorld({ childSwitch: true });
     const g1 = await guardian(w, 'Asha Test');
     const g2 = await guardian(w, 'Dev Test');
@@ -255,7 +255,7 @@ describe('Phase 12 B2: turning 18', () => {
     expect(hcode).toMatch(/^[2-9A-Z]{8}$/);
     // The code is never stored; with a second guardian the claim waits 24 hours.
     expect(JSON.stringify(await sys(() => db().profileClaim.findMany()))).not.toContain(hcode);
-    expect((await w.api('get', `${API}/family/managed`, g1)).body.data.profiles[0].dependent.canHandOver).toBe(true);
+    expect((await w.api('get', `${API}/family/managed`, g1)).body.data.endedAtEighteen).toMatchObject([{ profileId: pid, claimStatus: 'INVITE_SENT' }]);
 
     const session = await signInAs(w, riyaPhone);
     expect(session.status).toBe('SIGNED_IN');
@@ -295,28 +295,14 @@ describe('Phase 12 B2: turning 18', () => {
     expect((await w.api('get', `${API}/auth/me`, riya)).status).toBe(401);
     const fresh = { token: ok.body.data.accessToken };
     expect((await w.api('get', `${API}/today`, fresh, undefined, pid)).status).toBe(200);
-    // Guardians: no access at all until she decides.
-    expect((await grantRow(grantId)).status).toBe('PENDING_OWNER_DECISION');
+    // Guardians: the grants ended with the birthday; nothing carries over to decide.
+    expect(await grantRow(grantId)).toMatchObject({ status: 'REVOKED', endReason: 'TURNED_18' });
+    expect(await grantRow(g2grant.id)).toMatchObject({ status: 'REVOKED', endReason: 'TURNED_18' });
     expect((await w.api('get', `${API}/today`, g1, undefined, pid)).status).toBe(404);
     expect((await w.api('get', `${API}/today`, g2, undefined, pid)).status).toBe(404);
     expect(JSON.stringify((await w.api('get', `${API}/notifications`, g1, undefined, g1.pid)).body.data)).toContain('Riya Test took over their profile');
-    // Her list shows both as waiting for her decision.
-    const list = await w.api('get', `${API}/family/access`, fresh);
-    expect(list.body.data.entries.map((e: any) => [e.status, e.needsDecision])).toEqual([['PENDING_OWNER_DECISION', true], ['PENDING_OWNER_DECISION', true]]);
-    // Keep one (as a viewer), remove the other.
-    const keep = await w.api('post', `${API}/family/access/${grantId}/decision`, fresh, { decision: 'KEEP', accessLevel: 'VIEW' });
-    expect(keep.status).toBe(200);
-    expect(await grantRow(grantId)).toMatchObject({ status: 'ACTIVE', role: 'MANAGER', accessLevel: 'VIEW', consentMethod: 'OWNER_KEPT_AT_CLAIM' });
-    expect((await w.api('get', `${API}/today`, g1, undefined, pid)).status).toBe(200);
-    expect((await w.api('post', `${API}/courses`, g1, { kind: 'medicine', nameAsWritten: 'Testmed A 500 mg', schedule: { times: ['08:00'] } }, pid)).status).toBe(403);
-    const rm = await w.api('post', `${API}/family/access/${g2grant.id}/decision`, fresh, { decision: 'REMOVE' });
-    expect(rm.status).toBe(200);
-    expect(await grantRow(g2grant.id)).toMatchObject({ status: 'REVOKED', endReason: 'REMOVED_AT_CLAIM' });
-    expect((await w.api('get', `${API}/today`, g2, undefined, pid)).status).toBe(404);
-    const kinds = await sys(async () => (await db().profileGrantEvent.findMany({ where: { grantId: g2grant.id } })).map((e) => e.event));
-    expect(kinds).toEqual(['REMOVED_AT_CLAIM']);
-    // As a manager she can now lower or change alerts but a manager may go to NONE.
-    expect((await w.api('patch', `${API}/family/grants/${grantId}`, g1, { alertLevel: 'NONE' })).status).toBe(200);
+    expect((await w.api('get', `${API}/family/access`, fresh)).body.data.entries).toEqual([]);
+    expect((await w.api('get', `${API}/family/managed`, g1)).body.data.endedAtEighteen).toEqual([]);
   });
 
   it('refuses when the number already has an account with its own details (no merge yet), and when the guardian has no handover', async () => {
@@ -348,14 +334,14 @@ describe('Phase 12 B2: turning 18', () => {
   it('the daily job adds the "turns 18" bell item once, for the guardians', async () => {
     const w = buildFamilyWorld({ childSwitch: true });
     const g = await guardian(w);
-    const { pid } = await adultChild(w, g, '2008-12-19');
+    const { pid } = await adultChild(w, g, '2008-12-29');
     const svc = (w.app.locals.familyService as any);
     await svc.dailyChores();
     await svc.dailyChores();
     const items = await sys(() => db().notification.findMany({ where: { patientProfileId: pid, type: 'family_turns_18' } }));
     expect(items).toHaveLength(1);
     const feed = await w.api('get', `${API}/notifications`, g, undefined, pid);
-    expect(feed.body.data.attention[0]).toMatchObject({ title: 'Riya Test turns 18', detail: 'Hand over their profile', opens: 'family_handover' });
+    expect(feed.body.data.attention[0]).toMatchObject({ title: 'Riya Test turns 18 on 29 Dec', detail: 'Hand over their profile', opens: 'family_handover' });
   });
 });
 
