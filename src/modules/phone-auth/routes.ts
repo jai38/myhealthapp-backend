@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import crypto from 'node:crypto';
 import express, { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
@@ -119,16 +120,28 @@ export function validationError(res: Response, error: z.ZodError): void {
 }
 
 /**
- * The client's IP for per-IP limits. Each proxy in front of the app appends the address it saw to X-Forwarded-For,
- * so the client is the entry `TRUST_PROXY_HOPS` from the right (1 behind API Gateway, 2 behind CloudFront too).
- * Earlier entries can be sent by the client itself and are ignored.
+ * The client's IP for per-IP limits.
+ *
+ * Deployed (`CLIENT_IP_HEADER` set): read only that header, which the infrastructure overwrites on every request.
+ * X-Forwarded-For is not used: an API Gateway HTTP API turns it into `Forwarded` and never passes it on. A missing or
+ * malformed value falls back to the socket address, never to anything else the caller sent.
+ *
+ * Unset (local, tests): the X-Forwarded-For entry `TRUST_PROXY_HOPS` from the right, else the socket address.
  */
-export function clientIp(req: Request, hops: number = env.TRUST_PROXY_HOPS): string {
+export function clientIp(req: Request, hops: number = env.TRUST_PROXY_HOPS, ipHeader: string | undefined = env.CLIENT_IP_HEADER): string {
+  const socket = req.socket.remoteAddress || 'unknown';
+  if (ipHeader) {
+    const raw = req.headers[ipHeader];
+    let value = (typeof raw === 'string' ? raw : '').trim();
+    // CloudFront-Viewer-Address is "address:port", IPv6 included, so the port is what follows the last colon.
+    if (ipHeader === 'cloudfront-viewer-address') value = value.replace(/:\d+$/, '');
+    return isIP(value) ? value : socket;
+  }
   const xff = req.headers['x-forwarded-for'];
   const header = Array.isArray(xff) ? xff.join(',') : xff;
   const entries = header?.split(',').map((s) => s.trim()).filter(Boolean) ?? [];
   const picked = hops > 0 ? entries[Math.max(entries.length - hops, 0)] : undefined;
-  return picked || req.socket.remoteAddress || 'unknown';
+  return picked || socket;
 }
 
 

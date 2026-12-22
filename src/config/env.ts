@@ -37,7 +37,17 @@ export const envSchema = z.object({
   EDGE_ENABLED: z.string().default('false').transform((v) => v === 'true'),
   /** T6-03: email sign-up and login. Unset means on everywhere except prod; prod refuses "true" at startup. */
   EMAIL_AUTH_ENABLED: z.string().optional().transform((v) => (v === undefined || v.trim() === '' ? undefined : v.trim() === 'true')),
-  /** Proxies in front of the app that append to X-Forwarded-For: 1 (API Gateway), 2 behind the edge. */
+  /**
+   * The header that carries the client's address for per-IP limits, set (and overwritten) by the infrastructure:
+   * 'x-client-ip' by API Gateway (no edge), 'x-viewer-ip' or 'cloudfront-viewer-address' by CloudFront (edge on; trusted
+   * only because the origin lock proves the request came from CloudFront). Required when DEPLOYMENT_ENV is prod.
+   * An API Gateway HTTP API never passes X-Forwarded-For on, so without this every caller shares the gateway's address.
+   */
+  CLIENT_IP_HEADER: z
+    .enum(['', 'x-client-ip', 'x-viewer-ip', 'cloudfront-viewer-address'])
+    .optional()
+    .transform((v) => v || undefined),
+  /** Used only when CLIENT_IP_HEADER is unset (local, tests): proxies in front of the app that append to X-Forwarded-For. */
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(5).default(1),
   AI_PROVIDER_APPROVED: z.string().default('false').transform((v) => v === 'true'),
   // 'inline' runs extraction inside the API process (local and tests). 'sqs' hands it to the separate worker.
@@ -298,6 +308,22 @@ export function validateProductionConfig(
   // 5c. The edge lock cannot be switched on without its secret
   if (config.EDGE_ENABLED && !config.ORIGIN_VERIFY_SECRET?.trim()) {
     violations.push('ORIGIN_VERIFY_SECRET is required when EDGE_ENABLED is true.');
+  }
+
+  // 5e. Per-IP limits need the real client address. Behind the gateway the socket address is shared by every user.
+  if (config.DEPLOYMENT_ENV === 'prod' && !config.CLIENT_IP_HEADER) {
+    violations.push('CLIENT_IP_HEADER is required when DEPLOYMENT_ENV is prod.');
+  }
+  // With the edge on, API Gateway's caller is CloudFront, so x-client-ip would again be shared between users.
+  if (config.EDGE_ENABLED && config.CLIENT_IP_HEADER === 'x-client-ip') {
+    violations.push('CLIENT_IP_HEADER must be "x-viewer-ip" or "cloudfront-viewer-address" when EDGE_ENABLED is true.');
+  }
+  // A CloudFront header can be typed by any caller unless the origin lock proves the request came through CloudFront.
+  if (
+    (config.CLIENT_IP_HEADER === 'x-viewer-ip' || config.CLIENT_IP_HEADER === 'cloudfront-viewer-address') &&
+    !config.ORIGIN_VERIFY_SECRET?.trim()
+  ) {
+    violations.push('CLIENT_IP_HEADER names a CloudFront header, so ORIGIN_VERIFY_SECRET is required.');
   }
 
   // 5d. T6-03: email sign-in is not a production flow. Phone and WhatsApp code only.
