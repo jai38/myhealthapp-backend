@@ -1,7 +1,7 @@
 import type { PrismaClient } from '@prisma/client';
 import { runAsSystem } from '../persistence/patient-context.js';
 import { purgeAccount, purgeDueWhere, DEACTIVATION_HOLD_DAYS, DEACTIVATION_NOTICE_LEAD_DAYS } from './purge.js';
-import { sweepDeleted, sweepOrphans, type OrphanSweepResult, type SweepResult } from './retention-sweep.js';
+import { sweepAudit, sweepDeleted, sweepOrphans, type OrphanSweepResult, type SweepResult } from './retention-sweep.js';
 import { PrismaPhoneAuthStore } from '../phone-auth/prisma-store.js';
 import { PHONE_AUTH_LIMITS } from '../phone-auth/limits.js';
 
@@ -31,6 +31,8 @@ export interface PurgeRunDeps {
   notifyDeactivationPurge?: (phoneE164: string) => Promise<boolean>;
   /** Phase 12: the keyed hash of a number, to delete invites and claims addressed to a purged account. */
   phoneHash?: (phoneE164: string) => string;
+  /** EG-09: days audit rows are kept after their subject is purged (AUDIT_RETENTION_DAYS, default 365). */
+  auditRetentionDays?: number;
   now?: () => Date;
   log?: (line: string) => void;
   /** CloudWatch Embedded Metric Format lines; `Environment` is the dimension. */
@@ -46,6 +48,8 @@ export interface PurgeRunResult {
   sweep: SweepResult;
   /** M4: unconfirmed upload intents and unreferenced documents, with their stored objects. */
   orphans: OrphanSweepResult;
+  /** EG-09: audit rows of purged subjects removed after their retention. */
+  auditRowsPurged: number;
   /** EG-14: code requests, recovery counters and proofs removed. */
   otpRowsPurged: number;
   /** EG-03 */
@@ -164,6 +168,14 @@ export async function runPurge(deps: PurgeRunDeps): Promise<PurgeRunResult> {
     log('purge otp rows failed');
   }
 
+  let auditRowsPurged = 0;
+  try {
+    auditRowsPurged = await sweepAudit(deps.prisma, now, deps.auditRetentionDays);
+  } catch {
+    failures += 1;
+    log('purge audit retention failed');
+  }
+
   let exportsExpired = 0;
   try {
     exportsExpired = await deps.expireExports();
@@ -182,10 +194,11 @@ export async function runPurge(deps: PurgeRunDeps): Promise<PurgeRunResult> {
     UploadIntentsPurged: orphans.intentsPurged,
     OrphanDocumentsPurged: orphans.documentsPurged,
     OtpRowsPurged: otpRowsPurged,
+    AuditRowsPurged: auditRowsPurged,
     DeactivationNoticesUndelivered: noticesUndelivered,
   }, now));
   log(`purge run done purged=${purged} failures=${failures} exportsExpired=${exportsExpired} recordsPurged=${sweep.recordsPurged} itemsPurged=${sweep.itemsPurged} intentsPurged=${orphans.intentsPurged} orphanDocsPurged=${orphans.documentsPurged}`);
-  return { purged, failures, exportsExpired, sweep, orphans, otpRowsPurged, noticesSent, noticesUndelivered };
+  return { purged, failures, exportsExpired, sweep, orphans, otpRowsPurged, auditRowsPurged, noticesSent, noticesUndelivered };
 }
 
 /** D10 run 2: the API runs the purge on start and hourly, so an account due while the environment slept goes within an hour. */

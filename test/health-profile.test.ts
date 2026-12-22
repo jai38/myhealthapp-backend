@@ -212,9 +212,10 @@ describe('Phase 6: health profile and allergies (tasks 5 and 6)', () => {
       // of the allergy, and reconcile blocks only "Track" for a matching line (checked in test/reconcile.test.ts).
       // Plan v2 Phase 10 T3: the data export reads the person's own allergies into their own file (GDPR Art. 15). It never
       // warns, blocks or matches anything.
+      // The export's csv takes only the matcher's mostSevere rule, so it names the same severity as the Emergency card.
       // Plan v2 Phase 9 T5: the dev seed writes synthetic allergy rows (writes only, never a read of stored allergies).
       // Phase 12: the family seed does the same for its synthetic people, and so do the dev test-persona seed and the random-account tool.
-      expect(offenders.filter((f) => !f.startsWith('modules/health-profile/')).sort()).toEqual(['app.ts', 'modules/account/export/collect.ts', 'modules/account/export/summary-pdf.ts', 'modules/emergency-card/service.ts', 'modules/medical-timeline/service.ts', 'modules/medicines/service.ts', 'modules/reconcile/service.ts', 'scripts/seed-dev/asha-timeline.ts', 'scripts/seed-dev/family.ts', 'scripts/seed-dev/random-users.ts', 'scripts/seed-dev/test-personas.ts', 'scripts/seed-dev/write.ts']);
+      expect(offenders.filter((f) => !f.startsWith('modules/health-profile/')).sort()).toEqual(['app.ts', 'modules/account/export/builder.ts', 'modules/account/export/collect.ts', 'modules/account/export/summary-pdf.ts', 'modules/emergency-card/service.ts', 'modules/medical-timeline/service.ts', 'modules/medicines/service.ts', 'modules/reconcile/service.ts', 'scripts/seed-dev/asha-timeline.ts', 'scripts/seed-dev/family.ts', 'scripts/seed-dev/random-users.ts', 'scripts/seed-dev/test-personas.ts', 'scripts/seed-dev/write.ts']);
       // Plan v2 Phase 9 T3: the medical timeline lists the person's dated reactions through health-profile/dated-reactions.ts,
       // which stays in this module; the timeline itself never touches the allergy table.
       // Plan v2 Phase 9 T4: the emergency card reads the profile and allergies through health-profile/card-facts.ts, which uses the

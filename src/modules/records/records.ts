@@ -177,6 +177,23 @@ export function toDetail(row: RecordRow): RecordDetail {
   };
 }
 
+export const MAX_PAGE_SIZE = 100;
+export const DEFAULT_PAGE_SIZE = 50;
+
+export interface RecordCursor {
+  at: Date;
+  id: string;
+}
+
+const encodeRecordCursor = (r: { createdAt: Date; id: string }): string => Buffer.from(`${r.createdAt.toISOString()}|${r.id}`).toString('base64url');
+
+/** Null when the text is not a cursor this API gave out. */
+export function decodeRecordCursor(cursor: string): RecordCursor | null {
+  const [at = '', id = ''] = Buffer.from(cursor, 'base64url').toString().split('|');
+  const date = new Date(at);
+  return !Number.isNaN(date.getTime()) && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? { at: date, id } : null;
+}
+
 export class RecordService {
   constructor(
     private readonly prisma: PrismaClient,
@@ -255,22 +272,35 @@ export class RecordService {
     }
   }
 
-  /** `pending` = saved records still to review (unverified or partially verified): S06 Records to Review. */
-  async list(patientProfileId: string, opts: { pending?: boolean } = {}): Promise<RecordSummary[]> {
-    const rows = await this.prisma.healthRecord.findMany({
+  /**
+   * `pending` = saved records still to review (unverified or partially verified): S06 Records to Review.
+   * Newest first. With `limit` (or a `cursor`) one page is returned (T3-25); without, every record, as before.
+   * The cursor is the last row's time and id, so a record added or deleted meanwhile neither repeats nor skips one.
+   */
+  async list(
+    patientProfileId: string,
+    opts: { pending?: boolean; limit?: number; after?: RecordCursor } = {},
+  ): Promise<{ records: RecordSummary[]; nextCursor: string | null }> {
+    const limit = opts.limit ?? (opts.after ? DEFAULT_PAGE_SIZE : undefined);
+    const found = await this.prisma.healthRecord.findMany({
       where: {
         patientProfileId,
         deletedAt: null,
         ...(opts.pending ? { savedAt: { not: null }, verificationStatus: { in: ['unverified', 'partially_verified'] } } : {}),
+        ...(opts.after ? { OR: [{ createdAt: { lt: opts.after.at } }, { createdAt: opts.after.at, id: { lt: opts.after.id } }] } : {}),
       },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       include: recordInclude,
+      ...(limit ? { take: limit + 1 } : {}),
     });
+    const rows = limit ? found.slice(0, limit) : found;
+    const last = limit && found.length > limit ? rows[rows.length - 1] : undefined;
     // A restricted record is never named in a list (CLR-08): the date and title stay behind the unlock.
-    return rows.map((r) => {
+    const records = rows.map((r) => {
       const s = summarize(r);
       return r.isRestricted ? { ...s, title: 'Restricted record', titleIsDefault: false, documentDate: null, progress: null, provider: null, rowExtra: null } : s;
     });
+    return { records, nextCursor: last ? encodeRecordCursor(last) : null };
   }
 
   async get(patientProfileId: string, id: string): Promise<RecordResult<RecordDetail>> {

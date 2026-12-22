@@ -475,6 +475,7 @@ export const createApp = (options?: AppOptions): Express => {
         return true;
       },
       expireExports: () => exportService.expireAllDue(),
+      auditRetentionDays: env.AUDIT_RETENTION_DAYS,
       now: options?.now,
       // The normalised value: prod when NODE_ENV=production and DEPLOYMENT_ENV is unset.
       environment: env.DEPLOYMENT_ENV,
@@ -571,6 +572,11 @@ export const createApp = (options?: AppOptions): Express => {
   // Plan v2 Phase 9 T4: the emergency card (EM-01), built on the server from confirmed data only.
   patientRouter.use('/emergency-card', createEmergencyCardRouter(new EmergencyCardService(getPrismaClient(), identityFacts, options?.now), (w) => familyAlerts.managerAction(w.pid, w.userId, 'emergency_shared')));
   app.use(`${env.API_PREFIX}/patient`, ...patientGuard, patientRouter);
+
+  // T2-10: an unknown path answers in the API's error shape, not Express's HTML page.
+  app.use((_req: Request, res: Response) => {
+    res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Not found' } });
+  });
 
   app.use(errorHandler);
 

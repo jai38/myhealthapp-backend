@@ -1,5 +1,6 @@
 import { Readable } from 'node:stream';
 import archiver from 'archiver';
+import { mostSevere } from '../../health-profile/allergy-matcher.js';
 import type { ExportData, ExportFile } from './collect.js';
 import { buildSummaryPdf, courseLine, courseStatusOf, dateLabel } from './summary-pdf.js';
 import { toLocalIso, withLocalTimes } from './local-time.js';
@@ -77,8 +78,8 @@ export function csvFiles(d: ExportData): Record<string, string> {
       }),
     ),
     'allergies.csv': csv(
-      ['id', 'allergen_as_typed', 'matched_name', 'category', 'reaction', 'severity', 'certainty', 'notes', 'created_at_utc', 'created_at_local'],
-      live(d.allergies).map((a) => [a.id, a.allergenAsTyped, a.matchedName, a.category, a.reaction, a.severity, a.certainty, a.notes, a.createdAt, local(a.createdAt)]),
+      ['id', 'allergen_as_typed', 'matched_name', 'category', 'reaction', 'severity', 'certainty', 'notes', 'created_at_utc', 'created_at_local', 'most_severe'],
+      live(d.allergies).map((a) => [a.id, a.allergenAsTyped, a.matchedName, a.category, a.reaction, a.severity, a.certainty, a.notes, a.createdAt, local(a.createdAt), mostSevere(a as unknown as Parameters<typeof mostSevere>[0])]),
     ),
     'conditions.csv': csv(
       ['id', 'name_as_typed', 'matched_name', 'status', 'certainty', 'since', 'until', 'private', 'notes'],
@@ -168,7 +169,9 @@ export function fieldDictionary(): string {
     '  detail per field: asWritten (the text on the page), readByAi (the value the AI read), yourValue (what you typed),',
     '  source (read, edited, unable, not_on_document), unclear, history (earlier values).',
     '  reading: which AI provider read the record and when. earlierReadings: older readings replaced when the type changed.',
-    '  pages: each page, its file, and for a split record the page range (pdfPageFrom to pdfPageTo) of the larger file.',
+    '  pages: each page, its file, the name the file had when you added it (originalFileName), and for a split record the',
+    '  page range (pdfPageFrom to pdfPageTo) of the larger file.',
+    '  checkReminderAt: the reminder to finish checking. previousVersionId: the record this is an updated copy of.',
     'medicines.json: courses (nameAsWritten is what the document or you wrote; normalizedMedicineName is a matched name),',
     '  scheduleVersions (timesOfDay are clock times in timeZone), courseEvents and detailHistory.',
     'prescriptions.json: prescriptions and their lines. isActiveMedication is false for a past prescription.',
@@ -176,10 +179,12 @@ export function fieldDictionary(): string {
     'reconcile.json: what you decided for each line of a saved record (decision, current use, whether checked with a doctor).',
     'doses.json: only the doses you recorded. status is what you chose. Doses you did not record are not listed.',
     'measurements.json: values and units exactly as you entered them. labTestLinks connect lab tests to records.',
-    'conditions.json: certainty is how sure you said you were; isPrivate marks conditions hidden from managers.',
+    'conditions.json: certainty is how sure you said you were; isPrivate marks conditions hidden from managers. wordings are',
+    '  the words your documents used; dismissedSuggestions are suggestions from documents you dismissed.',
+    'timeline-events.json: entries of the first version of the timeline, when any are still stored.',
     'notifications.json: the notices Ayoreni made for you (type, times, record or medicine ids). Not their text.',
     'access.json: managers (who can manage this profile), events (dated consent receipts; "by" is you, the manager or someone else),',
-    '  managing (profiles you manage: name, role, level, status), invitesSent and blockedNumbers (numbers are masked).',
+    '  managing (profiles you manage: name, role, level, status), invitesSent, blockedNumbers and handovers (numbers are masked).',
     'account-pauses.json: the periods your account was paused.',
     'processing.json: the services Ayoreni uses to hold or process your data, and the dates of AI readings.',
     'Roles: MANAGER or GUARDIAN. Access levels: FULL or VIEW. Alert levels: ALL, CRITICAL_ONLY or NONE.',
@@ -210,7 +215,8 @@ export function jsonFiles(rawData: ExportData): Record<string, unknown> {
     'medicines.json': { courses: d.courses, scheduleVersions: d.scheduleVersions, courseEvents: d.courseEvents, detailHistory: d.courseDetailHistory },
     'doses.json': d.doses,
     'measurements.json': { measurements: d.measurements, labTestLinks: d.labTestLinks },
-    'conditions.json': { conditions: d.conditions, links: d.conditionLinks, history: d.conditionHistory, merges: d.conditionMerges },
+    'conditions.json': { conditions: d.conditions, links: d.conditionLinks, history: d.conditionHistory, merges: d.conditionMerges, wordings: d.conditionWordings, dismissedSuggestions: d.dismissedSuggestions },
+    'timeline-events.json': d.timelineEvents,
     'notifications.json': d.notifications,
     'access.json': d.access,
     'account-pauses.json': d.accountPauses,

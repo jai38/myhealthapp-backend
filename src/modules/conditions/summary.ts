@@ -15,8 +15,9 @@ export function recordsSummary(prisma: PrismaClient, pid: string, now: Date = ne
 }
 
 async function summarise(prisma: PrismaClient, pid: string, now: Date) {
-  const [documentsCount, recent, conditions, items, measurements, timeline] = await Promise.all([
+  const [documentsCount, unsavedCount, recent, conditions, items, measurements, timeline] = await Promise.all([
     prisma.healthRecord.count({ where: { patientProfileId: pid, deletedAt: null, savedAt: { not: null } } }),
+    prisma.healthRecord.count({ where: { patientProfileId: pid, deletedAt: null, savedAt: null } }),
     prisma.healthRecord.findMany({
       where: { patientProfileId: pid, deletedAt: null, savedAt: { not: null } },
       orderBy: [{ savedAt: 'desc' }, { id: 'asc' }],
@@ -30,7 +31,8 @@ async function summarise(prisma: PrismaClient, pid: string, now: Date) {
   ]);
   const n = (s: string) => conditions.find((c) => c.status === s)?._count._all ?? 0;
   return {
-    documents: { count: documentsCount },
+    /** `unsaved`: uploads not saved yet. GET /records lists them, so the home is not empty when only they exist (R2-06). */
+    documents: { count: documentsCount, unsaved: unsavedCount },
     conditions: {
       current: n('CURRENT'),
       notSure: n('NOT_SURE'),

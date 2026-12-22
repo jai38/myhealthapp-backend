@@ -95,6 +95,8 @@ export const envSchema = z.object({
   // Which copy of the backend this is. dev and prod share one AWS account; validateProductionConfig
   // refuses a dev deployment wired to prod data or the reverse. Unset means prod in production, local elsewhere.
   DEPLOYMENT_ENV: z.enum(['local', 'dev', 'prod']).optional(),
+  // EG-09: days audit rows are kept after the account they are about is purged. At least 30, so a typo can't erase them at once.
+  AUDIT_RETENTION_DAYS: z.coerce.number().int().min(30).max(3650).default(365),
 
   // --- Phone sign-in with WhatsApp codes (Phase 5) ---
   // 'meta' sends through the Meta Cloud API; 'memory' keeps codes in-process (local and tests only);
