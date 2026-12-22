@@ -106,7 +106,7 @@ describe('a guardian and the 18th birthday', () => {
     // All they see of the grown-up child: that the profile exists and where the claim stands.
     const managed = (await w.api('get', `${API}/family/managed`, g)).body.data;
     expect(managed.profiles.map((p: any) => p.profileId)).toEqual([sibling.pid]);
-    expect(managed.endedAtEighteen).toEqual([{ profileId: pid, name: 'Riya Test', claimStatus: 'NOT_CLAIMED', phoneMasked: null, inviteExpiresAt: null, sentByYou: null }]);
+    expect(managed.endedAtEighteen).toEqual([{ profileId: pid, name: 'Riya Test', claimStatus: 'NOT_CLAIMED', phoneMasked: null, inviteExpiresAt: null, sentByYou: null, invitesLeft: null }]);
   });
 
   it('dose follow-ups no longer reach the guardian', async () => {
