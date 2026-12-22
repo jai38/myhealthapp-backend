@@ -9,11 +9,14 @@ import {
   DocumentRecord,
   DocumentStatus,
 } from './document-repository.js';
+import { Gate } from './confirm-gate.js';
 import type { DuplicateOf, ExactCopyFinder } from './exact-copy.js';
 
 export { DocumentRecord, DocumentStatus };
 
 export class DocumentService {
+  private readonly confirms = new Gate();
+
   constructor(
     private readonly storageProvider: StorageProvider,
     private readonly docRepository: DocumentRepository,
@@ -57,12 +60,9 @@ export class DocumentService {
     claimedMimeType: string,
     clientChecksum?: string
   ): Promise<DocumentRecord> {
-    // 1. Retrieve, parse, and verify actual object from private storage
-    const metadata: StorageObjectMetadata = await this.storageProvider.verifyAndFinalizeUpload(
-      storageKey,
-      patientProfileId,
-      claimedMimeType,
-      clientChecksum
+    // 1. Retrieve, parse, and verify actual object from private storage (a few at a time per task, T7-01)
+    const metadata: StorageObjectMetadata = await this.confirms.run(() =>
+      this.storageProvider.verifyAndFinalizeUpload(storageKey, patientProfileId, claimedMimeType, clientChecksum)
     );
 
     // 2. Persist in authoritative database repository

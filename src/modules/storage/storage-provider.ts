@@ -19,6 +19,7 @@ import {
   DocumentValidationResult,
   MAX_FILE_SIZE_BYTES,
 } from './file-parser-validator.js';
+import { ServiceBusyError } from '../../middleware/busy.js';
 import { UploadIntentRepository, PrismaUploadIntentRepository } from '../documents/upload-intent-repository.js';
 
 export interface StorageObjectMetadata {
@@ -239,6 +240,8 @@ export class S3StorageProvider implements StorageProvider {
       // 3. Perform deep parser-based validation (PDF structure, encryption, image dimensions)
       const validation = await validateDocumentContent(fileBuffer, intent.mimeType);
       if (!validation.isValid) {
+        // Out of time, not a bad file: nothing is accepted, the lock is released (below) and the app may try again.
+        if (validation.retryable) throw new ServiceBusyError(validation.error);
         await this.uploadIntentRepo.markRejected(
           storageKey,
           patientProfileId,
@@ -519,6 +522,8 @@ export class MemoryStorageProvider implements StorageProvider {
       // Parser-based validation
       const validation = await validateDocumentContent(fileBuffer, intent.mimeType);
       if (!validation.isValid) {
+        // Out of time, not a bad file: nothing is accepted, the lock is released (below) and the app may try again.
+        if (validation.retryable) throw new ServiceBusyError(validation.error);
         await this.uploadIntentRepo.markRejected(
           storageKey,
           patientProfileId,

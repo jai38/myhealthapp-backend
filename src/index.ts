@@ -1,4 +1,5 @@
 import { createApp } from './app.js';
+import { warmParserWorker } from './modules/storage/file-parser-validator.js';
 import { env } from './config/env.js';
 import { assertDatabaseRoleRespectsRls, READ_ROLE_SQL, type RoleAttributes } from './config/db-role-check.js';
 import { getBasePrismaClient, getPrismaClient } from './modules/persistence/database.js';
@@ -21,6 +22,8 @@ async function preflight(): Promise<void> {
 
 function start(): void {
   const app = createApp();
+  // T7-01: the PDF parser worker starts now, not on the first upload.
+  warmParserWorker();
 
   const server = app.listen(env.PORT, () => {
     // Safe logging: port and mode only, no tokens or PII

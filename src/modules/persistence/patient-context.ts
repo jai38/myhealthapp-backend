@@ -26,6 +26,17 @@ export interface PatientContext {
   system?: boolean;
   /** Set inside an interactive transaction, which has already told Postgres the scope. */
   inTransaction?: boolean;
+  /**
+   * T7-04: an open transaction that has already set exactly this context's scope (inOneScope). Model queries made with
+   * this context run on it. It lives only in this context object: any other scope starts a new one and never sees it.
+   */
+  held?: HeldScope;
+}
+
+export interface HeldScope {
+  /** The unscoped client the transaction belongs to. */
+  base: object;
+  tx: unknown;
 }
 
 const storage = new AsyncLocalStorage<PatientContext>();
@@ -42,6 +53,9 @@ export function runAsUser<T>(userId: string, fn: () => T): T {
 
 /** Explicit, auditable bypass for trusted code. Callers: sign-in stores, access guard lookup, result consumer, seed. */
 export function runAsSystem<T>(fn: () => T): T {
+  // Already system inside a held system transaction: the same scope, so stay on it rather than take a second connection.
+  const current = storage.getStore();
+  if (current?.system && current.held) return fn();
   return storage.run({ system: true }, fn);
 }
 
@@ -61,7 +75,13 @@ export function currentPatientContext(): PatientContext | undefined {
 }
 
 export function runInTransactionScope<T>(fn: () => T): T {
-  return storage.run({ ...(storage.getStore() ?? {}), inTransaction: true }, fn);
+  const { held: _held, ...context } = storage.getStore() ?? {};
+  return storage.run({ ...context, inTransaction: true }, fn);
+}
+
+/** Runs `fn` in the current context with a transaction that already holds this context's scope. */
+export function runWithHeldScope<T>(held: HeldScope, fn: () => T): T {
+  return storage.run({ ...(storage.getStore() ?? {}), held }, fn);
 }
 
 /** The three Postgres settings the RLS policies read, for the current context. */

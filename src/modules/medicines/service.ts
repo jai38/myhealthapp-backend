@@ -1,5 +1,5 @@
 import { Prisma, type PrismaClient, type Course, type ScheduleVersion, type IntakeEntry } from '@prisma/client';
-import { runTransaction } from '../persistence/database.js';
+import { inOneScope, runTransaction } from '../persistence/database.js';
 import { recordMedicineAudit } from './audit.js';
 import { writeCourseEvent } from './course-events.js';
 import {
@@ -280,93 +280,99 @@ export class MedicineService {
   }
 
   async listCourses(pid: string, opts: { tab: ListTab; kind?: CourseKind }) {
-    const now = this.clock();
-    const courses = await this.prisma.course.findMany({
-      where: { patientProfileId: pid, ...(opts.kind ? { kind: opts.kind } : {}) },
-      include: { schedules: { orderBy: { version: 'asc' } } },
-    });
-    const allergens = await this.allergens(pid);
-    const stats = await this.prisma.intakeEntry.groupBy({
-      by: ['courseId'],
-      where: { patientProfileId: pid, status: 'taken', courseId: { in: courses.map((c) => c.id) } },
-      _count: { _all: true },
-      _max: { occurredAt: true },
-    });
-    const statMap = new Map(stats.map((s) => [s.courseId, { takenCount: s._count._all, lastTakenAt: s._max.occurredAt }]));
+    return inOneScope(this.prisma, async () => {
+      const now = this.clock();
+      const courses = await this.prisma.course.findMany({
+        where: { patientProfileId: pid, ...(opts.kind ? { kind: opts.kind } : {}) },
+        include: { schedules: { orderBy: { version: 'asc' } } },
+      });
+      const allergens = await this.allergens(pid);
+      const stats = await this.prisma.intakeEntry.groupBy({
+        by: ['courseId'],
+        where: { patientProfileId: pid, status: 'taken', courseId: { in: courses.map((c) => c.id) } },
+        _count: { _all: true },
+        _max: { occurredAt: true },
+      });
+      const statMap = new Map(stats.map((s) => [s.courseId, { takenCount: s._count._all, lastTakenAt: s._max.occurredAt }]));
 
-    const tabOf = (c: CourseWithVersions): ListTab => {
-      const status = this.statusOf(c, now);
-      if (status === 'PAUSED') return 'paused';
-      const latest = latestVersion(c.schedules.map(toFacts));
-      return status === 'ACTIVE' && latest && !latest.asNeeded ? 'scheduled' : 'history';
-    };
-    const ranges = await this.recordedRanges(pid, courses.filter((c) => c.source === 'RECORDED').map((c) => c.id));
-    const rows = courses.map((c) => ({ course: c, tab: tabOf(c), view: this.view(c, now, allergens, statMap.get(c.id), ranges.get(c.id) ?? null) }));
-    const counts = { scheduled: 0, paused: 0, history: 0 };
-    for (const r of rows) counts[r.tab]++;
+      const tabOf = (c: CourseWithVersions): ListTab => {
+        const status = this.statusOf(c, now);
+        if (status === 'PAUSED') return 'paused';
+        const latest = latestVersion(c.schedules.map(toFacts));
+        return status === 'ACTIVE' && latest && !latest.asNeeded ? 'scheduled' : 'history';
+      };
+      const ranges = await this.recordedRanges(pid, courses.filter((c) => c.source === 'RECORDED').map((c) => c.id));
+      const rows = courses.map((c) => ({ course: c, tab: tabOf(c), view: this.view(c, now, allergens, statMap.get(c.id), ranges.get(c.id) ?? null) }));
+      const counts = { scheduled: 0, paused: 0, history: 0 };
+      for (const r of rows) counts[r.tab]++;
 
-    const chosen = rows.filter((r) => r.tab === opts.tab);
-    const activity = (r: (typeof rows)[number]) =>
-      Math.max(r.view.lastTakenAt ? Date.parse(r.view.lastTakenAt) : 0, r.course.stoppedOn?.getTime() ?? 0, r.course.completedOn?.getTime() ?? 0, r.course.createdAt.getTime());
-    if (opts.tab === 'scheduled') {
-      chosen.sort((a, b) => (a.view.nextDose ? Date.parse(a.view.nextDose.scheduledAt) : Infinity) - (b.view.nextDose ? Date.parse(b.view.nextDose.scheduledAt) : Infinity));
-    } else if (opts.tab === 'paused') {
-      chosen.sort((a, b) => (b.course.pausedOn?.getTime() ?? 0) - (a.course.pausedOn?.getTime() ?? 0) || b.course.updatedAt.getTime() - a.course.updatedAt.getTime());
-    } else {
-      chosen.sort((a, b) => activity(b) - activity(a));
-    }
-    return {
-      tab: opts.tab,
-      counts,
-      courses: chosen.map((r) => ({ ...r.view, ...(opts.tab === 'history' ? { historySection: r.course.status === 'INACTIVE' ? 'prescribed_not_started' : 'taken' } : {}) })),
-    };
+      const chosen = rows.filter((r) => r.tab === opts.tab);
+      const activity = (r: (typeof rows)[number]) =>
+        Math.max(r.view.lastTakenAt ? Date.parse(r.view.lastTakenAt) : 0, r.course.stoppedOn?.getTime() ?? 0, r.course.completedOn?.getTime() ?? 0, r.course.createdAt.getTime());
+      if (opts.tab === 'scheduled') {
+        chosen.sort((a, b) => (a.view.nextDose ? Date.parse(a.view.nextDose.scheduledAt) : Infinity) - (b.view.nextDose ? Date.parse(b.view.nextDose.scheduledAt) : Infinity));
+      } else if (opts.tab === 'paused') {
+        chosen.sort((a, b) => (b.course.pausedOn?.getTime() ?? 0) - (a.course.pausedOn?.getTime() ?? 0) || b.course.updatedAt.getTime() - a.course.updatedAt.getTime());
+      } else {
+        chosen.sort((a, b) => activity(b) - activity(a));
+      }
+      return {
+        tab: opts.tab,
+        counts,
+        courses: chosen.map((r) => ({ ...r.view, ...(opts.tab === 'history' ? { historySection: r.course.status === 'INACTIVE' ? 'prescribed_not_started' : 'taken' } : {}) })),
+      };
+    });
   }
 
   async getCourse(pid: string, id: string, timeZone: string = DEFAULT_TIME_ZONE) {
-    const now = this.clock();
-    const course = await this.loadCourse(pid, id);
-    const allergens = await this.allergens(pid);
-    const [history, historyCount, earlier, stats] = await Promise.all([
-      this.prisma.intakeEntry.findMany({ where: { courseId: id, patientProfileId: pid }, orderBy: { occurredAt: 'desc' }, take: HISTORY_PAGE }),
-      this.prisma.intakeEntry.count({ where: { courseId: id, patientProfileId: pid } }),
-      this.prisma.courseDetailHistory.findMany({ where: { courseId: id, patientProfileId: pid }, orderBy: { replacedAt: 'desc' } }),
-      this.prisma.intakeEntry.aggregate({ where: { courseId: id, patientProfileId: pid, status: 'taken' }, _count: { _all: true }, _max: { occurredAt: true } }),
-    ]);
-    const day = localDate(now, timeZone);
-    const todays = (await this.dosesForDay([course], now, timeZone, day)).doses;
-    return {
-      ...this.view(course, now, allergens, { takenCount: stats._count._all, lastTakenAt: stats._max.occurredAt }, (await this.recordedRanges(pid, course.source === 'RECORDED' ? [id] : [])).get(id) ?? null),
-      scheduleVersions: course.schedules.map((v) => ({
-        ...scheduleView(toFacts(v)),
-        effectiveFrom: iso(v.effectiveFrom),
-        effectiveUntil: iso(v.effectiveUntil),
-      })),
-      todaysDoses: todays,
-      history: history.map(intakeView),
-      historyCount,
-      earlierDetails: earlier.map((h) => ({
-        replacedAt: h.replacedAt.toISOString(),
-        kind: h.kind,
-        nameAsWritten: h.nameAsWritten,
-        strength: h.strength,
-        form: h.form,
-        amountPerDose: h.amountPerDose,
-        foodTiming: h.foodTiming,
-        instructions: h.instructions,
-        notes: h.notes,
-      })),
-    };
+    return inOneScope(this.prisma, async () => {
+      const now = this.clock();
+      const course = await this.loadCourse(pid, id);
+      const allergens = await this.allergens(pid);
+      const [history, historyCount, earlier, stats] = await Promise.all([
+        this.prisma.intakeEntry.findMany({ where: { courseId: id, patientProfileId: pid }, orderBy: { occurredAt: 'desc' }, take: HISTORY_PAGE }),
+        this.prisma.intakeEntry.count({ where: { courseId: id, patientProfileId: pid } }),
+        this.prisma.courseDetailHistory.findMany({ where: { courseId: id, patientProfileId: pid }, orderBy: { replacedAt: 'desc' } }),
+        this.prisma.intakeEntry.aggregate({ where: { courseId: id, patientProfileId: pid, status: 'taken' }, _count: { _all: true }, _max: { occurredAt: true } }),
+      ]);
+      const day = localDate(now, timeZone);
+      const todays = (await this.dosesForDay([course], now, timeZone, day)).doses;
+      return {
+        ...this.view(course, now, allergens, { takenCount: stats._count._all, lastTakenAt: stats._max.occurredAt }, (await this.recordedRanges(pid, course.source === 'RECORDED' ? [id] : [])).get(id) ?? null),
+        scheduleVersions: course.schedules.map((v) => ({
+          ...scheduleView(toFacts(v)),
+          effectiveFrom: iso(v.effectiveFrom),
+          effectiveUntil: iso(v.effectiveUntil),
+        })),
+        todaysDoses: todays,
+        history: history.map(intakeView),
+        historyCount,
+        earlierDetails: earlier.map((h) => ({
+          replacedAt: h.replacedAt.toISOString(),
+          kind: h.kind,
+          nameAsWritten: h.nameAsWritten,
+          strength: h.strength,
+          form: h.form,
+          amountPerDose: h.amountPerDose,
+          foodTiming: h.foodTiming,
+          instructions: h.instructions,
+          notes: h.notes,
+        })),
+      };
+    });
   }
 
   async listIntakes(pid: string, courseId: string, opts: { limit: number; before?: Date }) {
-    await this.loadCourse(pid, courseId);
-    const rows = await this.prisma.intakeEntry.findMany({
-      where: { courseId, patientProfileId: pid, ...(opts.before ? { occurredAt: { lt: opts.before } } : {}) },
-      orderBy: { occurredAt: 'desc' },
-      take: opts.limit + 1,
+    return inOneScope(this.prisma, async () => {
+      await this.loadCourse(pid, courseId);
+      const rows = await this.prisma.intakeEntry.findMany({
+        where: { courseId, patientProfileId: pid, ...(opts.before ? { occurredAt: { lt: opts.before } } : {}) },
+        orderBy: { occurredAt: 'desc' },
+        take: opts.limit + 1,
+      });
+      const page = rows.slice(0, opts.limit);
+      return { entries: page.map(intakeView), nextBefore: rows.length > opts.limit ? page[page.length - 1]!.occurredAt.toISOString() : null };
     });
-    const page = rows.slice(0, opts.limit);
-    return { entries: page.map(intakeView), nextBefore: rows.length > opts.limit ? page[page.length - 1]!.occurredAt.toISOString() : null };
   }
 
   // ---------------------------------------------------------------- doses and Today
@@ -416,60 +422,62 @@ export class MedicineService {
   }
 
   async today(pid: string, timeZone: string = DEFAULT_TIME_ZONE) {
-    const now = this.clock();
-    const day = localDate(now, timeZone);
-    const courses = await this.prisma.course.findMany({
-      where: { patientProfileId: pid, status: 'ACTIVE' },
-      include: { schedules: { orderBy: { version: 'asc' } } },
-    });
-    const { doses } = await this.dosesForDay(courses, now, timeZone, day);
-    const upcoming = doses.find((d) => d.status === 'UPCOMING');
-    const count = (s: DoseStatus) => doses.filter((d) => d.status === s).length;
-    const pending = count('UPCOMING') + count('DUE_NOW') + count('NOT_CONFIRMED');
-    // Every-few-hours courses are one compact row each ("every 6 hours, 2 of 4 taken, Next: 6:00 PM"), not a row per dose.
-    const hourly = new Map<string, number>();
-    for (const c of courses) {
-      const latest = latestVersion(c.schedules.map(toFacts));
-      if (latest?.intervalHours) hourly.set(c.id, latest.intervalHours);
-    }
-    const compact = [...hourly.entries()].flatMap(([courseId, intervalHours]) => {
-      const own = doses.filter((d) => d.courseId === courseId);
-      if (own.length === 0) return [];
-      const next = own.find((d) => d.status === 'DUE_NOW') ?? own.find((d) => d.status === 'UPCOMING');
-      const first = own[0]!;
-      return [
-        {
-          courseId,
-          nameAsWritten: first.nameAsWritten,
-          kind: first.kind,
-          strength: first.strength,
-          intervalHours,
-          taken: own.filter((d) => d.status === 'TAKEN').length,
-          total: own.length,
-          dueNow: own.filter((d) => d.status === 'DUE_NOW').length,
-          needsConfirming: own.filter((d) => d.status === 'NOT_CONFIRMED').length,
-          nextDose: next ? { scheduledAt: next.scheduledAt, displayTime: next.displayTime, status: next.status } : null,
-          doses: own,
+    return inOneScope(this.prisma, async () => {
+      const now = this.clock();
+      const day = localDate(now, timeZone);
+      const courses = await this.prisma.course.findMany({
+        where: { patientProfileId: pid, status: 'ACTIVE' },
+        include: { schedules: { orderBy: { version: 'asc' } } },
+      });
+      const { doses } = await this.dosesForDay(courses, now, timeZone, day);
+      const upcoming = doses.find((d) => d.status === 'UPCOMING');
+      const count = (s: DoseStatus) => doses.filter((d) => d.status === s).length;
+      const pending = count('UPCOMING') + count('DUE_NOW') + count('NOT_CONFIRMED');
+      // Every-few-hours courses are one compact row each ("every 6 hours, 2 of 4 taken, Next: 6:00 PM"), not a row per dose.
+      const hourly = new Map<string, number>();
+      for (const c of courses) {
+        const latest = latestVersion(c.schedules.map(toFacts));
+        if (latest?.intervalHours) hourly.set(c.id, latest.intervalHours);
+      }
+      const compact = [...hourly.entries()].flatMap(([courseId, intervalHours]) => {
+        const own = doses.filter((d) => d.courseId === courseId);
+        if (own.length === 0) return [];
+        const next = own.find((d) => d.status === 'DUE_NOW') ?? own.find((d) => d.status === 'UPCOMING');
+        const first = own[0]!;
+        return [
+          {
+            courseId,
+            nameAsWritten: first.nameAsWritten,
+            kind: first.kind,
+            strength: first.strength,
+            intervalHours,
+            taken: own.filter((d) => d.status === 'TAKEN').length,
+            total: own.length,
+            dueNow: own.filter((d) => d.status === 'DUE_NOW').length,
+            needsConfirming: own.filter((d) => d.status === 'NOT_CONFIRMED').length,
+            nextDose: next ? { scheduledAt: next.scheduledAt, displayTime: next.displayTime, status: next.status } : null,
+            doses: own,
+          },
+        ];
+      });
+      const groups = (['morning', 'afternoon', 'evening'] as const)
+        .map((group) => ({ group, doses: doses.filter((d) => d.group === group && !hourly.has(d.courseId)) }))
+        .filter((g) => g.doses.length > 0);
+      return {
+        date: day,
+        timeZone,
+        hero: {
+          taken: count('TAKEN'),
+          total: doses.length,
+          dueNow: count('DUE_NOW'),
+          needsConfirming: count('NOT_CONFIRMED'),
+          nextDose: upcoming ? { courseId: upcoming.courseId, nameAsWritten: upcoming.nameAsWritten, scheduledAt: upcoming.scheduledAt, displayTime: upcoming.displayTime } : null,
+          allDone: doses.length > 0 && pending === 0,
         },
-      ];
+        groups,
+        compact,
+      };
     });
-    const groups = (['morning', 'afternoon', 'evening'] as const)
-      .map((group) => ({ group, doses: doses.filter((d) => d.group === group && !hourly.has(d.courseId)) }))
-      .filter((g) => g.doses.length > 0);
-    return {
-      date: day,
-      timeZone,
-      hero: {
-        taken: count('TAKEN'),
-        total: doses.length,
-        dueNow: count('DUE_NOW'),
-        needsConfirming: count('NOT_CONFIRMED'),
-        nextDose: upcoming ? { courseId: upcoming.courseId, nameAsWritten: upcoming.nameAsWritten, scheduledAt: upcoming.scheduledAt, displayTime: upcoming.displayTime } : null,
-        allDone: doses.length > 0 && pending === 0,
-      },
-      groups,
-      compact,
-    };
   }
 
   // ---------------------------------------------------------------- courses: create and edit
