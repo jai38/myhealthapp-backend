@@ -259,8 +259,10 @@ export class MeasurementService {
     const takenAt = this.resolveTakenAt(body.takenAt);
     const stored = normalize(body, 'USER');
     await this.checkFixedUnit(this.prisma, pid, stored);
-    await this.checks(pid, stored, takenAt, { saveAnyway: body.saveAnyway === true, addAnyway: body.addAnyway === true });
     const row = await runTransaction(this.prisma, async (tx) => {
+      // A double tap sends the same reading twice at once: one waits here, then sees the other's row and is a duplicate.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'measurement:' + pid}))`;
+      await this.checks(tx, pid, stored, takenAt, { saveAnyway: body.saveAnyway === true, addAnyway: body.addAnyway === true });
       const created = await tx.measurement.create({ data: { patientProfileId: pid, ...toData(stored), takenAt, timeKnown: true, source: 'USER', createdByUserId: userId } });
       await this.fixUnitIfUnset(tx, pid, stored);
       await recordMeasurementAudit(tx, { userId, kind: 'CREATED', resourceId: created.id });
@@ -289,7 +291,7 @@ export class MeasurementService {
     const takenAt = patch.takenAt !== undefined ? this.resolveTakenAt(patch.takenAt) : cur.takenAt;
     // A unit fix converts nothing (HM-01 12.2), so only a changed value, unit or time is checked again.
     const changed = patch.value !== undefined || patch.systolic !== undefined || patch.diastolic !== undefined || patch.pulse !== undefined || patch.unit !== undefined || patch.takenAt !== undefined;
-    if (changed) await this.checks(pid, stored, takenAt, { saveAnyway: patch.saveAnyway === true, addAnyway: true, excludeId: id });
+    if (changed) await this.checks(this.prisma, pid, stored, takenAt, { saveAnyway: patch.saveAnyway === true, addAnyway: true, excludeId: id });
     const row = await runTransaction(this.prisma, async (tx) => {
       const updated = await tx.measurement.update({
         where: { id },
@@ -349,15 +351,16 @@ export class MeasurementService {
       throw invalid('takenAt', 'This visit has no checked date. Say when this was taken');
     }
     const stored = normalize(body, 'DOCTOR_NOTE');
-    const dup = await this.prisma.measurement.findFirst({ where: { patientProfileId: pid, sourceItemId: item.id, deletedAt: null }, select: { id: true } });
-    if (dup && body.addAnyway !== true) throw new MeasurementError(409, 'ALREADY_ADDED', 'You already added this reading', undefined, { measurementId: dup.id });
-    await this.checks(pid, stored, takenAt, { saveAnyway: body.saveAnyway === true, addAnyway: true });
     const details = await this.prisma.recordReadingItem.findFirst({
       where: { recordId: item.recordId, patientProfileId: pid, kind: 'details', state: { in: CHECKED_STATES }, reading: { supersededAt: null } },
       select: { fields: { where: { key: 'doctorName' }, select: { key: true, readValue: true, userValue: true, source: true } } },
     });
     const doctor = details?.fields[0] ? effectiveValue(details.fields[0])?.trim() || null : null;
     const row = await runTransaction(this.prisma, async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'measurement:' + pid}))`;
+      const dup = await tx.measurement.findFirst({ where: { patientProfileId: pid, sourceItemId: item.id, deletedAt: null }, select: { id: true } });
+      if (dup && body.addAnyway !== true) throw new MeasurementError(409, 'ALREADY_ADDED', 'You already added this reading', undefined, { measurementId: dup.id });
+      await this.checks(tx, pid, stored, takenAt, { saveAnyway: body.saveAnyway === true, addAnyway: true });
       const created = await tx.measurement.create({
         data: { patientProfileId: pid, ...toData(stored), takenAt, timeKnown, source: 'DOCTOR_NOTE', sourceRecordId: item.recordId, sourceItemId: item.id, recordedBy: doctor, createdByUserId: userId, checkedByUserId: userId },
       });
@@ -392,7 +395,7 @@ export class MeasurementService {
   }
 
   /** The typo check and the duplicate check. Flags only (never high, low or normal); Save Anyway and Add Anyway skip them. */
-  private async checks(pid: string, s: Stored, takenAt: Date, o: { saveAnyway: boolean; addAnyway: boolean; excludeId?: string }): Promise<void> {
+  private async checks(db: Db, pid: string, s: Stored, takenAt: Date, o: { saveAnyway: boolean; addAnyway: boolean; excludeId?: string }): Promise<void> {
     const flags: Flag[] = [];
     if (!o.saveAnyway) {
       const [systolic, diastolic] = s.type === 'BLOOD_PRESSURE' ? [s.valueNum, s.valueNum2] : [null, null];
@@ -400,7 +403,7 @@ export class MeasurementService {
         ...rangeFlags({ type: s.type, unit: s.unit, value: s.type === 'BLOOD_PRESSURE' ? null : s.valueNum, systolic, diastolic, pulse: s.type === 'BLOOD_PRESSURE' ? s.pulseNum : null }),
       );
       if (s.type === 'WEIGHT' && s.valueNum !== null) {
-        const prev = await this.prisma.measurement.findFirst({
+        const prev = await db.measurement.findFirst({
           where: { patientProfileId: pid, type: 'WEIGHT', deletedAt: null, unit: s.unit, takenAt: { lte: takenAt }, ...(o.excludeId ? { id: { not: o.excludeId } } : {}) },
           orderBy: [{ takenAt: 'desc' }, { id: 'asc' }],
         });
@@ -410,7 +413,7 @@ export class MeasurementService {
       }
     }
     let duplicate: string | null = null;
-    if (!o.addAnyway) duplicate = await this.findDuplicate(pid, s, takenAt);
+    if (!o.addAnyway) duplicate = await this.findDuplicate(db, pid, s, takenAt);
     if (flags.length > 0) {
       throw new MeasurementError(409, 'CHECK_THIS_NUMBER', 'Check this number', undefined, { flags, duplicateOf: duplicate });
     }
@@ -418,9 +421,9 @@ export class MeasurementService {
   }
 
   /** The same type, value and unit from the person in the same minute (HM-01 section 7). */
-  private async findDuplicate(pid: string, s: Stored, takenAt: Date): Promise<string | null> {
+  private async findDuplicate(db: Db, pid: string, s: Stored, takenAt: Date): Promise<string | null> {
     const from = new Date(Math.floor(takenAt.getTime() / 60000) * 60000);
-    const rows = await this.prisma.measurement.findMany({
+    const rows = await db.measurement.findMany({
       where: { patientProfileId: pid, type: s.type, deletedAt: null, source: 'USER', unit: s.unit, takenAt: { gte: from, lt: new Date(from.getTime() + 60000) } },
     });
     const same = rows.find((r) =>

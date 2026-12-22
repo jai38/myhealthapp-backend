@@ -18,7 +18,7 @@ export function createDocumentRouter(documentService: DocumentService): Router {
   router.post('/upload-intent', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const { filename, mimeType, fileSizeBytes } = req.body;
-      if (!filename || !mimeType || typeof fileSizeBytes !== 'number') {
+      if (!filename || !mimeType || !Number.isInteger(fileSizeBytes)) {
         res.status(400).json({
           error: { code: 'BAD_REQUEST', message: 'Missing required upload parameters: filename, mimeType, and numeric fileSizeBytes' },
         });

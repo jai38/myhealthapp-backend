@@ -8,7 +8,8 @@ export function foldText(text: string): string {
   return text
     .normalize('NFKD')
     .replace(/[̀-ͯ]/g, '')
-    .replace(/[\u200b-\u200d\u2060\ufeff]/g, '')
+    // Invisible format characters (zero-width space and joiners, soft hyphen, direction marks) never split or change a name.
+    .replace(/\p{Cf}/gu, '')
     .normalize('NFC')
     .toLowerCase()
     .replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ')

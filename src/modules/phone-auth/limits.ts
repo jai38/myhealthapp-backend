@@ -46,6 +46,8 @@ export const PHONE_AUTH_LIMITS = {
 
   accessTokenTtlSeconds: 15 * 60,
   refreshTokenTtlSeconds: 30 * 24 * 60 * 60,
+  /** T3-08: a just-replaced refresh token gets the same new pair for this long, while the new one is unused. */
+  refreshReplayGraceSeconds: 60,
 
   /** Wrong recovery-code tries per number, per account and per phone before a lock (P01, P02, A03): 5 tries, then 30 minutes. */
   maxRecoveryAttempts: 5,

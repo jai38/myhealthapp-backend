@@ -22,7 +22,7 @@ import {
   dueNowEnd,
   doseDay,
 } from './engine.js';
-import { loadAllergyFacts, matchAllergies, nameMatchesAllergen, type AllergyFacts } from '../health-profile/allergy-matcher.js';
+import { loadAllergyFacts, matchAllergies, mostSevere, nameMatchesAllergen, type AllergyFacts } from '../health-profile/allergy-matcher.js';
 import { assertFresh, checkIfMatch, type IfMatch } from '../../middleware/if-match.js';
 import { DEFAULT_TIME_ZONE, addDays, dateToIso, isoToDate, lastDayOfMonth, localDate, localTime, zonedToInstant } from './time.js';
 
@@ -247,7 +247,7 @@ export class MedicineService {
       endedAsPlanned: course.status === 'ACTIVE' && status === 'COMPLETED',
       reactionOnRecord: reactionMatches.length > 0,
       /** What is on record, kind and how sure kept apart (Suspected and Confirmed are never merged). */
-      reactionDetails: reactionMatches.map((m) => ({ allergyId: m.id, kind: m.kind, certainty: m.certainty })),
+      reactionDetails: reactionMatches.map((m) => ({ allergyId: m.id, kind: m.kind, certainty: m.certainty, mostSevere: mostSevere(m) })),
       previousCourseId: course.previousCourseId,
       takenFor: course.takenFor,
       suggestedBy: course.suggestedBy,
@@ -525,8 +525,9 @@ export class MedicineService {
       endDate,
       asNeeded: false,
       timeZone,
-      remindersOn: input.remindersOn === true,
-      everyHoursReminder: input.everyHoursReminder ?? 'every_dose',
+      // T1-18: an edit that leaves a switch out keeps it; only a new schedule starts with reminders off.
+      remindersOn: input.remindersOn ?? prev?.remindersOn ?? false,
+      everyHoursReminder: input.everyHoursReminder ?? (prev?.everyHoursReminder as 'every_dose' | 'first_dose' | undefined) ?? 'every_dose',
       timeAmounts,
       intervalDays: input.intervalDays ?? null,
       intervalHours,
@@ -684,13 +685,15 @@ export class MedicineService {
     const old = await this.loadCourse(pid, fromId);
     const status = this.statusOf(old, this.clock());
     if (status !== 'DISCONTINUED' && status !== 'COMPLETED') throw conflict('COURSE_NOT_FINISHED', 'Only a stopped or completed course can be started again');
-    const { takenFor, suggestedBy, route, systemOfMedicine, ...detailOverrides } = overrides;
+    const { takenFor, suggestedBy, route, systemOfMedicine, clientCourseId, ...detailOverrides } = overrides;
     // The earlier course's extras carry over unless the person sends a new value (null clears one).
     const extras: CourseExtras = {
       takenFor: takenFor !== undefined ? takenFor : old.takenFor,
       suggestedBy: suggestedBy !== undefined ? suggestedBy : (old.suggestedBy as CourseExtras['suggestedBy']),
       route: route !== undefined ? route : old.route,
       systemOfMedicine: systemOfMedicine !== undefined ? systemOfMedicine : old.systemOfMedicine,
+      // T3-11: a retried "start again" returns the course the first one made.
+      clientCourseId,
     };
     const details: DetailsInput = {
       kind: old.kind as CourseKind,
@@ -846,8 +849,26 @@ export class MedicineService {
     const course = await this.loadCourse(pid, id);
     if (this.statusOf(course, now) !== 'ACTIVE') throw conflict('COURSE_NOT_ACTIVE', 'Only an active medicine can be paused');
     const tz = latestVersion(course.schedules.map(toFacts))?.timeZone ?? DEFAULT_TIME_ZONE;
-    await runTransaction(this.prisma, (tx) => this.pauseIn(tx, userId, id, tz, now, reason));
+    await runTransaction(this.prisma, async (tx) => {
+      await this.claimStatus(tx, id, ['ACTIVE'], 'PAUSED', 'This medicine is not active any more');
+      await this.pauseIn(tx, userId, id, tz, now, reason);
+    });
     return this.getCourse(pid, id, tz);
+  }
+
+  /**
+   * T1-15: two taps at once both pass the check made before the transaction. This locks the row and moves the status, so
+   * the second finds it already moved and writes no second event.
+   */
+  private async claimStatus(tx: Prisma.TransactionClient, id: string, from: CourseStatus[], to: CourseStatus, message: string): Promise<void> {
+    const claimed = await tx.course.updateMany({ where: { id, status: { in: from } }, data: { status: to } });
+    if (claimed.count !== 1) throw conflict('COURSE_NOT_ACTIVE', message);
+  }
+
+  /** T1-09: the day of the latest dose recorded as taken, or null. A stop date before it would contradict the history. */
+  async lastTakenDay(tx: Prisma.TransactionClient, courseId: string, tz: string): Promise<string | null> {
+    const last = await tx.intakeEntry.findFirst({ where: { courseId, status: 'taken' }, orderBy: { occurredAt: 'desc' }, select: { occurredAt: true } });
+    return last ? localDate(last.occurredAt, tz) : null;
   }
 
   async pauseIn(tx: Prisma.TransactionClient, userId: string, id: string, tz: string, now: Date, reason: string | null): Promise<void> {
@@ -888,7 +909,12 @@ export class MedicineService {
     // T5-19: a stop before the medicine started would show "Stopped" before "Started" on its timeline.
     const startedOn = course.schedules.map((v) => dateToIso(v.startDate)).sort()[0];
     if (startedOn && stoppedOn < startedOn) throw invalid('stoppedOn', 'The stop date cannot be before the medicine started');
-    await runTransaction(this.prisma, (tx) => this.stopIn(tx, userId, id, tz, stoppedOn, input.reason));
+    await runTransaction(this.prisma, async (tx) => {
+      await this.claimStatus(tx, id, ['ACTIVE', 'PAUSED'], 'DISCONTINUED', 'This medicine is already stopped or finished');
+      const lastTaken = await this.lastTakenDay(tx, id, tz);
+      if (lastTaken && stoppedOn < lastTaken) throw invalid('stoppedOn', 'The stop date cannot be before the last dose recorded as taken');
+      await this.stopIn(tx, userId, id, tz, stoppedOn, input.reason);
+    });
     return this.getCourse(pid, id, tz);
   }
 
@@ -907,6 +933,7 @@ export class MedicineService {
     if (status !== 'ACTIVE' && status !== 'PAUSED') throw conflict('COURSE_NOT_ACTIVE', 'This medicine is already stopped or finished');
     const tz = latestVersion(course.schedules.map(toFacts))?.timeZone ?? DEFAULT_TIME_ZONE;
     await runTransaction(this.prisma, async (tx) => {
+      await this.claimStatus(tx, id, ['ACTIVE', 'PAUSED'], 'COMPLETED', 'This medicine is already stopped or finished');
       await this.closeLatest(tx, id, now);
       await tx.course.update({ where: { id }, data: { status: 'COMPLETED', completedOn: isoToDate(localDate(now, tz)), pausedOn: null, pauseReason: null } });
       await writeCourseEvent(tx, { pid, courseId: id, type: 'COMPLETED', on: localDate(now, tz) });
@@ -1130,6 +1157,8 @@ export class MedicineService {
       const first = await this.sameClientEntry(pid, courseId, input);
       if (first) return { entry: intakeView(first), dose: this.doseFor(course, versions, first, now, pauses), replayed: true as const };
     }
+    // T1-16: "Prescribed, not started" has no doses. It is started first (Start Taking).
+    if (course.status === 'INACTIVE') throw conflict('COURSE_NOT_STARTED', 'Start this medicine before recording a dose');
     let scheduledDate: string | null = null;
     let scheduledTime: string | null = null;
     let slotAt: Date | null = null;

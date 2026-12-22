@@ -15,7 +15,8 @@ const TIME = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Time must be HH:mm, 
 const SLOT_TIME = z.union([TIME, z.literal('24:00')]);
 const MONTH = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Month must be YYYY-MM');
 export const DATE = z.string().refine(isRealDate, 'Date must be a real date, YYYY-MM-DD');
-const ZONE = z.string().max(64).refine(isValidTimeZone, 'Not a known time zone');
+// T1-22: a named IANA zone only. Intl also takes offsets ("+05:30"), which the contract does not.
+const ZONE = z.string().max(64).refine((z_) => !/^[+-]/.test(z_) && isValidTimeZone(z_), 'Not a known time zone');
 const SKIP_REASON = z.enum(['FELT_UNWELL', 'DOCTOR_ADVISED', 'RAN_OUT', 'SIDE_EFFECTS', 'OTHER']);
 
 const detailFields = {
@@ -86,7 +87,7 @@ const EditDetailsSchema = z
   .strict()
   .refine((v) => Object.keys(v).length > 0, 'Nothing to change');
 const NewCourseSchema = z
-  .object({ ...Object.fromEntries(Object.entries(detailFields).map(([k, v]) => [k, v.optional()])), ...extraFields, schedule: ScheduleSchema })
+  .object({ ...Object.fromEntries(Object.entries(detailFields).map(([k, v]) => [k, v.optional()])), ...extraFields, schedule: ScheduleSchema, clientCourseId })
   .strict();
 /** M02 Start Taking: the schedule, and the setup sheet's detail fields. The name and kind are not changed here. */
 const StartSchema = z

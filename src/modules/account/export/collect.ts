@@ -273,6 +273,10 @@ export async function collectExport(prisma: PrismaClient, input: { userId: strin
       detailByItem.set(f.itemId, d);
     }
 
+    // T1-07: without genetic reports, a PDF that a restricted record was cut from is left out whole: the file holds those pages.
+    const restrictedDocs = new Set(pages.filter((p) => restricted.has(p.recordId)).map((p) => p.documentId));
+    const keepDoc = (id: string) => includeGenetic || !restrictedDocs.has(id);
+
     const files: ExportFile[] = [];
     // G3: a document is stored once. A record cut from a larger PDF (a split) names that file and its page range instead of
     // getting a second copy. The first exported record that holds the document owns the file.
@@ -284,6 +288,10 @@ export async function collectExport(prisma: PrismaClient, input: { userId: strin
       const pageViews: ExportRecord['pages'] = [];
       let n = 0;
       for (const p of recPages) {
+        if (!keepDoc(p.documentId)) {
+          pageViews.push({ position: p.position, file: null, splitCopy: p.isSplitCopy, pdfPageFrom: p.pdfPageFrom, pdfPageTo: p.pdfPageTo });
+          continue;
+        }
         let path = placed.get(p.documentId);
         if (!path) {
           n += 1;
@@ -348,9 +356,7 @@ export async function collectExport(prisma: PrismaClient, input: { userId: strin
       prisma.recordTask.findMany({ where, orderBy: { createdAt: 'asc' } }),
       prisma.reconcileDecision.findMany({ where, orderBy: { decidedAt: 'asc' } }),
     ]);
-    // A prescription read from a genetic record's document stays out with it.
-    const restrictedDocs = new Set(pages.filter((p) => restricted.has(p.recordId)).map((p) => p.documentId));
-    const keepDoc = (id: string) => includeGenetic || !restrictedDocs.has(id);
+    // A prescription read from a genetic record's document stays out with it (keepDoc).
 
     // G10: who data went to. AWS always; the AI provider with the dates of each reading; the phone-number checker (Meta) and
     // the phone notification service are named as services, because their per-message dates are not kept.
@@ -398,8 +404,12 @@ export async function collectExport(prisma: PrismaClient, input: { userId: strin
       scheduleVersions: scheduleVersions.map(strip),
       courseEvents: courseEvents.map(strip),
       courseDetailHistory: courseDetailHistory.map(strip),
-      doses: doses.map(strip),
-      measurements: fromKept(measurements, 'sourceRecordId'),
+      // T1-23: dates as the API gives them; internal ids (another user's, the phone's retry key) stay out.
+      doses: doses.map(({ recordedByUserId: _u, clientEntryId: _c, rangeFrom, rangeTo, ...d }) =>
+        strip({ ...d, rangeFrom: rangeFrom ? rangeFrom.toISOString().slice(0, 10) : null, rangeTo: rangeTo ? rangeTo.toISOString().slice(0, 10) : null }),
+      ),
+      // Another person's user id (a manager who added a reading) is not part of this file.
+      measurements: fromKept(measurements.map(({ createdByUserId: _u, ...m }) => m), 'sourceRecordId'),
       labTestLinks: labTestLinks.map(strip),
       conditions: fromKept(conditions, 'sourceRecordId'),
       conditionLinks: [...fromKept(recLinks, 'recordId'), ...courseLinks.map(strip)],

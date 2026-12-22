@@ -46,6 +46,11 @@ export async function notifyReadingRead(
     where: { patientProfileId: r.patientProfileId, recordId: r.recordId, type: 'reading_failed', doneAt: null },
     data: { doneAt: new Date(), doneReason: 'read_again' },
   });
+  // T1-25: one "ready" item per record. A newer reading replaces the earlier one's item.
+  await tx.notification.updateMany({
+    where: { patientProfileId: r.patientProfileId, recordId: r.recordId, type: { in: ['record_ready', 'reading_nothing_to_check'] }, dedupeKey: { not: `reading_read:${r.readingId}` }, doneAt: null },
+    data: { doneAt: new Date(), doneReason: 'read_again' },
+  });
   await createItem(tx, {
     patientProfileId: r.patientProfileId,
     type: r.needsCheck > 0 ? 'record_ready' : 'reading_nothing_to_check',

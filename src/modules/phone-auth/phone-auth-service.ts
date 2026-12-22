@@ -372,14 +372,11 @@ export class PhoneAuthService {
     const numberLimit = await this.numberLimit(phoneHmac, now, isTestNumber, { installIdHmac, ipHmac });
     if (numberLimit) return { ok: false, error: 'RATE_LIMITED', ...numberLimit };
 
-    // Windows exclude their far edge: a request exactly a window old no longer counts.
-    const hourAgo = new Date(t - 60 * 60 * 1000 + 1);
-    if (
-      (await store.countOtpRequests({ installIdHmac }, hourAgo)) >= L.maxCodesPerInstallPerHour ||
-      (await store.countOtpRequests({ ipHmac }, hourAgo)) >= L.maxCodesPerIpPerHour
-    ) {
-      return { ok: false, error: 'RATE_LIMITED', reason: 'TOO_MANY_CODES', retryAfterSeconds: 60 * 60 };
-    }
+    const wait = Math.max(
+      await this.hourlyWait({ installIdHmac }, L.maxCodesPerInstallPerHour, now),
+      await this.hourlyWait({ ipHmac }, L.maxCodesPerIpPerHour, now),
+    );
+    if (wait > 0) return { ok: false, error: 'RATE_LIMITED', reason: 'TOO_MANY_CODES', retryAfterSeconds: wait };
 
     if (channel === 'SMS') return this.smsLimit(phoneHmac, installIdHmac, ipHmac, now);
     return null;
@@ -401,14 +398,21 @@ export class PhoneAuthService {
     if (day.length >= L.maxSmsPerNumberPerDay) {
       return limited(secs(day[day.length - L.maxSmsPerNumberPerDay]!.getTime() + L.numberDayWindowSeconds * 1000 - t));
     }
-    const hourAgo = new Date(t - 60 * 60 * 1000 + 1);
-    if (
-      (await store.countOtpRequests({ installIdHmac }, hourAgo, 'SMS')) >= L.maxSmsPerInstallPerHour ||
-      (await store.countOtpRequests({ ipHmac }, hourAgo, 'SMS')) >= L.maxSmsPerIpPerHour
-    ) {
-      return limited(60 * 60);
-    }
-    return null;
+    const wait = Math.max(
+      await this.hourlyWait({ installIdHmac }, L.maxSmsPerInstallPerHour, now, 'SMS'),
+      await this.hourlyWait({ ipHmac }, L.maxSmsPerIpPerHour, now, 'SMS'),
+    );
+    return wait > 0 ? limited(wait) : null;
+  }
+
+  /** T1-06: 0 when under the hourly cap, else the real seconds until the oldest counted code is an hour old. */
+  private async hourlyWait(by: { installIdHmac: string } | { ipHmac: string }, max: number, now: Date, channel?: OtpChannel): Promise<number> {
+    // Windows exclude their far edge: a request exactly a window old no longer counts.
+    const hourAgo = new Date(now.getTime() - 60 * 60 * 1000 + 1);
+    const count = await this.opts.store.countOtpRequests(by, hourAgo, channel);
+    if (count < max) return 0;
+    const freeing = await this.opts.store.nthOtpRequestTime(by, hourAgo, count - max, channel);
+    return Math.max(1, Math.ceil(((freeing?.getTime() ?? now.getTime()) + 60 * 60 * 1000 - now.getTime()) / 1000));
   }
 
   /**
@@ -918,15 +922,39 @@ export class PhoneAuthService {
     return { status: 'SIGNED_IN', isNewUser: ctx.isNewUser, profileComplete: user.profileCompletedAt !== null, session };
   }
 
-  private signAccessToken(user: { id: string; patientProfileId: string }, deviceId: string): string {
-    return jwt.sign({ typ: 'phone', userId: user.id, patientProfileId: user.patientProfileId, did: deviceId }, this.opts.jwtSecret, {
-      algorithm: 'HS256',
-      expiresIn: L.accessTokenTtlSeconds,
-    });
+  /**
+   * `fam` names the refresh family, so logout and reuse detection end the access token too. `issuedAt` (whole seconds)
+   * makes the token repeatable: a replayed refresh gets the same pair as the first reply (T3-08).
+   */
+  private signAccessToken(user: { id: string; patientProfileId: string }, deviceId: string, familyId: string, issuedAt?: number): string {
+    return jwt.sign(
+      { typ: 'phone', userId: user.id, patientProfileId: user.patientProfileId, did: deviceId, fam: familyId, ...(issuedAt === undefined ? {} : { iat: issuedAt }) },
+      this.opts.jwtSecret,
+      { algorithm: 'HS256', expiresIn: L.accessTokenTtlSeconds },
+    );
+  }
+
+  /**
+   * T3-08: the refresh token that replaces `previous`. It is derived, not random, so the server can give it again within
+   * the grace window without ever storing a raw token. Without the server secret it cannot be worked out.
+   */
+  private nextRefreshToken(previous: string): string {
+    return crypto.createHmac('sha256', this.opts.jwtSecret).update(`refresh-successor:${previous}`).digest('base64url');
+  }
+
+  /** The pair for a rotation made at `rotatedAt`. */
+  private rotatedSession(user: { id: string; patientProfileId: string }, deviceId: string, familyId: string, refreshToken: string, rotatedAt: Date): SessionTokens {
+    const issuedAt = Math.floor(rotatedAt.getTime() / 1000);
+    return {
+      accessToken: this.signAccessToken(user, deviceId, familyId, issuedAt),
+      refreshToken,
+      expiresAt: (issuedAt + L.accessTokenTtlSeconds) * 1000,
+      deviceId,
+    };
   }
 
   private async issueSession(user: { id: string; patientProfileId: string }, deviceId: string, familyId: string, now: Date): Promise<SessionTokens> {
-    const accessToken = this.signAccessToken(user, deviceId);
+    const accessToken = this.signAccessToken(user, deviceId, familyId);
     const refreshToken = randomToken();
     await this.opts.store.createRefreshToken({
       userId: user.id,
@@ -940,7 +968,9 @@ export class PhoneAuthService {
 
   /**
    * Rotates a phone-session refresh token. Returns null when the token isn't a phone session (the
-   * email adapter handles it). A token that was already rotated revokes its whole family.
+   * email adapter handles it). A token that was already rotated revokes its whole family, except in the
+   * short grace window of T3-08: while its replacement is unused, it gets that same replacement again
+   * (a lost reply, or the same refresh sent twice).
    */
   async refresh(
     refreshToken: string,
@@ -948,29 +978,58 @@ export class PhoneAuthService {
     if (!refreshToken) return null;
     const { store } = this.opts;
     const now = this.now();
-    const record = await store.findRefreshToken(sha256Hex(refreshToken));
+    const tokenHash = sha256Hex(refreshToken);
+    let record = await store.findRefreshToken(tokenHash);
     if (!record || !record.deviceId) return null;
+    const next = this.nextRefreshToken(refreshToken);
 
-    if (record.revokedAt) {
-      await store.revokeFamily(record.familyId, now);
-      await store.audit(record.userId, 'REFRESH_TOKEN_REUSE_DETECTED', 'USER', record.userId);
-      return { ok: false };
-    }
-    if (record.expiresAt.getTime() <= now.getTime()) return { ok: false };
-    if (!(await store.claimRefreshToken(record.id, now))) {
-      await store.revokeFamily(record.familyId, now);
-      return { ok: false };
+    if (!record.revokedAt) {
+      if (record.expiresAt.getTime() <= now.getTime()) return { ok: false };
+      const owner = await this.sessionOwner(record.userId, record.deviceId);
+      if (!owner) {
+        await store.revokeFamily(record.familyId, now);
+        return { ok: false };
+      }
+      const rotated = await store.rotateRefreshToken(record.id, now, {
+        userId: record.userId,
+        deviceId: record.deviceId,
+        familyId: record.familyId,
+        tokenHash: sha256Hex(next),
+        expiresAt: new Date(now.getTime() + L.refreshTokenTtlSeconds * 1000),
+      });
+      if (rotated) {
+        await store.touchDevice(owner.deviceId, now);
+        await store.touchUser(owner.user.id, now);
+        const session = this.rotatedSession(owner.user, owner.deviceId, record.familyId, next, now);
+        return { ok: true, session: { ...session, userId: owner.user.id, patientProfileId: owner.user.patientProfileId } };
+      }
+      // Another request rotated it first: from here it is a replay.
+      record = await store.findRefreshToken(tokenHash);
+      if (!record?.revokedAt || !record.deviceId) return { ok: false };
     }
 
-    const [user, device] = await Promise.all([store.getUser(record.userId), store.getDevice(record.deviceId)]);
-    if (!user || !device || device.revokedAt || device.userId !== user.id || user.accountState !== 'ACTIVE') {
-      await store.revokeFamily(record.familyId, now);
-      return { ok: false };
+    const rotatedAt = record.revokedAt!;
+    if (now.getTime() - rotatedAt.getTime() <= L.refreshReplayGraceSeconds * 1000) {
+      // Only the direct, still unused replacement counts. A revoked one (used, logged out, device removed) does not.
+      const successor = await store.findRefreshToken(sha256Hex(next));
+      if (successor && !successor.revokedAt && successor.familyId === record.familyId && successor.expiresAt.getTime() > now.getTime()) {
+        const owner = await this.sessionOwner(record.userId, record.deviceId!);
+        if (owner) {
+          const session = this.rotatedSession(owner.user, owner.deviceId, record.familyId, next, rotatedAt);
+          return { ok: true, session: { ...session, userId: owner.user.id, patientProfileId: owner.user.patientProfileId } };
+        }
+      }
     }
-    await store.touchDevice(device.id, now);
-    await store.touchUser(user.id, now);
-    const session = await this.issueSession(user, device.id, record.familyId, now);
-    return { ok: true, session: { ...session, userId: user.id, patientProfileId: user.patientProfileId } };
+    await store.revokeFamily(record.familyId, now);
+    await store.audit(record.userId, 'REFRESH_TOKEN_REUSE_DETECTED', 'USER', record.userId);
+    return { ok: false };
+  }
+
+  /** The account and phone behind a session, or null when either may no longer refresh. */
+  private async sessionOwner(userId: string, deviceId: string) {
+    const [user, device] = await Promise.all([this.opts.store.getUser(userId), this.opts.store.getDevice(deviceId)]);
+    if (!user || !device || device.revokedAt || device.userId !== user.id || user.accountState !== 'ACTIVE') return null;
+    return { user, deviceId: device.id };
   }
 
   /** True when the token was a phone session and is now revoked. */
@@ -987,7 +1046,7 @@ export class PhoneAuthService {
    * the other verifier); throws for a phone token that is invalid, expired or from a revoked device.
    */
   async verifyAccessToken(token: string): Promise<VerifiedPhoneToken | null> {
-    let decoded: { typ?: string; userId?: string; patientProfileId?: string; did?: string };
+    let decoded: { typ?: string; userId?: string; patientProfileId?: string; did?: string; fam?: string };
     try {
       decoded = jwt.verify(token, this.opts.jwtSecret, { algorithms: ['HS256'] }) as typeof decoded;
     } catch (err) {
@@ -1001,17 +1060,19 @@ export class PhoneAuthService {
     if (decoded.typ !== 'phone') return null;
     if (!decoded.userId || !decoded.patientProfileId || !decoded.did) throw new Error('Invalid or expired session token');
 
-    const [user, device, healthConsent] = await Promise.all([
+    const [user, device, healthConsent, familyLive] = await Promise.all([
       this.opts.store.getUser(decoded.userId),
       this.opts.store.getDevice(decoded.did),
       this.opts.store.latestConsent(decoded.userId, 'HEALTH_DATA'),
+      // Tokens issued before `fam` existed live out their 15 minutes.
+      decoded.fam ? this.opts.store.hasLiveRefreshToken(decoded.fam) : true,
     ]);
     // D1: a still-valid token of a deactivated or pending-deletion account is answered ACCOUNT_INACTIVE (the change
     // itself signed every phone out, so this is checked before the device is).
     if (user && user.patientProfileId === decoded.patientProfileId && user.accountState !== 'ACTIVE' && device?.userId === user.id) {
       return { userId: user.id, patientProfileId: user.patientProfileId, deviceId: device.id, profileComplete: user.profileCompletedAt !== null, accountState: user.accountState };
     }
-    if (!user || !device || device.revokedAt || device.userId !== user.id || user.patientProfileId !== decoded.patientProfileId) {
+    if (!user || !device || device.revokedAt || device.userId !== user.id || user.patientProfileId !== decoded.patientProfileId || !familyLive) {
       throw new Error('Invalid or expired session token');
     }
     return {
@@ -1435,7 +1496,7 @@ export class PhoneAuthService {
     if (done.status === 'taken') return { ok: false, error: 'PHONE_IN_USE' };
     if (done.status === 'expired') return { ok: false, error: 'RECOVERY_EXPIRED' };
     const session: SessionTokens = {
-      accessToken: this.signAccessToken(user, done.device.id),
+      accessToken: this.signAccessToken(user, done.device.id, familyId),
       refreshToken,
       expiresAt: now.getTime() + L.accessTokenTtlSeconds * 1000,
       deviceId: done.device.id,
@@ -1738,7 +1799,7 @@ export class PhoneAuthService {
     if (done.status === 'expired') return { ok: false, error: 'TOKEN_EXPIRED' };
     if (done.status === 'not_found') return { ok: false, error: 'NOT_FOUND' };
     const session: SessionTokens = {
-      accessToken: this.signAccessToken({ id: user.id, patientProfileId: done.patientProfileId }, done.device.id),
+      accessToken: this.signAccessToken({ id: user.id, patientProfileId: done.patientProfileId }, done.device.id, familyId),
       refreshToken,
       expiresAt: now.getTime() + L.accessTokenTtlSeconds * 1000,
       deviceId: done.device.id,

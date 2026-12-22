@@ -126,7 +126,7 @@ export const createTimelineRouter = (timelineService: TimelineService): Router =
         if (err.statusCode === 404) {
           res.status(404).json({
             error: {
-              code: 'DOCUMENT_NOT_FOUND',
+              code: err.message === 'Medical timeline event not found' ? 'EVENT_NOT_FOUND' : 'DOCUMENT_NOT_FOUND',
               message: err.message || 'Source document not found or unavailable',
             },
           });

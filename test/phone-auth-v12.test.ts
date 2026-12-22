@@ -380,7 +380,8 @@ describe('Phone sign-in v1.2: country, channel and SMS backup', () => {
       const r = await ask(w, IN4, install, 'SMS');
       expect(r.status).toBe(429);
       expect(r.body.error.details.reason).toBe('TOO_MANY_SMS');
-      expect(r.body.error.details.retryAfterSeconds).toBe(3600);
+      // T1-06: the real wait, until the oldest of the three counted SMS is an hour old (it was sent 93 s ago).
+      expect(r.body.error.details.retryAfterSeconds).toBe(3507);
     });
 
     it('SMS per IP: 6 an hour across installs', async () => {

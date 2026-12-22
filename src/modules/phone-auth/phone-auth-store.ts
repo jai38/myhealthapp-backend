@@ -163,6 +163,8 @@ export interface PhoneAuthStore {
   cancelOpenOtpRequests(phoneHmac: string, installIdHmac: string, now: Date): Promise<void>;
   /** Without `channel`, counts codes on both channels. */
   countOtpRequests(key: CountKey, since: Date, channel?: OtpChannel): Promise<number>;
+  /** The creation time of the request after `skip` older ones counted by `countOtpRequests`, or null. */
+  nthOtpRequestTime(key: CountKey, since: Date, skip: number, channel?: OtpChannel): Promise<Date | null>;
   /** Creation times of this number's requests since `since`, oldest first. Without `channel`, both channels. */
   otpRequestTimes(phoneHmac: string, since: Date, channel?: OtpChannel): Promise<Date[]>;
   /** T2-05: the code requests of a number since `since`, oldest first, with who asked (hashes) and whether the code was used. */
@@ -281,7 +283,9 @@ export interface PhoneAuthStore {
   // Refresh tokens
   createRefreshToken(row: Omit<RefreshRow, 'id' | 'revokedAt'>): Promise<void>;
   findRefreshToken(tokenHash: string): Promise<RefreshRow | null>;
-  claimRefreshToken(id: string, now: Date): Promise<boolean>;
+  /** Revokes the token and stores its replacement in one transaction. False: it was already revoked, nothing written. */
+  rotateRefreshToken(id: string, now: Date, next: Omit<RefreshRow, 'id' | 'revokedAt'>): Promise<boolean>;
+  hasLiveRefreshToken(familyId: string): Promise<boolean>;
   revokeFamily(familyId: string, now: Date): Promise<void>;
 
   // Second factor (P2)

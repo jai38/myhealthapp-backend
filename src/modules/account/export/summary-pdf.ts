@@ -2,6 +2,7 @@ import PDFDocument from 'pdfkit';
 import { Prisma } from '@prisma/client';
 import type { ExportData } from './collect.js';
 import { effectiveStatus, type CourseStatus, type VersionFacts } from '../../medicines/engine.js';
+import { localDate } from '../../medicines/time.js';
 import { fromCentimetres, type HeightUnit } from '../../health-profile/units.js';
 
 /**
@@ -110,7 +111,9 @@ function allergyLine(a: Record<string, unknown>): string {
     KIND_WORD[String(a.kind)] ?? 'not sure if allergy or side effect',
     a.certaintySet === true ? String(a.certainty ?? '').toLowerCase() : 'how sure: not said',
     s(a.reaction),
-    ...(reactionTexts.length ? reactionTexts : [s(a.severity) ? (SEVERITY_WORD[String(a.severity)] ?? String(a.severity).toLowerCase()) : null]),
+    ...reactionTexts,
+    // The entry's own severity, when no reaction carries one.
+    !reactions.some((r) => s(r.severity)) && s(a.severity) ? (SEVERITY_WORD[String(a.severity)] ?? String(a.severity).toLowerCase()) : null,
   );
 }
 
@@ -192,7 +195,15 @@ export function buildSummaryPdf(data: ExportData): PDFKit.PDFDocument {
   const withStatus = data.courses.map((c) => ({ c, status: courseStatusOf(data, c) }));
   const current = withStatus.filter((x) => x.status === 'ACTIVE' || x.status === 'PAUSED');
   heading('Current medicines');
-  list(current.map((x) => courseLine(x.c, x.status)), 'No current medicines recorded.');
+  // T1-24: "Taking" alone is wrong for a medicine that starts later or is taken only when needed.
+  const currentLine = (x: (typeof current)[number]) => {
+    const v = versionsOf(data, x.c.id).reduce<ReturnType<typeof versionsOf>[number] | undefined>((best, y) => (!best || y.version > best.version ? y : best), undefined);
+    if (x.status !== 'ACTIVE' || !v) return courseLine(x.c, x.status);
+    if (v.asNeeded) return `${courseLine(x.c, x.status)} when needed`;
+    if (v.startDate > localDate(data.generatedAt, v.timeZone)) return courseLine(x.c, `Starts ${dateLabel(v.startDate)}`);
+    return courseLine(x.c, x.status);
+  };
+  list(current.map(currentLine), 'No current medicines recorded.');
   heading('Past medicines');
   list(withStatus.filter((x) => !current.includes(x)).map((x) => courseLine(x.c, x.status)), 'None recorded.');
 
@@ -220,7 +231,8 @@ export function buildSummaryPdf(data: ExportData): PDFKit.PDFDocument {
   heading('Records');
   list(
     data.records
-      .filter((r) => !r.deletedAt)
+      // Rule 10: only records the person saved. An unsaved upload has nothing checked (it is still in data/).
+      .filter((r) => !r.deletedAt && r.savedAt)
       // Rule 13: only the document's own date. When it is not known the line says so; the upload date is not shown as a document date.
       .map((r) => join(dateLabel(r.documentDate) ?? 'Date not known', RECORD_NOUN[r.documentType ?? ''] ?? 'Document', r.title, `${r.files.length} ${r.files.length === 1 ? 'file' : 'files'}`)),
     'No records saved.',

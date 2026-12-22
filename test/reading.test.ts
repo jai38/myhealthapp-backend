@@ -179,6 +179,16 @@ describe('Plan v2 Phase 5 T1: reading', () => {
       expect(list[0]).toMatchObject({ id, title: 'Restricted record', documentDate: null });
     });
 
+    it('two splits at once make one set of parts, not two', async () => {
+      storage = build({ classification: { segments: [{ fromPage: 1, toPage: 2, type: 'prescription' }, { fromPage: 3, toPage: 3, type: 'medical_bill' }] }, extractions: { prescription: CLEAR_RX } });
+      const id = await newRecord(a, 3);
+      const { segments } = (await reading(a, id)).mixedFile;
+      const both = await Promise.all([post(a, `/records/${id}/split`, { segments }), post(a, `/records/${id}/split`, { segments })]);
+      expect(both.map((r) => r.status).sort()).toEqual([201, 404]);
+      await idle();
+      expect((await get(a, '/records')).body.data).toHaveLength(2);
+    });
+
     it('a mixed file offers a split; splitting makes one record per part and hides the original', async () => {
       storage = build({ classification: { segments: [{ fromPage: 1, toPage: 2, type: 'prescription' }, { fromPage: 3, toPage: 3, type: 'medical_bill' }] }, extractions: { prescription: CLEAR_RX } });
       const id = await newRecord(a, 3);

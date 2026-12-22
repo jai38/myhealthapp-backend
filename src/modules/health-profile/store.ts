@@ -103,7 +103,8 @@ export interface HealthProfileStore {
   /** An active entry of this patient, or null. */
   getAllergy(patientProfileId: string, id: string): Promise<AllergyRow | null>;
   /** Saving an allergy also answers the question: the status becomes HAS_ALLERGIES, in the same transaction as the audit row. */
-  createAllergy(patientProfileId: string, input: AllergyInput, userId: string): Promise<AllergyRow>;
+  /** `listedAs` is asked again under a per-person lock; an entry it returns is answered instead of a second one being made. */
+  createAllergy(patientProfileId: string, input: AllergyInput, userId: string, listedAs?: (active: AllergyRow[]) => AllergyRow | undefined | null): Promise<AllergyRow | { alreadyListed: AllergyRow }>;
   /** Null when the allergy isn't this patient's or is deleted. `edited` marks an entry that came from a document as edited by the person. */
   updateAllergy(patientProfileId: string, id: string, patch: Partial<AllergyInput>, userId: string, edited?: boolean, ifMatch?: IfMatch): Promise<AllergyRow | null>;
   /** Sets deletedAt; the row and its values stay as history. False when not this patient's or already deleted. */
@@ -181,9 +182,16 @@ export class PrismaHealthProfileStore implements HealthProfileStore {
     return (await this.prisma.allergy.findFirst({ where: { id, patientProfileId, deletedAt: null }, include: REACTIONS })) as unknown as AllergyRow | null;
   }
 
-  async createAllergy(patientProfileId: string, input: AllergyInput, userId: string): Promise<AllergyRow> {
+  async createAllergy(patientProfileId: string, input: AllergyInput, userId: string, listedAs?: (active: AllergyRow[]) => AllergyRow | undefined | null): Promise<AllergyRow | { alreadyListed: AllergyRow }> {
     const { reactions, ...fields } = input;
     return runTransaction(this.prisma, async (tx) => {
+      if (listedAs) {
+        // Two identical adds at once both passed the check made outside: one waits here and then finds the other's entry.
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'allergy:' + patientProfileId}))`;
+        const active = await tx.allergy.findMany({ where: { patientProfileId, deletedAt: null }, include: REACTIONS });
+        const found = listedAs(active as unknown as AllergyRow[]);
+        if (found) return { alreadyListed: found };
+      }
       const row = await tx.allergy.create({
         data: { patientProfileId, ...fields, ...(reactions?.length ? { reactions: { create: reactions.map((r) => ({ patientProfileId, ...r })) } } : {}) },
         include: REACTIONS,
