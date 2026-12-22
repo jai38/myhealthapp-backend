@@ -24,7 +24,7 @@ export function createWebDeletionRouter(service: PhoneAuthService, opts: { devOr
     cors({
       origin: (origin, cb) => cb(null, origin !== undefined && allowed.includes(origin) ? origin : false),
       methods: ['POST', 'OPTIONS'],
-      allowedHeaders: ['Content-Type'],
+      allowedHeaders: ['Content-Type', 'Authorization'], // step 3 sends the deletion token
       credentials: false,
       maxAge: 600,
     }),

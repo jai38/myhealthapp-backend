@@ -177,6 +177,23 @@ describe('web account deletion (EG-11)', () => {
       }
     });
 
+    it('allows the Authorization header in the preflight of the final step, for the website only', async () => {
+      const preflight = (origin: string) =>
+        request(app)
+          .options(`${BASE}/request`)
+          .set('Origin', origin)
+          .set('Access-Control-Request-Method', 'POST')
+          .set('Access-Control-Request-Headers', 'authorization,content-type');
+      const ok = await preflight(SITE);
+      expect(ok.status).toBe(204);
+      expect(ok.headers['access-control-allow-origin']).toBe(SITE);
+      const allowedHeaders = String(ok.headers['access-control-allow-headers']).toLowerCase().split(',').map((h) => h.trim());
+      expect(allowedHeaders).toEqual(expect.arrayContaining(['authorization', 'content-type']));
+      for (const origin of ['https://evil.example', 'http://ayoreni.com', 'https://jai38.github.io']) {
+        expect((await preflight(origin)).headers['access-control-allow-origin']).toBeUndefined();
+      }
+    });
+
     it('allows a configured dev origin and nothing else', async () => {
       const dev = createApp({ phoneAuthService: service });
       void dev;
