@@ -18,7 +18,7 @@ import { MemoryStorageProvider } from '../../src/modules/storage/storage-provide
 import { sys } from './db.js';
 
 export const API = '/api/v1';
-export const NOTICE = 'family-notice-1';
+export const NOTICE = '2026-12-family-v1';
 export const TERMS = '2026-11-terms-privacy-v1';
 
 export class RecordingPush implements PushSender {

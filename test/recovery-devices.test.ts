@@ -679,6 +679,9 @@ describe('Plan v2 T4: recovery and devices', () => {
       // The old code is dead, the new one is unconfirmed, stored hashed only.
       expect((await account(w, d.accessToken)).recoveryCode.state).toBe('unconfirmed');
       expect((await start(NEW1, code)).status).toBe(400);
+      // T2-01: a code made just now is not proof of anything yet (24 hours), as for a change of number.
+      expect((await start(NEW1, d.recoveryCode)).status).toBe(400);
+      advance(w, 25 * 3600);
       expect((await start(NEW1, d.recoveryCode)).status).toBe(200);
       expect(after.recoveryCodeHmac).toBe(new KeyedHasher(env.OTP_HMAC_SECRET).hash('recovery', normalizeRecoveryCode(d.recoveryCode)!));
       expect(JSON.stringify(after)).not.toContain(d.recoveryCode.replace(/-/g, ''));
@@ -780,6 +783,7 @@ describe('Plan v2 T4: recovery and devices', () => {
 
       // Unknown tokens look the same; an old one is expired.
       expect((await codeFor('n'.repeat(43), NEW1)).body.error.code).toBe('RECOVERY_EXPIRED');
+      advance(w, 25 * 3600); // a new code is proof only after 24 hours (T2-01)
       const second = await start(NEW1, done.body.data.recoveryCode);
       advance(w, 601);
       const late = await codeFor(second.body.data.recoveryToken, NEW2);

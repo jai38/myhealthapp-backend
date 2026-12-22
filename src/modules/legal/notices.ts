@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
  * When the final text is approved, add a NEW entry (new version, real hash) and keep the old one: old receipts
  * must keep resolving. Never edit the hash of a version that people have already accepted.
  */
-export type NoticeKind = 'TERMS' | 'HEALTH_DATA' | 'AI_READING';
+export type NoticeKind = 'TERMS' | 'HEALTH_DATA' | 'AI_READING' | 'FAMILY_ACCESS';
 
 export interface NoticeVersion {
   kind: NoticeKind;
@@ -37,6 +37,8 @@ export const NOTICE_VERSIONS: readonly NoticeVersion[] = [
   entry('TERMS', '2026-11-terms-privacy-v1', '2026-11-01'),
   entry('HEALTH_DATA', '2026-11-health-data-v1', '2026-11-01'),
   entry('AI_READING', AI_READING_CONSENT_VERSION, '2026-11-01'),
+  // T2-04: the notice a person sees when they allow a family member or guardian to manage their profile (family consent receipts).
+  entry('FAMILY_ACCESS', '2026-12-family-v1', '2026-12-01'),
 ];
 
 export function findNotice(kind: NoticeKind, version: string): NoticeVersion | null {

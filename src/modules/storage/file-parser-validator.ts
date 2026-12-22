@@ -277,6 +277,13 @@ export async function validateDocumentContent(
     };
   }
 
+  // T2-08: nothing may follow the end of the file's own structure (a PDF's last %%EOF, a PNG's IEND chunk). Such a file is two
+  // files in one, and fails closed. (JPEG is not checked: phone photos legitimately carry extra data after the first image.)
+  const trailing = trailingDataError(buffer, claimedMimeType);
+  if (trailing) {
+    return { isValid: false, mimeType: claimedMimeType, fileSizeBytes, error: trailing };
+  }
+
   // Acquire concurrency slot
   await parserConcurrency.acquire();
 
@@ -369,4 +376,27 @@ export async function validateDocumentContent(
       runDocumentValidationInternal(buffer, claimedMimeType).then(resolve);
     }
   });
+}
+
+/** The error text when a PDF or PNG has bytes after its end, or null. Anything this cannot read is left to the parser. */
+export function trailingDataError(buffer: Buffer, mimeType: string): string | null {
+  if (mimeType === 'application/pdf') {
+    const eof = buffer.lastIndexOf('%%EOF');
+    if (eof < 0) return null;
+    const rest = buffer.subarray(eof + 5);
+    for (const b of rest) if (b !== 0x0a && b !== 0x0d && b !== 0x20 && b !== 0x09 && b !== 0x00) return 'PDF has data after its end marker';
+    return rest.length > 4096 ? 'PDF has data after its end marker' : null;
+  }
+  if (mimeType === 'image/png') {
+    let off = 8;
+    while (off + 12 <= buffer.length) {
+      const len = buffer.readUInt32BE(off);
+      const type = buffer.toString('latin1', off + 4, off + 8);
+      const end = off + 12 + len;
+      if (end > buffer.length) return null;
+      if (type === 'IEND') return end === buffer.length ? null : 'PNG has data after its end chunk';
+      off = end;
+    }
+  }
+  return null;
 }

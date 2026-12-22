@@ -284,7 +284,7 @@ describe('Security review PR A', () => {
       expect(res.status).toBe(200);
       expect(res.body.data.notices).toHaveLength(NOTICE_VERSIONS.length);
       for (const n of res.body.data.notices) expect(n.textSha256).toMatch(/^[0-9a-f]{64}$/);
-      expect(res.body.data.notices.map((n: { kind: string }) => n.kind).sort()).toEqual(['AI_READING', 'HEALTH_DATA', 'TERMS']);
+      expect(res.body.data.notices.map((n: { kind: string }) => n.kind).sort()).toEqual(['AI_READING', 'FAMILY_ACCESS', 'HEALTH_DATA', 'TERMS']);
     });
 
     it('an unknown terms or health-data version is refused (400 UNKNOWN_NOTICE_VERSION) and nothing is stored', async () => {
