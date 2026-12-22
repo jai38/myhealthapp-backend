@@ -20,6 +20,7 @@ const prodConfig = {
   AI_EXTRACTION_PROVIDER: 'auto',
   AI_PROVIDER_APPROVED: false,
   DEPLOYMENT_ENV: 'prod',
+  CLIENT_IP_HEADER: 'x-client-ip',
 } as any;
 const storage = { STORAGE_BUCKET: 'bucket-name' };
 

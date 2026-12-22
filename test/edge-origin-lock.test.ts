@@ -47,6 +47,51 @@ describe('clientIp and trust-proxy hops', () => {
   });
 });
 
+describe('clientIp with CLIENT_IP_HEADER (behind API Gateway there is no X-Forwarded-For)', () => {
+  const req = (headers: Record<string, string>) => ({ headers, socket: { remoteAddress: '10.0.0.9' } }) as any;
+  it('tells two callers apart that arrive from the same gateway address', () => {
+    expect(clientIp(req({ 'x-client-ip': '203.0.113.7' }), 1, 'x-client-ip')).toBe('203.0.113.7');
+    expect(clientIp(req({ 'x-client-ip': '198.51.100.4' }), 1, 'x-client-ip')).toBe('198.51.100.4');
+  });
+  it('ignores X-Forwarded-For and other address headers the caller sends', () => {
+    const h = { 'x-forwarded-for': '192.0.2.1', 'x-viewer-ip': '192.0.2.2', 'x-client-ip': '203.0.113.7' };
+    expect(clientIp(req(h), 1, 'x-client-ip')).toBe('203.0.113.7');
+    expect(clientIp(req({ 'x-forwarded-for': '192.0.2.1' }), 1, 'x-client-ip')).toBe('10.0.0.9');
+  });
+  it('falls back to the socket address when the value is not one IP address', () => {
+    for (const bad of ['', 'abc', '203.0.113.7, 198.51.100.4']) expect(clientIp(req({ 'x-client-ip': bad }), 1, 'x-client-ip')).toBe('10.0.0.9');
+  });
+  it('drops the port from CloudFront-Viewer-Address', () => {
+    const h = 'cloudfront-viewer-address';
+    expect(clientIp(req({ [h]: '203.0.113.7:46532' }), 2, h)).toBe('203.0.113.7');
+    expect(clientIp(req({ [h]: '2001:db8::1:46532' }), 2, h)).toBe('2001:db8::1');
+  });
+});
+
+describe('production config: client address', () => {
+  const base = {
+    NODE_ENV: 'production', DEPLOYMENT_ENV: 'prod', API_PREFIX: '/api/v1', DATABASE_URL: 'postgresql://produser:securepassword@prod-db.internal:5432/myhealthapp_prod',
+    AUTH_PROVIDER: 'node-internal', JWT_SECRET: 'a-very-long-production-jwt-secret-with-plenty-of-entropy-32chars', JWT_EXPIRES_IN: '15m',
+    CLIENT_URL: 'https://api.example.org', EXTRACTION_MODE: 'inline', AI_EXTRACTION_PROVIDER: 'auto', AI_PROVIDER: 'gemini', AI_PROVIDER_APPROVED: false,
+  } as any;
+  const check = (patch: object) => () => validateProductionConfig({ ...base, ...patch }, { STORAGE_BUCKET: 'bucket-name' });
+  const edge = { EDGE_ENABLED: true, ORIGIN_VERIFY_SECRET: SECRET };
+
+  it('refuses prod without a client address header', () => {
+    expect(check({})).toThrow(/CLIENT_IP_HEADER/);
+    expect(check({ CLIENT_IP_HEADER: 'x-client-ip' })).not.toThrow();
+  });
+  it('refuses the gateway header behind the edge, where it holds CloudFront', () => {
+    expect(check({ ...edge, CLIENT_IP_HEADER: 'x-client-ip' })).toThrow(/CLIENT_IP_HEADER/);
+    expect(check({ ...edge, CLIENT_IP_HEADER: 'x-viewer-ip' })).not.toThrow();
+    expect(check({ ...edge, CLIENT_IP_HEADER: 'cloudfront-viewer-address' })).not.toThrow();
+  });
+  it('refuses a CloudFront header without the origin lock', () => {
+    expect(check({ CLIENT_IP_HEADER: 'x-viewer-ip' })).toThrow(/ORIGIN_VERIFY_SECRET/);
+    expect(check({ CLIENT_IP_HEADER: 'cloudfront-viewer-address' })).toThrow(/ORIGIN_VERIFY_SECRET/);
+  });
+});
+
 describe('production config: edge', () => {
   const base = {
     NODE_ENV: 'production', API_PREFIX: '/api/v1', DATABASE_URL: 'postgresql://produser:securepassword@prod-db.internal:5432/myhealthapp_prod',
