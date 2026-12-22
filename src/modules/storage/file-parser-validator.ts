@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { Worker } from 'worker_threads';
 import { PDFDocument } from 'pdf-lib';
+import { ServiceBusyError } from '../../middleware/busy.js';
 import imageSizePkg from 'image-size';
 
 const getImageDimensions = typeof imageSizePkg === 'function'
@@ -15,6 +16,8 @@ export interface DocumentValidationResult {
   pageCount?: number;
   imageDimensions?: { width: number; height: number };
   error?: string;
+  /** The parser ran out of time (load, or a file that never finishes): not accepted, and not marked rejected either. */
+  retryable?: boolean;
 }
 
 export const MAX_FILE_SIZE_BYTES = 15 * 1024 * 1024; // 15MB
@@ -58,7 +61,8 @@ export function validateFileMagicBytes(buffer: Buffer, mimeType: string): boolea
 export class ParserConcurrencyManager {
   private activeCount = 0;
   private queue: Array<() => void> = [];
-  public maxConcurrent = 4;
+  /** Also the size of the worker pool: one long-lived worker per slot. */
+  public maxConcurrent = 2;
   public maxQueue = 20;
 
   async acquire(): Promise<void> {
@@ -67,7 +71,7 @@ export class ParserConcurrencyManager {
       return;
     }
     if (this.queue.length >= this.maxQueue) {
-      throw new Error(
+      throw new ServiceBusyError(
         `Service busy: Concurrency limit reached for document parsing (active: ${this.activeCount}, queued: ${this.queue.length})`
       );
     }
@@ -104,7 +108,7 @@ export class ParserConcurrencyManager {
 export const parserConcurrency = new ParserConcurrencyManager();
 
 /**
- * Fallback in-process validation if Worker cannot be initialized.
+ * In-process validation. Used for images (header only). PDFs go to a worker (parseInWorker).
  */
 async function runDocumentValidationInternal(
   buffer: Buffer,
@@ -233,11 +237,119 @@ async function runDocumentValidationInternal(
 }
 
 /**
+ * T7-01: long-lived parser workers, so a file doesn't pay for starting a thread and loading pdf-lib. A worker parses one
+ * file at a time. One that runs out of time or fails is terminated and thrown away, never reused.
+ */
+interface ParserWorker {
+  worker: Worker;
+  ready: Promise<boolean>;
+  dead: boolean;
+  /** Set while a job runs: tells it the worker failed. */
+  fail?: (reason: string) => void;
+}
+
+const idleWorkers: ParserWorker[] = [];
+const WORKER_START_TIMEOUT_MS = 15_000;
+let nextJobId = 0;
+
+function discard(pw: ParserWorker): void {
+  pw.dead = true;
+  const at = idleWorkers.indexOf(pw);
+  if (at >= 0) idleWorkers.splice(at, 1);
+  void pw.worker.terminate().catch(() => {});
+}
+
+function startWorker(): ParserWorker {
+  const worker = new Worker(WORKER_SCRIPT_PATH);
+  let started: (ok: boolean) => void = () => {};
+  const pw: ParserWorker = { worker, dead: false, ready: new Promise<boolean>((resolve) => (started = resolve)) };
+  const startTimer = setTimeout(() => {
+    discard(pw);
+    started(false);
+  }, WORKER_START_TIMEOUT_MS);
+  startTimer.unref();
+  const gone = (reason: string) => {
+    clearTimeout(startTimer);
+    pw.fail?.(reason);
+    started(false);
+    discard(pw);
+  };
+  worker.once('message', () => {
+    clearTimeout(startTimer);
+    started(true);
+  });
+  worker.on('error', (err: Error) => gone(`Worker execution error: ${err.message}`));
+  worker.on('exit', (code: number) => gone(`Worker exited prematurely with code ${code}`));
+  return pw;
+}
+
+/** Starts one worker ahead of the first PDF (called at boot). Never keeps the process alive by itself. */
+export function warmParserWorker(): void {
+  if (idleWorkers.length) return;
+  const pw = startWorker();
+  idleWorkers.push(pw);
+  void pw.ready.then(() => {
+    if (idleWorkers.includes(pw)) pw.worker.unref();
+  });
+}
+
+async function parseInWorker(
+  buffer: Buffer,
+  claimedMimeType: string,
+  timeoutMs: number,
+  simulateHang?: boolean,
+): Promise<DocumentValidationResult> {
+  const failed = (error: string, retryable = false): DocumentValidationResult => ({
+    isValid: false,
+    mimeType: claimedMimeType,
+    fileSizeBytes: buffer.length,
+    error,
+    ...(retryable ? { retryable } : {}),
+  });
+
+  const pw = idleWorkers.pop() ?? startWorker();
+  pw.worker.ref();
+  // The time limit is for parsing the file, so it starts once the worker is up.
+  if (!(await pw.ready) || pw.dead) {
+    discard(pw);
+    return failed('Document parser could not start', true);
+  }
+
+  const id = ++nextJobId;
+  return new Promise<DocumentValidationResult>((resolve) => {
+    const finish = (result: DocumentValidationResult, reuse: boolean) => {
+      clearTimeout(timer);
+      pw.worker.off('message', onMessage);
+      pw.fail = undefined;
+      if (reuse && !pw.dead) {
+        pw.worker.unref();
+        idleWorkers.push(pw);
+      } else {
+        discard(pw);
+      }
+      resolve(result);
+    };
+    const onMessage = (reply: { id?: number; result?: DocumentValidationResult }) => {
+      if (reply.id !== id || !reply.result) return;
+      finish(reply.result, true);
+    };
+    const timer = setTimeout(() => finish(failed(`Document parser timed out and execution was terminated after ${timeoutMs}ms`, true), false), timeoutMs);
+    pw.fail = (reason) => finish(failed(reason), false);
+    pw.worker.on('message', onMessage);
+    try {
+      pw.worker.postMessage({ id, buffer, mimeType: claimedMimeType, maxPdfPages: MAX_PDF_PAGES, _simulateHang: simulateHang });
+    } catch {
+      finish(failed('Document parser could not take the file', true), false);
+    }
+  });
+}
+
+/**
  * Validates document content with strict resource limits:
  * 1. File size limits are enforced before passing to the parser.
  * 2. Magic byte signatures are verified in-process.
- * 3. Deep CPU-intensive PDF/image parsing is isolated in a bounded Worker thread.
- * 4. Timeouts forcefully terminate the underlying Worker thread via worker.terminate(),
+ * 3. Images: only the header is read (type and dimensions), in-process.
+ * 4. PDFs are parsed in a long-lived worker thread; a parse that runs over the time limit has its worker terminated,
  *    stopping runaway CPU loops, zip bombs, and freeing memory.
  * 5. Concurrency is strictly bounded by ParserConcurrencyManager.
  */
@@ -284,98 +396,16 @@ export async function validateDocumentContent(
     return { isValid: false, mimeType: claimedMimeType, fileSizeBytes, error: trailing };
   }
 
-  // Acquire concurrency slot
+  if (claimedMimeType !== 'application/pdf') {
+    return runDocumentValidationInternal(buffer, claimedMimeType);
+  }
+
   await parserConcurrency.acquire();
-
-  return new Promise<DocumentValidationResult>((resolve) => {
-    let hasFinished = false;
-    let worker: Worker | null = null;
-    let timer: NodeJS.Timeout | null = null;
-
-    const cleanup = async () => {
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      parserConcurrency.release();
-      if (worker) {
-        try {
-          await worker.terminate();
-        } catch {}
-        worker = null;
-      }
-    };
-
-    timer = setTimeout(async () => {
-      if (hasFinished) return;
-      hasFinished = true;
-      if (worker) {
-        try {
-          await worker.terminate();
-        } catch {}
-        worker = null;
-      }
-      parserConcurrency.release();
-      resolve({
-        isValid: false,
-        mimeType: claimedMimeType,
-        fileSizeBytes,
-        error: `Document parser timed out and execution was terminated after ${timeoutMs}ms`,
-      });
-    }, timeoutMs);
-
-    try {
-      worker = new Worker(WORKER_SCRIPT_PATH);
-
-      worker.on('message', async (result: DocumentValidationResult) => {
-        if (hasFinished) return;
-        hasFinished = true;
-        await cleanup();
-        resolve(result);
-      });
-
-      worker.on('error', async (err: Error) => {
-        if (hasFinished) return;
-        hasFinished = true;
-        await cleanup();
-        resolve({
-          isValid: false,
-          mimeType: claimedMimeType,
-          fileSizeBytes,
-          error: `Worker execution error: ${err.message}`,
-        });
-      });
-
-      worker.on('exit', async (code: number) => {
-        if (hasFinished) return;
-        hasFinished = true;
-        await cleanup();
-        if (code !== 0) {
-          resolve({
-            isValid: false,
-            mimeType: claimedMimeType,
-            fileSizeBytes,
-            error: `Worker exited prematurely with code ${code}`,
-          });
-        }
-      });
-
-      // Post payload to worker
-      worker.postMessage({
-        buffer,
-        mimeType: claimedMimeType,
-        maxPdfPages: MAX_PDF_PAGES,
-        maxImageDimension: MAX_IMAGE_DIMENSION,
-        minImageDimension: MIN_IMAGE_DIMENSION,
-        _simulateHang: testOptions?._simulateHang,
-      });
-    } catch (err: unknown) {
-      // Fallback if Worker thread creation fails in unsupported environment
-      if (timer) clearTimeout(timer);
-      parserConcurrency.release();
-      runDocumentValidationInternal(buffer, claimedMimeType).then(resolve);
-    }
-  });
+  try {
+    return await parseInWorker(buffer, claimedMimeType, timeoutMs, testOptions?._simulateHang);
+  } finally {
+    parserConcurrency.release();
+  }
 }
 
 /** The error text when a PDF or PNG has bytes after its end, or null. Anything this cannot read is left to the parser. */

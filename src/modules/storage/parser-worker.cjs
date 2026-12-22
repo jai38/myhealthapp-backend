@@ -1,17 +1,14 @@
 const { parentPort } = require('worker_threads');
 const { PDFDocument } = require('pdf-lib');
-const imageSizePkg = require('image-size');
-const getImageDimensions = typeof imageSizePkg === 'function'
-  ? imageSizePkg
-  : (imageSizePkg.imageSize || imageSizePkg.default);
 
 if (!parentPort) {
   process.exit(1);
 }
 
 parentPort.on('message', async (message) => {
+  const reply = (result) => parentPort.postMessage({ id: message?.id, result });
   try {
-    const { buffer, mimeType, maxPdfPages = 10, maxImageDimension = 8000, minImageDimension = 50 } = message;
+    const { buffer, mimeType, maxPdfPages = 10 } = message;
     const nodeBuf = Buffer.from(buffer);
 
     // Synthetic timeout test mode
@@ -29,7 +26,7 @@ parentPort.on('message', async (message) => {
         });
 
         if (pdfDoc.isEncrypted) {
-          parentPort.postMessage({
+          reply({
             isValid: false,
             mimeType,
             fileSizeBytes: nodeBuf.length,
@@ -40,7 +37,7 @@ parentPort.on('message', async (message) => {
 
         const pageCount = pdfDoc.getPageCount();
         if (pageCount < 1) {
-          parentPort.postMessage({
+          reply({
             isValid: false,
             mimeType,
             fileSizeBytes: nodeBuf.length,
@@ -50,7 +47,7 @@ parentPort.on('message', async (message) => {
         }
 
         if (pageCount > maxPdfPages) {
-          parentPort.postMessage({
+          reply({
             isValid: false,
             mimeType,
             fileSizeBytes: nodeBuf.length,
@@ -60,7 +57,7 @@ parentPort.on('message', async (message) => {
           return;
         }
 
-        parentPort.postMessage({
+        reply({
           isValid: true,
           mimeType,
           fileSizeBytes: nodeBuf.length,
@@ -70,7 +67,7 @@ parentPort.on('message', async (message) => {
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Invalid PDF structure';
         if (msg.toLowerCase().includes('encrypted') || msg.toLowerCase().includes('password')) {
-          parentPort.postMessage({
+          reply({
             isValid: false,
             mimeType,
             fileSizeBytes: nodeBuf.length,
@@ -78,7 +75,7 @@ parentPort.on('message', async (message) => {
           });
           return;
         }
-        parentPort.postMessage({
+        reply({
           isValid: false,
           mimeType,
           fileSizeBytes: nodeBuf.length,
@@ -88,79 +85,14 @@ parentPort.on('message', async (message) => {
       }
     }
 
-    if (mimeType === 'image/jpeg' || mimeType === 'image/png') {
-      try {
-        const dimensions = getImageDimensions(nodeBuf);
-        if (!dimensions || !dimensions.width || !dimensions.height) {
-          parentPort.postMessage({
-            isValid: false,
-            mimeType,
-            fileSizeBytes: nodeBuf.length,
-            error: 'Unable to parse image dimensions from header.',
-          });
-          return;
-        }
-
-        const expectedType = mimeType === 'image/jpeg' ? 'jpg' : 'png';
-        if (dimensions.type !== expectedType && !(mimeType === 'image/jpeg' && dimensions.type === 'jpeg')) {
-          parentPort.postMessage({
-            isValid: false,
-            mimeType,
-            fileSizeBytes: nodeBuf.length,
-            error: `Image data format (${dimensions.type}) does not match claimed MIME type ${mimeType}`,
-          });
-          return;
-        }
-
-        if (dimensions.width > maxImageDimension || dimensions.height > maxImageDimension) {
-          parentPort.postMessage({
-            isValid: false,
-            mimeType,
-            fileSizeBytes: nodeBuf.length,
-            imageDimensions: { width: dimensions.width, height: dimensions.height },
-            error: `Image dimensions (${dimensions.width}x${dimensions.height}) exceed maximum allowed dimension of ${maxImageDimension}px.`,
-          });
-          return;
-        }
-
-        if (dimensions.width < minImageDimension || dimensions.height < minImageDimension) {
-          parentPort.postMessage({
-            isValid: false,
-            mimeType,
-            fileSizeBytes: nodeBuf.length,
-            imageDimensions: { width: dimensions.width, height: dimensions.height },
-            error: `Image dimensions (${dimensions.width}x${dimensions.height}) are below minimum resolution of ${minImageDimension}px.`,
-          });
-          return;
-        }
-
-        parentPort.postMessage({
-          isValid: true,
-          mimeType,
-          fileSizeBytes: nodeBuf.length,
-          imageDimensions: { width: dimensions.width, height: dimensions.height },
-        });
-        return;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Corrupt image data';
-        parentPort.postMessage({
-          isValid: false,
-          mimeType,
-          fileSizeBytes: nodeBuf.length,
-          error: `Malformed image data: ${msg}`,
-        });
-        return;
-      }
-    }
-
-    parentPort.postMessage({
+    reply({
       isValid: false,
       mimeType,
       fileSizeBytes: nodeBuf.length,
       error: `Unsupported MIME type: ${mimeType}`,
     });
   } catch (outerErr) {
-    parentPort.postMessage({
+    reply({
       isValid: false,
       mimeType: message?.mimeType || 'unknown',
       fileSizeBytes: 0,
@@ -168,3 +100,6 @@ parentPort.on('message', async (message) => {
     });
   }
 });
+
+// Loaded and listening: the main thread starts the parse time limit from here.
+parentPort.postMessage({ ready: true });

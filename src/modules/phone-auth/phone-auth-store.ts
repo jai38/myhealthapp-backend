@@ -267,6 +267,9 @@ export interface PhoneAuthStore {
   /** The latest row of a kind: the current answer (Phase 10 D7). */
   latestConsent(userId: string, kind: ConsentKind): Promise<{ version: string; acceptedAt: Date; action: ConsentAction } | null>;
 
+  /** T7-04: runs a group of reads as one database transaction. Optional: without it they run one by one. */
+  readTogether?<T>(fn: () => Promise<T>): Promise<T>;
+
   // Devices
   findActiveDevice(userId: string, installIdHmac: string): Promise<DeviceRow | null>;
   getDevice(deviceId: string): Promise<DeviceRow | null>;

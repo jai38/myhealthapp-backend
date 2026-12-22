@@ -781,6 +781,7 @@ model ConsentRecord {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, kind])
+  @@index([userId, kind, acceptedAt(sort: Desc)])
   @@map("consent_records")
 }
 

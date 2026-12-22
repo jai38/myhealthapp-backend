@@ -1,5 +1,5 @@
 import type { NextFunction, Request, Response } from 'express';
-import { getPrismaClient } from '../persistence/database.js';
+import { getPrismaClient, inOneScope } from '../persistence/database.js';
 import { runAsSystem } from '../persistence/patient-context.js';
 import { patientNameOrNull } from '../auth/patient-profile-repository.js';
 import { isUuid } from '../../middleware/ids.js';
@@ -53,7 +53,7 @@ export async function resolveActors(patientProfileId: string, viewerUserId: stri
   const result = new Map<string, Attribution>();
   if (ids.length === 0) return result;
   const prisma = getPrismaClient();
-  await runAsSystem(async () => {
+  await runAsSystem(() => inOneScope(prisma, async () => {
     const profile = await prisma.patientProfile.findUnique({ where: { id: patientProfileId }, select: { userId: true } });
     const linked = new Set((await prisma.profileGrant.findMany({ where: { patientProfileId, granteeUserId: { in: ids } }, select: { granteeUserId: true } })).map((g) => g.granteeUserId));
     const allowed = ids.filter((id) => id === profile?.userId || linked.has(id));
@@ -62,7 +62,7 @@ export async function resolveActors(patientProfileId: string, viewerUserId: stri
     for (const id of ids) {
       result.set(id, { name: allowed.includes(id) ? (names.get(id) ?? null) : null, isYou: id === viewerUserId, isProfileOwner: id === profile?.userId });
     }
-  });
+  }));
   return result;
 }
 

@@ -1,5 +1,5 @@
 import type { Prisma, PrismaClient, Notification } from '@prisma/client';
-import { runTransaction } from '../persistence/database.js';
+import { inOneScope, runTransaction } from '../persistence/database.js';
 import { isUuid } from '../../middleware/ids.js';
 import { runAsPatient } from '../persistence/patient-context.js';
 import { effectiveStatus, type VersionFacts } from '../medicines/engine.js';
@@ -20,6 +20,7 @@ const notFound = (what = 'Notification') => new NotificationError(404, 'NOT_FOUN
 /** Updates and Done items are kept this long (NB-OD-2). Attention items stay until done or dismissed. */
 export const KEEP_DAYS = 90;
 const KEEP_MS = KEEP_DAYS * 86_400_000;
+const TIDY_EVERY_MS = 3_600_000;
 /** At most this many Updates and Done items are returned, newest first. */
 export const UPDATES_LIMIT = 100;
 /** A phone clock may run this far ahead or behind the server's. */
@@ -93,6 +94,10 @@ export class NotificationService {
 
   /** Works out what the feed needs from the current facts (course ended, reminder due, done tasks), then lists it. */
   async feed(userId: string, pid: string, viewer?: Viewer) {
+    return inOneScope(this.prisma, () => this.buildFeed(userId, pid, viewer));
+  }
+
+  private async buildFeed(userId: string, pid: string, viewer?: Viewer) {
     const now = this.clock();
     await this.sync(userId, pid, now);
     const cutoff = new Date(now.getTime() - KEEP_MS);
@@ -124,13 +129,27 @@ export class NotificationService {
     };
   }
 
+  /** When each profile was last tidied, in this process. Bounded: at the cap it starts again. */
+  private readonly tidied = new Map<string, number>();
+
+  private tidyDue(pid: string, now: Date): boolean {
+    const last = this.tidied.get(pid);
+    if (last !== undefined && now.getTime() - last < TIDY_EVERY_MS) return false;
+    if (this.tidied.size >= 10_000) this.tidied.clear();
+    this.tidied.set(pid, now.getTime());
+    return true;
+  }
+
   private async sync(userId: string, pid: string, now: Date): Promise<void> {
     const p = this.prisma;
-    // Old Updates and Done items are dropped (not dismissed ones: they keep an event from coming back).
-    const cutoff = new Date(now.getTime() - KEEP_MS);
-    await p.notification.deleteMany({
-      where: { patientProfileId: pid, dismissedAt: null, OR: [{ groupKind: 'updates', createdAt: { lt: cutoff } }, { doneAt: { lt: cutoff } }] },
-    });
+    // Old Updates and Done items are dropped (not dismissed ones: they keep an event from coming back). This is only
+    // tidying up (the list itself already leaves them out), so it runs at most once an hour per profile, not per poll.
+    if (this.tidyDue(pid, now)) {
+      const cutoff = new Date(now.getTime() - KEEP_MS);
+      await p.notification.deleteMany({
+        where: { patientProfileId: pid, dismissedAt: null, OR: [{ groupKind: 'updates', createdAt: { lt: cutoff } }, { doneAt: { lt: cutoff } }] },
+      });
+    }
 
     // Course ended: an ACTIVE course whose end date has passed (it shows Completed the day after, as everywhere).
     const courses = await p.course.findMany({ where: { patientProfileId: pid, status: 'ACTIVE' }, include: { schedules: { orderBy: { version: 'desc' }, take: 1 } } });

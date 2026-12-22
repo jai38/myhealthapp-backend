@@ -1,5 +1,6 @@
 import type { PrismaClient } from '@prisma/client';
 import { defaultRecordTitle } from '../records/records.js';
+import { inOneScope } from '../persistence/database.js';
 import { eligibleItems } from './suggestions.js';
 import { measurementsSummary } from '../measurements/summary.js';
 import { timelineSummary } from '../medical-timeline/summary.js';
@@ -9,7 +10,11 @@ import { timelineSummary } from '../medical-timeline/summary.js';
  * value is the person's own, a record-level value the server already gates on checking (`documentDate`,
  * `verificationStatus`), or a count. Never a condition name, a value, a result or a judgement.
  */
-export async function recordsSummary(prisma: PrismaClient, pid: string, now: Date = new Date()) {
+export function recordsSummary(prisma: PrismaClient, pid: string, now: Date = new Date()) {
+  return inOneScope(prisma, () => summarise(prisma, pid, now));
+}
+
+async function summarise(prisma: PrismaClient, pid: string, now: Date) {
   const [documentsCount, recent, conditions, items, measurements, timeline] = await Promise.all([
     prisma.healthRecord.count({ where: { patientProfileId: pid, deletedAt: null, savedAt: { not: null } } }),
     prisma.healthRecord.findMany({

@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { Prisma } from '@prisma/client';
 import { ChangedElsewhere, IfMatchInvalid } from './if-match.js';
+import { isBusy, ServiceBusyError } from './busy.js';
 
 /**
  * Errors from express.json() (body-parser) carry a 4xx `status` and a `type`. Their messages can
@@ -66,12 +67,12 @@ function invalidText(value: unknown): boolean {
 }
 
 /** The log line holds the request id, the error class and any code, and nothing from the message. */
-function logUnexpected(err: unknown, req: Request): void {
+function logUnexpected(err: unknown, req: Request, event = 'unexpected_error'): void {
   const e = err as { name?: unknown; code?: unknown } | null;
   console.error(
     JSON.stringify({
       level: 'error',
-      event: 'unexpected_error',
+      event,
       requestId: req.requestId ?? null,
       errorName: typeof e?.name === 'string' ? e.name : 'NonError',
       errorCode: typeof e?.code === 'string' ? e.code : null,
@@ -99,6 +100,14 @@ export const errorHandler = (
   const bodyError = bodyParserError(err);
   if (bodyError) {
     res.status(bodyError.status).json({ error: { code: bodyError.code, message: bodyError.message } });
+    return;
+  }
+
+  if (isBusy(err)) {
+    // Logged like any fault (ids and codes only): the earliest sign that the task is full.
+    logUnexpected(err, req, 'service_busy');
+    res.setHeader('Retry-After', String(err instanceof ServiceBusyError ? err.retryAfterSeconds : 2));
+    res.status(503).json({ error: { code: 'BUSY', message: 'The server is busy. Please try again in a moment' } });
     return;
   }
 

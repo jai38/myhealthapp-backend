@@ -1,5 +1,5 @@
 import type { Prisma, PrismaClient } from '@prisma/client';
-import { runTransaction } from '../persistence/database.js';
+import { inOneScope, runTransaction } from '../persistence/database.js';
 import { isUuid } from '../../middleware/ids.js';
 import { effectiveValue } from '../records/review-rules.js';
 import { recordMeasurementAudit } from './audit.js';
@@ -180,50 +180,71 @@ export class MeasurementService {
 
   /** H1: one entry per type the person has data for, in the approved order, with the latest reading. */
   async summary(pid: string) {
-    const types: Array<{ type: ReadingType; count: number; latest: ReturnType<typeof readingView> }> = [];
-    for (const type of READING_TYPES) {
-      const where = typeWhere(pid, type);
-      const [count, latest] = await Promise.all([
-        this.prisma.measurement.count({ where }),
-        this.prisma.measurement.findFirst({ where, orderBy: [{ takenAt: 'desc' }, { id: 'asc' }] }),
+    return inOneScope(this.prisma, async () => {
+      // A fixed number of queries, however many types there are (T7-05): counts and newest times per type, the pulse
+      // typed with blood pressures, then the newest rows themselves.
+      const live = { patientProfileId: pid, deletedAt: null };
+      const [groups, bpPulse] = await Promise.all([
+        this.prisma.measurement.groupBy({ by: ['type'], where: live, _count: { _all: true }, _max: { takenAt: true } }),
+        this.prisma.measurement.aggregate({ where: { ...live, type: 'BLOOD_PRESSURE', pulseText: { not: null } }, _count: { _all: true }, _max: { takenAt: true } }),
       ]);
-      if (count > 0 && latest) types.push({ type, count, latest: readingView(latest, type) });
-    }
-    return { types, units: await this.units(pid) };
+      const stats = new Map(groups.map((g) => [g.type, { count: g._count._all, newest: g._max.takenAt }]));
+      if (bpPulse._count._all > 0) {
+        const own = stats.get('PULSE');
+        const newest = [own?.newest, bpPulse._max.takenAt].filter((d): d is Date => !!d).sort((a, b) => b.getTime() - a.getTime())[0]!;
+        stats.set('PULSE', { count: (own?.count ?? 0) + bpPulse._count._all, newest });
+      }
+      /** Is this row one of the type's own (the same rule as typeWhere)? */
+      const belongs = (row: Row, type: ReadingType) => row.type === type || (type === 'PULSE' && row.type === 'BLOOD_PRESSURE' && row.pulseText !== null);
+      const wanted = READING_TYPES.flatMap((type) => {
+        const newest = stats.get(type)?.newest;
+        return newest ? [{ ...typeWhere(pid, type), takenAt: newest }] : [];
+      });
+      const rows = wanted.length ? await this.prisma.measurement.findMany({ where: { patientProfileId: pid, OR: wanted }, orderBy: [{ takenAt: 'desc' }, { id: 'asc' }] }) : [];
+      const types: Array<{ type: ReadingType; count: number; latest: ReturnType<typeof readingView> }> = [];
+      for (const type of READING_TYPES) {
+        const found = stats.get(type);
+        const latest = rows.find((r) => belongs(r, type) && r.takenAt.getTime() === found?.newest?.getTime());
+        if (found && latest) types.push({ type, count: found.count, latest: readingView(latest, type) });
+      }
+      return { types, units: await this.units(pid) };
+    });
   }
 
   /** H2: the history of one type, newest first, for a range, with the units present so the chart can join one unit only. */
   async history(pid: string, q: HistoryQuery) {
-    const now = this.clock();
-    const since = RANGES[q.range]!(now);
-    const base = typeWhere(pid, q.type);
-    const filters: Prisma.MeasurementWhereInput[] = [base];
-    if (since) filters.push({ takenAt: { gte: since } });
-    if (q.context) filters.push({ context: q.context });
-    if (q.unit && q.type !== 'PULSE') filters.push({ unit: q.unit });
-    const where: Prisma.MeasurementWhereInput = { AND: filters };
-    const page: Prisma.MeasurementWhereInput[] = [where];
-    if (q.cursor) {
-      const c = decodeCursor(q.cursor);
-      page.push({ OR: [{ takenAt: { lt: c.at } }, { takenAt: c.at, id: { gt: c.id } }] });
-    }
-    const [rows, count, latest, unitGroups] = await Promise.all([
-      this.prisma.measurement.findMany({ where: { AND: page }, orderBy: [{ takenAt: 'desc' }, { id: 'asc' }], take: q.limit + 1 }),
-      this.prisma.measurement.count({ where }),
-      this.prisma.measurement.findFirst({ where: base, orderBy: [{ takenAt: 'desc' }, { id: 'asc' }] }),
-      this.prisma.measurement.groupBy({ by: ['unit'], where, _count: { _all: true } }),
-    ]);
-    const more = rows.length > q.limit;
-    const shown = more ? rows.slice(0, q.limit) : rows;
-    return {
-      type: q.type,
-      range: q.range,
-      readings: shown.map((r) => readingView(r, q.type)),
-      count,
-      nextCursor: more ? encodeCursor(shown[shown.length - 1]!) : null,
-      latest: latest ? readingView(latest, q.type) : null,
-      units: unitCounts(q.type, unitGroups),
-    };
+    return inOneScope(this.prisma, async () => {
+      const now = this.clock();
+      const since = RANGES[q.range]!(now);
+      const base = typeWhere(pid, q.type);
+      const filters: Prisma.MeasurementWhereInput[] = [base];
+      if (since) filters.push({ takenAt: { gte: since } });
+      if (q.context) filters.push({ context: q.context });
+      if (q.unit && q.type !== 'PULSE') filters.push({ unit: q.unit });
+      const where: Prisma.MeasurementWhereInput = { AND: filters };
+      const page: Prisma.MeasurementWhereInput[] = [where];
+      if (q.cursor) {
+        const c = decodeCursor(q.cursor);
+        page.push({ OR: [{ takenAt: { lt: c.at } }, { takenAt: c.at, id: { gt: c.id } }] });
+      }
+      const [rows, count, latest, unitGroups] = await Promise.all([
+        this.prisma.measurement.findMany({ where: { AND: page }, orderBy: [{ takenAt: 'desc' }, { id: 'asc' }], take: q.limit + 1 }),
+        this.prisma.measurement.count({ where }),
+        this.prisma.measurement.findFirst({ where: base, orderBy: [{ takenAt: 'desc' }, { id: 'asc' }] }),
+        this.prisma.measurement.groupBy({ by: ['unit'], where, _count: { _all: true } }),
+      ]);
+      const more = rows.length > q.limit;
+      const shown = more ? rows.slice(0, q.limit) : rows;
+      return {
+        type: q.type,
+        range: q.range,
+        readings: shown.map((r) => readingView(r, q.type)),
+        count,
+        nextCursor: more ? encodeCursor(shown[shown.length - 1]!) : null,
+        latest: latest ? readingView(latest, q.type) : null,
+        units: unitCounts(q.type, unitGroups),
+      };
+    });
   }
 
   async get(pid: string, id: string) {

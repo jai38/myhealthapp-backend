@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { isUuid } from './ids.js';
+import { isBusy } from './busy.js';
 import { AuthProviderAdapter, MockAuthProviderAdapter } from '../modules/auth/auth-adapter.js';
 
 export interface AuthenticatedContext {
@@ -67,7 +68,8 @@ const patientProfileResolver = async (userId: string): Promise<string> => {
     // Awaited inside the scope: a Prisma query is lazy and would otherwise run after the scope ended.
     const profile = await runAsSystem(async () => await client.patientProfile.findUnique({ where: { userId } }));
     if (profile) return profile.id;
-  } catch {
+  } catch (err) {
+    if (isBusy(err)) throw err;
     // Database unavailable: fall through to an id no access row matches, so the guard answers 404.
   }
   return `pat_${userId}`;
@@ -130,7 +132,9 @@ export const createAuthMiddleware = (
       };
 
       next();
-    } catch {
+    } catch (err) {
+      // A full server says so (503): a 401 here would sign the person out.
+      if (isBusy(err)) return next(err);
       res.status(401).json({
         error: {
           code: 'UNAUTHORIZED',
@@ -199,7 +203,8 @@ export const createRequireCompletedAccount = (hasConsents: ConsentLookup, enforc
         res.status(403).json({ error: { code: 'CONSENT_REQUIRED', message: 'Accept the terms and health-data consent first' } });
         return;
       }
-    } catch {
+    } catch (err) {
+      if (isBusy(err)) return next(err);
       res.status(403).json({ error: { code: 'CONSENT_REQUIRED', message: 'Accept the terms and health-data consent first' } });
       return;
     }

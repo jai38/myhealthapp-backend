@@ -250,7 +250,12 @@ export function buildExportZip(data: ExportData, fetchFile: FetchFile): Readable
   for (const [name, value] of Object.entries(jsonFiles(data))) archive.append(toJson(value), { name: `data/${name}` });
   archive.append(fieldDictionary(), { name: 'data/README-fields.txt' });
   for (const [name, text] of Object.entries(csvFiles(data))) archive.append(text, { name: `csv/${name}` });
-  for (const f of data.files) archive.append(lazyFile(() => fetchFile(f)), { name: `files/${f.folder}/${f.name}`, store: true });
+  for (const f of data.files) {
+    const file = lazyFile(() => fetchFile(f));
+    // The archive does not pick up an appended stream's error: unhandled, it would stop the whole process.
+    file.on('error', (err) => archive.destroy(err));
+    archive.append(file, { name: `files/${f.folder}/${f.name}`, store: true });
+  }
   void archive.finalize().catch((err) => archive.destroy(err instanceof Error ? err : new Error('zip failed')));
   return archive;
 }

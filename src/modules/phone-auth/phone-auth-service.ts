@@ -1062,13 +1062,15 @@ export class PhoneAuthService {
     if (decoded.typ !== 'phone') return null;
     if (!decoded.userId || !decoded.patientProfileId || !decoded.did) throw new Error('Invalid or expired session token');
 
-    const [user, device, healthConsent, familyLive] = await Promise.all([
-      this.opts.store.getUser(decoded.userId),
-      this.opts.store.getDevice(decoded.did),
-      this.opts.store.latestConsent(decoded.userId, 'HEALTH_DATA'),
+    const { userId, did, fam } = decoded;
+    // Read fresh on every request (revocation takes effect at once), in one transaction.
+    const [user, device, healthConsent, familyLive] = await this.together(() => Promise.all([
+      this.opts.store.getUser(userId),
+      this.opts.store.getDevice(did),
+      this.opts.store.latestConsent(userId, 'HEALTH_DATA'),
       // Tokens issued before `fam` existed live out their 15 minutes.
-      decoded.fam ? this.opts.store.hasLiveRefreshToken(decoded.fam) : true,
-    ]);
+      fam ? this.opts.store.hasLiveRefreshToken(fam) : Promise.resolve(true),
+    ]));
     // D1: a still-valid token of a deactivated or pending-deletion account is answered ACCOUNT_INACTIVE (the change
     // itself signed every phone out, so this is checked before the device is).
     if (user && user.patientProfileId === decoded.patientProfileId && user.accountState !== 'ACTIVE' && device?.userId === user.id) {
@@ -1611,8 +1613,12 @@ export class PhoneAuthService {
     };
   }
 
+  private together<T>(fn: () => Promise<T>): Promise<T> {
+    return this.opts.store.readTogether ? this.opts.store.readTogether(fn) : fn();
+  }
+
   async accountSummary(userId: string) {
-    const [user, profile] = await Promise.all([this.opts.store.getUser(userId), this.opts.store.getProfile(userId)]);
+    const [user, profile] = await this.together(() => Promise.all([this.opts.store.getUser(userId), this.opts.store.getProfile(userId)]));
     if (!user) return null;
     return {
       phone: user.phoneE164,
@@ -1628,13 +1634,14 @@ export class PhoneAuthService {
     const summary = await this.accountSummary(userId);
     if (!summary) return null;
     const { store } = this.opts;
-    const [user, health, terms, ai, supportReference] = await Promise.all([
+    const [user, health, terms, ai] = await this.together(() => Promise.all([
       store.getUser(userId),
       store.latestConsent(userId, 'HEALTH_DATA'),
       store.latestConsent(userId, 'TERMS'),
       store.latestConsent(userId, 'AI_READING'),
-      store.ensureSupportReference(userId),
-    ]);
+    ]));
+    // Outside the group: it may write, and it retries after a unique violation.
+    const supportReference = await store.ensureSupportReference(userId);
     return {
       ...summary,
       accountState: user?.accountState ?? ('ACTIVE' as AccountState),

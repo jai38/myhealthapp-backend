@@ -78,6 +78,8 @@ export class ExportService {
   private readonly now: () => Date;
   private readonly log: (line: string) => void;
   private readonly running = new Set<Promise<void>>();
+  /** The end of the inline build queue. */
+  private lastBuild: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly opts: ExportServiceOptions) {
     this.prisma = opts.prisma;
@@ -156,7 +158,12 @@ export class ExportService {
       await this.opts.queue!.send(JSON.stringify({ exportId }));
       return;
     }
-    const p = runAsSystem(() => this.build(exportId)).finally(() => this.running.delete(p));
+    // T7-06: one build at a time, and the next starts on a later turn of the event loop, so requests are served between.
+    const p: Promise<void> = this.lastBuild
+      .then(() => new Promise<void>((resolve) => setImmediate(resolve)))
+      .then(() => runAsSystem(() => this.build(exportId)))
+      .finally(() => this.running.delete(p));
+    this.lastBuild = p.catch(() => undefined);
     this.running.add(p);
   }
 
@@ -268,6 +275,8 @@ export class ExportService {
     try {
       const data = await collectExport(this.prisma, { userId: claimed.userId, patientProfileId: pid, includeGenetic: claimed.includeGenetic, now: this.now() });
       const key = exportKey(pid, exportId);
+      // The summary PDF is drawn in one go: let waiting requests run first.
+      await new Promise<void>((resolve) => setImmediate(resolve));
       const zip = buildExportZip(data, (f) => this.opts.documents.getObjectBuffer(f.storageKey, pid));
       const bytes = await this.opts.store.put(key, pid, zip);
       const readyAt = this.now();

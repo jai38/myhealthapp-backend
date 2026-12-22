@@ -23,7 +23,7 @@ import {
   type ProofRow,
   type RefreshRow,
 } from './phone-auth-store.js';
-import { runTransaction } from '../persistence/database.js';
+import { runTransaction, inOneScope } from '../persistence/database.js';
 import { assertFresh, type IfMatch } from '../../middleware/if-match.js';
 
 const FINAL_DELIVERY: OtpDelivery[] = ['DELIVERED', 'WHATSAPP_UNAVAILABLE', 'FAILED'];
@@ -207,6 +207,10 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
 
   async findUserByPhone(phoneE164: string): Promise<PhoneUserRow | null> {
     return toUser(await this.prisma.user.findUnique({ where: { phoneE164 }, select: userSelect }));
+  }
+
+  readTogether<T>(fn: () => Promise<T>): Promise<T> {
+    return inOneScope(this.prisma, fn);
   }
 
   async getUser(userId: string): Promise<PhoneUserRow | null> {

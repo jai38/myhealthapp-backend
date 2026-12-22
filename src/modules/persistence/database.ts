@@ -1,9 +1,10 @@
 import { Prisma, PrismaClient } from '@prisma/client';
-import { currentPatientContext, rlsSettings, runInTransactionScope } from './patient-context.js';
+import { currentPatientContext, rlsSettings, runInTransactionScope, runWithHeldScope } from './patient-context.js';
 
 let prismaInstance: PrismaClient | null = null;
 let baseInstance: PrismaClient | null = null;
-const rlsClients = new WeakSet<object>();
+/** Scoped client -> the unscoped client under it. */
+const rlsClients = new WeakMap<object, PrismaClient>();
 
 /** Default per-task pool in production. RDS db.t4g.micro allows about 80 connections in total. */
 export const DEFAULT_PRODUCTION_CONNECTION_LIMIT = 5;
@@ -115,7 +116,13 @@ export function withRowLevelSecurity(base: PrismaClient): PrismaClient {
       $allModels: {
         async $allOperations({ model, operation, args, query }) {
           const scopedArgs = (): any => withPrivacy(model, operation, withActingProfile(model, operation, args));
-          if (currentPatientContext()?.inTransaction) return query(scopedArgs());
+          const context = currentPatientContext();
+          if (context?.inTransaction) return query(scopedArgs());
+          // T7-04: inside inOneScope the scope is already set on an open transaction, so the query goes there.
+          if (context?.held?.base === base && model) {
+            const delegate = (context.held.tx as any)[model.charAt(0).toLowerCase() + model.slice(1)];
+            return delegate[operation](scopedArgs());
+          }
           const { patientId, userId, bypass } = rlsSettings();
           const [, result] = await base.$transaction([
             base.$executeRaw`SELECT app_set_scope(${patientId}, ${userId}, ${bypass})`,
@@ -126,7 +133,7 @@ export function withRowLevelSecurity(base: PrismaClient): PrismaClient {
       },
     },
   }) as unknown as PrismaClient;
-  rlsClients.add(scoped);
+  rlsClients.set(scoped, base);
   return scoped;
 }
 
@@ -137,7 +144,11 @@ export function withRowLevelSecurity(base: PrismaClient): PrismaClient {
  */
 export async function runTransaction<T>(prisma: PrismaClient, fn: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
   const { patientId, userId, bypass } = rlsSettings();
-  const scoped = rlsClients.has(prisma);
+  const base = rlsClients.get(prisma);
+  const scoped = base !== undefined;
+  // Inside inOneScope: join its transaction. A second one would need a second connection while this one is held.
+  const held = currentPatientContext()?.held;
+  if (held && held.base === base) return runInTransactionScope(() => fn(held.tx as Prisma.TransactionClient));
   return runInTransactionScope(() =>
     prisma.$transaction(async (tx: Prisma.TransactionClient) => {
       if (scoped) {
@@ -145,6 +156,30 @@ export async function runTransaction<T>(prisma: PrismaClient, fn: (tx: Prisma.Tr
       }
       return fn(tx);
     }),
+  );
+}
+
+/**
+ * T7-04: sets the scope once for a group of queries. Every model query `fn` makes (through any repository built on this
+ * client) runs in one transaction, as BEGIN, app_set_scope, the queries, COMMIT, instead of four statements each. The
+ * scope is transaction-local, so it is gone when the connection returns to the pool.
+ *
+ * Use it for short groups of database work only: the connection is held until `fn` ends, the queries run one at a time,
+ * and `fn` must not catch a failed query and carry on (Postgres has aborted the transaction by then). Do not change scope
+ * inside it (runAsSystem from a patient scope): that takes a second connection while this one is held.
+ */
+export async function inOneScope<T>(prisma: PrismaClient, fn: () => Promise<T>): Promise<T> {
+  const base = rlsClients.get(prisma);
+  const context = currentPatientContext();
+  // Test doubles without RLS, and code already inside a transaction, just run.
+  if (!base || context?.inTransaction || context?.held) return fn();
+  const { patientId, userId, bypass } = rlsSettings();
+  return base.$transaction(
+    async (tx) => {
+      await tx.$executeRaw`SELECT app_set_scope(${patientId}, ${userId}, ${bypass})`;
+      return runWithHeldScope({ base, tx }, async () => await fn());
+    },
+    { maxWait: 5_000, timeout: 10_000 },
   );
 }
 
