@@ -49,10 +49,10 @@ function words(text: string): string[] {
  * a medicine whose name holds one of the members. Medicine names only; brands are not guessed. For clinician review.
  */
 const CLASSES: ReadonlyArray<{ keys: readonly string[]; member: RegExp }> = [
-  { keys: ['sulfa drug', 'sulfa', 'sulpha drug', 'sulpha', 'sulfonamide', 'sulfa antibiotic'], member: /^(sulfa|sulpha|sulfon|co ?trimoxazole|cotrimoxazole|trimethoprim)/ },
+  { keys: ['sulfa drug', 'sulfa', 'sulpha drug', 'sulpha', 'sulfonamide', 'sulfa antibiotic'], member: /^(sulfa|sulpha|sulfon|co ?trim(oxazole|azine)|co ?trim\b|trimethoprim)/ },
   { keys: ['cephalosporin'], member: /^(cef|ceph|cefa)/ },
   // R2-09: a penicillinase is the enzyme that breaks penicillin down, not a penicillin, so a word holding it is no member.
-  { keys: ['penicillin', 'penicillin antibiotic'], member: /^(?!.*cillinase)(?:.*cillin|penicil)/ },
+  { keys: ['penicillin', 'penicillin antibiotic'], member: /^(?!.*cillinase)(?:.*cillin|penicil|(co ?)?amox[iy]? ?clav|(co ?)?fluampicil)/ },
   { keys: ['local anaesthetic', 'local anaesthesia'], member: /^(lidocaine|lignocaine|xylocaine|bupivacaine|ropivacaine|articaine|prilocaine|mepivacaine|procaine|benzocaine|chloroprocaine)$/ },
   { keys: ['iodine contrast', 'iodinated contrast', 'contrast dye'], member: /^(iohexol|iopamidol|iodixanol|ioversol|iopromide|iomeprol|ioxilan|ioxaglate|diatrizoate|iothalamate|omnipaque|visipaque|iopamiro)$/ },
 ];
@@ -73,7 +73,9 @@ export function nameMatchesAllergen(medicineName: string, allergen: string): boo
   if (!hasLetter(nameText) || !hasLetter(wantText)) return false;
   if (wantText.length < 3) return false;
   if (inPhrase(name, want) || (nameText.length >= 3 && inPhrase(want, name))) return true;
-  return CLASSES.some((c) => c.keys.includes(wantText) && name.some((w) => c.member.test(w)));
+  // R3-11: each word, and the name from each word on, so a member written as two words ("Co-trimoxazole") is seen whole.
+  const parts = [...name, ...name.map((_, i) => name.slice(i).join(' '))];
+  return CLASSES.some((c) => c.keys.includes(wantText) && parts.some((p) => c.member.test(p)));
 }
 
 export type AllergyKind = 'ALLERGY' | 'SIDE_EFFECT' | 'NOT_SURE';

@@ -114,8 +114,9 @@ describe('H1: the handover cannot be taken over by the other guardian', () => {
     const { pid } = await adultChild([a]);
     const phone = nextPhone();
     const h = await w.api('post', `${API}/family/children/${pid}/handover`, a, { phone });
-    // One guardian: no cooling-off.
-    expect(h.body.data.claimableAfter).toBeNull();
+    // A sole former guardian waits 24 hours too (R3-01).
+    expect(h.body.data.claimableAfter).not.toBeNull();
+    w.advance(25 * HOURS);
     const s = await signInEmpty(w, phone);
     const noCode = await w.api('post', `${API}/auth/claim`, { token: s.token }, { dateOfBirth: '2008-06-01' });
     expect(noCode.body.error.code).toBe('HANDOVER_CODE_REQUIRED');
@@ -152,7 +153,6 @@ describe('H1: the handover cannot be taken over by the other guardian', () => {
     const { pid } = await adultChild([a]);
     const phone = nextPhone();
     const h = await w.api('post', `${API}/family/children/${pid}/handover`, a, { phone });
-    expect(h.body.data.claimableAfter).toBeNull();
     await sys(() => db().profileGrant.create({ data: { patientProfileId: pid, granteeUserId: b.userId, role: 'GUARDIAN', accessLevel: 'FULL', status: 'ACTIVE', consentMethod: 'GUARDIAN_DECLARATION_OTP', consentedAt: new Date(), grantedByUserId: a.userId } }));
     const s = await signInEmpty(w, phone);
     const r = await w.api('post', `${API}/auth/claim`, { token: s.token }, { dateOfBirth: '2008-06-01', handoverCode: h.body.data.handoverCode });

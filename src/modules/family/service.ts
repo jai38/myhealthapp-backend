@@ -29,6 +29,8 @@ export interface FamilyOptions {
   childProfilesEnabled: () => boolean;
   /** Called after a change the owner should hear about (a generic push: "Update about your profile"). Best effort, never awaited by the caller's reply. */
   ownerPush?: (patientProfileId: string) => Promise<void>;
+  /** R3-01: tells a former guardian's phones that the profile was claimed. Best effort. */
+  claimedPush?: (guardianUserId: string, childName: string | null) => Promise<void>;
   /** Optional link put at the end of invite texts. */
   inviteUrl?: string;
   now?: () => Date;
@@ -40,6 +42,12 @@ const GENDERS = ['MALE', 'FEMALE', 'OTHER', 'SELF_DESCRIBE', 'PREFER_NOT_TO_SAY'
 
 export { indiaDate, eighteenthBirthday };
 const isoDay = (d: Date): string => d.toISOString().slice(0, 10);
+/** 00:00 India time of a YYYY-MM-DD day. */
+const indiaMidnight = (day: string): Date => new Date(Date.parse(`${day}T00:00:00Z`) - 330 * 60_000);
+/** When the wait that started with a handover ends. */
+const waitEnds = (startedAt: Date): Date => new Date(startedAt.getTime() + LIM.handoverCoolingOffHours * 3_600_000);
+/** R3-02: an objection made from the 18th birthday on. A former guardian has one per profile. */
+const OBJECTED_AT_18 = 'FAMILY_HANDOVER_OBJECTED_AT_18';
 /** A handover can be started this many days before the 18th birthday. */
 export const HANDOVER_LEAD_DAYS = 30;
 /** The first day a handover can be started, for a child who turns 18 on `birthday18` (YYYY-MM-DD). */
@@ -312,6 +320,8 @@ export class FamilyService {
 
   /** The invites waiting for a number that just signed up become pending requests (called once, when the account is made). */
   async onNewUser(user: { id: string; phoneE164: string; patientProfileId: string }): Promise<void> {
+    // R3-07: requests made before the reviewer's account existed are not attached to it. They expire unanswered.
+    if (await this.isReviewerAccount(user.id)) return;
     const now = this.now();
     const hmac = this.opts.phoneAuth.phoneHash(user.phoneE164);
     await runTransaction(this.prisma, async (tx) => {
@@ -358,7 +368,7 @@ export class FamilyService {
     if (consenter !== userId) throw notFound();
     // No guardian invitation can be answered once the dependent is 18, and the reviewer account takes part in no link.
     if (g.role === 'GUARDIAN' && g.status === 'PENDING' && (await this.dependentTurned18(db, g.patientProfileId))) throw notFound();
-    if (await this.isReviewerAccount(g.granteeUserId)) throw notFound();
+    if ((await this.isReviewerAccount(userId)) || (await this.isReviewerAccount(g.granteeUserId))) throw notFound();
     return g;
   }
 
@@ -369,6 +379,7 @@ export class FamilyService {
    * Nothing the requester typed for their own side (display name, relationship) is ever returned here.
    */
   async incoming(userId: string) {
+    if (await this.isReviewerAccount(userId)) return [];
     const now = this.now();
     const grants = await this.prisma.profileGrant.findMany({
       where: { status: 'PENDING', expiresAt: { gt: now }, OR: [{ role: 'MANAGER', patientProfile: { userId } }, { role: 'GUARDIAN', granteeUserId: userId }] },
@@ -1157,13 +1168,13 @@ export class FamilyService {
   }
 
   /** Tells every active guardian of the child, each on their own bell. Names are plain names; no health details. */
-  private async tellGuardians(tx: Tx, child: { id: string; fullName: string | null }, claimId: string, outcome: 'started' | 'withdrawn' | 'objected' | 'cancelled' | 'wrong_tries' | 'account_exists', actorUserId: string, extra: Prisma.InputJsonObject = {}): Promise<void> {
+  private async tellGuardians(tx: Tx, child: { id: string; fullName: string | null }, claimId: string, outcome: 'started' | 'withdrawn' | 'objected' | 'cancelled' | 'wrong_tries' | 'account_exists', actorUserId: string, extra: Prisma.InputJsonObject = {}, noObjectionLeft: ReadonlySet<string> = new Set()): Promise<void> {
     const guardians = await tx.profileGrant.findMany({ where: { patientProfileId: child.id, ...GUARDIAN_LINK }, select: { granteeUserId: true } });
     const actorProfile = await tx.patientProfile.findUnique({ where: { userId: actorUserId }, select: { fullName: true } });
     const byName = patientNameOrNull(actorProfile?.fullName) ?? '';
     for (const gd of guardians) {
       const gp = await tx.patientProfile.findUnique({ where: { userId: gd.granteeUserId }, select: { id: true } });
-      if (gp) await this.item(tx, gp.id, 'family_claimed', `family_handover:${claimId}:${outcome}:${gp.id}`, { outcome, name: patientNameOrNull(child.fullName) ?? '', byName, byYou: gd.granteeUserId === actorUserId, ...extra });
+      if (gp) await this.item(tx, gp.id, 'family_claimed', `family_handover:${claimId}:${outcome}:${gp.id}`, { outcome, name: patientNameOrNull(child.fullName) ?? '', byName, byYou: gd.granteeUserId === actorUserId, ...extra, ...(noObjectionLeft.has(gd.granteeUserId) ? { objectionUsed: true } : {}) });
     }
   }
 
@@ -1175,6 +1186,7 @@ export class FamilyService {
    *   a pending one is cancelled only by the starter (or objected to by the other guardian).
    * - The guardian is shown a one-time handover code, once. The young adult needs it, as well as the date of birth.
    * - With a second guardian, the claim can't finish for 24 hours, and every guardian is told at once.
+   * - R3-01: a sole guardian's handover waits the same 24 hours when that wait reaches past the birthday.
    */
   async startHandover(userId: string, profileId: string, input: { phone: unknown }): Promise<NumberReply & { shareText: string; handoverCode: string; expiresAt: string; claimableAfter: string | null; claimableFrom: string }> {
     await this.guardianLink(userId, profileId);
@@ -1197,14 +1209,15 @@ export class FamilyService {
       const started = await tx.profileClaim.count({ where: { initiatedByUserId: userId, createdAt: { gte: new Date(now.getTime() - DAY_MS) } } });
       if (started >= LIM.maxHandoversPerDay) throw new FamilyError(429, 'RATE_LIMITED', 'Too many handovers started. Try again tomorrow.', { retryAfterSeconds: 3600 });
       const others = await tx.profileGrant.count({ where: { patientProfileId: profileId, ...GUARDIAN_LINK, granteeUserId: { not: userId } } });
-      const claimableAfter = others > 0 ? new Date(now.getTime() + LIM.handoverCoolingOffHours * 3_600_000) : null;
+      const claimableAfter = others > 0 || waitEnds(now) > indiaMidnight(turns18) ? waitEnds(now) : null;
       const expiresAt = new Date(now.getTime() + LIM.claimTtlDays * DAY_MS);
       const id = crypto.randomUUID();
       const c = await tx.profileClaim.create({
         data: { id, patientProfileId: profileId, initiatedByUserId: userId, phoneHmac: this.opts.phoneAuth.phoneHash(e164), phoneMasked: maskNumber(e164), expiresAt, codeHash: FamilyService.hashCode(id, code), claimableAfter },
       });
       await this.audit(tx, userId, 'FAMILY_HANDOVER_STARTED', profileId, c.id, 'PROFILE_CLAIM');
-      await this.tellGuardians(tx, { id: profileId, fullName: profile?.fullName ?? null }, c.id, 'started', userId, { coolingOff: claimableAfter !== null, ...(pending ? { replaced: true } : {}) });
+      const used = await tx.auditEvent.findMany({ where: { patientProfileId: profileId, action: OBJECTED_AT_18 }, select: { userId: true } });
+      await this.tellGuardians(tx, { id: profileId, fullName: profile?.fullName ?? null }, c.id, 'started', userId, { coolingOff: others > 0, ...(pending ? { replaced: true } : {}) }, new Set(used.map((u) => u.userId)));
       return { id: c.id, expiresAt, claimableAfter };
     });
     return { requestId: out.id, shareText: this.shareText(name, 'HANDOVER'), handoverCode: code, expiresAt: out.expiresAt.toISOString(), claimableAfter: out.claimableAfter?.toISOString() ?? null, claimableFrom: turns18 };
@@ -1217,6 +1230,7 @@ export class FamilyService {
     const c = await this.prisma.profileClaim.findFirst({ where: { patientProfileId: profileId, status: 'PENDING', expiresAt: { gt: now } }, orderBy: { createdAt: 'desc' } });
     if (!c) return { status: 'NONE' as const };
     const mine = c.initiatedByUserId === userId;
+    const objectionUsed = !mine && (await this.dependentTurned18(this.prisma, profileId)) && (await this.objectionUsed(this.prisma, userId, profileId));
     return {
       status: 'PENDING' as const,
       requestId: c.id,
@@ -1227,8 +1241,12 @@ export class FamilyService {
       expiresAt: c.expiresAt.toISOString(),
       claimableAfter: c.claimableAfter?.toISOString() ?? null,
       canCancel: mine,
-      canObject: !mine,
+      canObject: !mine && !objectionUsed,
     };
+  }
+
+  private async objectionUsed(db: Tx | PrismaClient, userId: string, profileId: string): Promise<boolean> {
+    return (await db.auditEvent.count({ where: { userId, patientProfileId: profileId, action: OBJECTED_AT_18 } })) > 0;
   }
 
   private async endHandover(userId: string, profileId: string, byStarter: boolean) {
@@ -1241,9 +1259,15 @@ export class FamilyService {
       const c = await tx.profileClaim.findFirst({ where: { patientProfileId: profileId, status: 'PENDING', expiresAt: { gt: now } } });
       // Cancel is the starter's; objecting is the other guardian's. Anyone else gets 404.
       if (!c || (c.initiatedByUserId === userId) !== byStarter) throw notFound();
+      // R3-02: from the birthday each former guardian may object once; a later invite then stands after its wait.
+      const after18 = !byStarter && (await this.dependentTurned18(tx, profileId));
+      if (after18 && (await this.objectionUsed(tx, userId, profileId))) {
+        throw new FamilyError(409, 'OBJECTION_ALREADY_USED', 'You have already objected once. This handover can be finished after its waiting time.');
+      }
       const r = await tx.profileClaim.updateMany({ where: { id: c.id, status: 'PENDING' }, data: { status: 'CANCELLED', cancelledByUserId: userId, endReason: byStarter ? 'CANCELLED' : 'OBJECTED' } });
       if (r.count !== 1) throw notFound();
       await this.audit(tx, userId, byStarter ? 'FAMILY_HANDOVER_CANCELLED' : 'FAMILY_HANDOVER_OBJECTED', profileId, c.id, 'PROFILE_CLAIM');
+      if (after18) await this.audit(tx, userId, OBJECTED_AT_18, profileId, c.id, 'PROFILE_CLAIM');
       await this.tellGuardians(tx, child, c.id, byStarter ? 'withdrawn' : 'objected', userId);
     });
     return { profileId, status: 'CANCELLED' as const };
@@ -1258,7 +1282,8 @@ export class FamilyService {
   }
 
   /** Is a handover waiting for this number? (the sign-in reply's `claimAvailable`) */
-  async claimAvailable(user: { phoneE164: string }): Promise<boolean> {
+  async claimAvailable(user: { id: string; phoneE164: string }): Promise<boolean> {
+    if (await this.isReviewerAccount(user.id)) return false;
     const n = await this.prisma.profileClaim.count({ where: { phoneHmac: this.opts.phoneAuth.phoneHash(user.phoneE164), status: 'PENDING', expiresAt: { gt: this.now() } } });
     return n > 0;
   }
@@ -1277,13 +1302,14 @@ export class FamilyService {
   }
 
   /**
-   * The young adult takes over the profile. They signed in on the claimed number (so they hold an account with an empty
-   * placeholder profile) and now confirm the date of birth. Refused when that account already has its own data (no
-   * merging yet). One transaction; every guardian drops to PENDING_OWNER_DECISION, which gives no access.
+   * The young adult takes over the profile. They signed in on the claimed number (so they hold an account with its own
+   * profile) and now confirm the date of birth. Refused when that profile holds health data (no merging yet); finished
+   * sign-up details alone give way to the claimed profile's. Refused on a phone a former guardian has signed in on.
+   * One transaction; no guardian grant carries over.
    */
   async claim(userId: string, deviceId: string, input: { dateOfBirth: string; handoverCode?: string }): Promise<{ profileId: string; name: string | null; session: SessionTokens }> {
     const now = this.now();
-    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { id: true, phoneE164: true, patientProfile: { select: { id: true, kind: true, profileCompletedAt: true } } } });
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { id: true, phoneE164: true, patientProfile: { select: { id: true, kind: true, contactEmail: true } } } });
     if (!user?.phoneE164 || !user.patientProfile) throw notFound();
     if (await this.isReviewerAccount(userId)) throw notFound();
     const hmac = this.opts.phoneAuth.phoneHash(user.phoneE164);
@@ -1299,21 +1325,26 @@ export class FamilyService {
     const placeholder = user.patientProfile;
     const child = await this.prisma.patientProfile.findUnique({ where: { id: claim.patientProfileId }, select: { id: true, kind: true, userId: true, dateOfBirth: true, fullName: true } });
     if (!child || child.kind !== 'DEPENDENT' || child.userId !== null || !child.dateOfBirth) throw notFound();
+    // R3-01: before any try is used, so the handover stays good for the right phone.
+    if (await this.isGuardianPhone(deviceId, child.id, claim.initiatedByUserId)) {
+      await runTransaction(this.prisma, (tx) => this.audit(tx, userId, 'FAMILY_CLAIM_REFUSED_GUARDIAN_PHONE', child.id, claim.id, 'PROFILE_CLAIM'));
+      throw new FamilyError(403, 'CLAIM_NOT_ALLOWED_FROM_THIS_PHONE', 'This profile cannot be claimed on this phone, because a parent or guardian has signed in on it. Use your own phone.');
+    }
     const birthday = eighteenthBirthday(isoDay(child.dateOfBirth));
     const notYet18 = birthday > indiaDate(now);
-    // With a second guardian the claim waits out the cooling-off, so the other guardian can object.
-    // (A second guardian who joined after the handover started brings the same wait, counted from the start.)
+    // The claim waits out the cooling-off: with a second guardian so the other can object, and with a sole former guardian
+    // (R3-01) once the wait reaches past the birthday. Counted from the start, also for a guardian who joined since.
     let readyAt = claim.claimableAfter;
-    if (!readyAt && (await this.prisma.profileGrant.count({ where: { patientProfileId: claim.patientProfileId, ...GUARDIAN_LINK, granteeUserId: { not: claim.initiatedByUserId } } })) > 0) {
-      readyAt = new Date(claim.createdAt.getTime() + LIM.handoverCoolingOffHours * 3_600_000);
+    if (!readyAt && (waitEnds(claim.createdAt) > indiaMidnight(birthday) || (await this.prisma.profileGrant.count({ where: { patientProfileId: claim.patientProfileId, ...GUARDIAN_LINK, granteeUserId: { not: claim.initiatedByUserId } } })) > 0)) {
+      readyAt = waitEnds(claim.createdAt);
     }
     if (!notYet18 && readyAt && readyAt > now) throw new FamilyError(409, 'HANDOVER_COOLING_OFF', 'This handover can be finished later', { availableAt: readyAt.toISOString() });
     // The handover code is needed as well as the date of birth: only the young adult was given it.
     const typedCode = FamilyService.normaliseCode(input.handoverCode);
     if (!typedCode) throw new FamilyError(400, 'HANDOVER_CODE_REQUIRED', 'Enter the handover code the guardian was shown');
-    // An account that already has its own details or records is refused: merging comes later. (Acted on once the date and code
-    // have been checked, so a stranger who merely holds the number can't end the handover without knowing them.)
-    const existing = await runTransaction(this.prisma, async (tx) => placeholder.profileCompletedAt !== null || (await this.holdsData(tx, placeholder.id)));
+    // An account that already holds health data is refused: merging comes later. (Acted on once the date and code have
+    // been checked, so a stranger who merely holds the number can't end the handover without knowing them.)
+    const existing = await runTransaction(this.prisma, (tx) => this.holdsData(tx, placeholder.id));
 
     // One try is reserved before the compare, so parallel guesses can't exceed the limit.
     const reserved = await runTransaction(
@@ -1358,11 +1389,14 @@ export class FamilyService {
         await this.tellGuardians(tx, child, claim.id, 'account_exists', userId);
         await this.audit(tx, userId, 'FAMILY_HANDOVER_REFUSED_ACCOUNT_EXISTS', child.id, claim.id, 'PROFILE_CLAIM');
       });
-      throw new FamilyError(409, 'CLAIM_ACCOUNT_EXISTS', 'This number already has an account with its own details, so the profile cannot be handed over yet');
+      throw new FamilyError(409, 'CLAIM_ACCOUNT_EXISTS', 'This number already has an account with its own health records, so the profile cannot be handed over yet');
     }
 
-    await runTransaction(this.prisma, async (tx) => {
+    const formerGuardians = await runTransaction(this.prisma, async (tx) => {
       await this.lockProfile(tx, child.id);
+      // Nothing can be added to the account's own profile from here on, so this check holds until it is deleted.
+      await this.lockProfile(tx, placeholder.id);
+      if (await this.holdsData(tx, placeholder.id)) throw new FamilyError(409, 'CLAIM_ACCOUNT_EXISTS', 'This number already has an account with its own health records, so the profile cannot be handed over yet');
       // The guardian who started it must still be one, or have been until the birthday (the profile row is locked).
       if (!(await tx.profileGrant.findFirst({ where: { patientProfileId: child.id, granteeUserId: claim.initiatedByUserId, ...GUARDIAN_LINK }, select: { id: true } }))) {
         throw new FamilyError(409, 'CLAIM_CANCELLED', 'This handover was cancelled. Ask for a new one.');
@@ -1371,9 +1405,9 @@ export class FamilyService {
       if (won.count !== 1) throw new FamilyError(409, 'CLAIM_CANCELLED', 'This handover was cancelled. Ask for a new one.');
       const still = await tx.patientProfile.findFirst({ where: { id: child.id, kind: 'DEPENDENT', userId: null }, select: { id: true } });
       if (!still) throw notFound();
-      // The empty placeholder goes first: user_id is unique.
+      // The account's own profile (no health data) goes first: user_id is unique. Its sign-up details give way.
       await tx.patientProfile.deleteMany({ where: { id: placeholder.id, userId } });
-      await tx.patientProfile.update({ where: { id: child.id }, data: { userId, kind: 'SELF', claimedAt: now } });
+      await tx.patientProfile.update({ where: { id: child.id }, data: { userId, kind: 'SELF', claimedAt: now, ...(placeholder.contactEmail ? { contactEmail: placeholder.contactEmail } : {}) } });
       await tx.patientAccess.create({ data: { userId, patientProfileId: child.id } });
       // No guardian carries over: access ended on the birthday. The young adult may allow a parent again later, through the
       // usual adult request and their own consent code.
@@ -1384,14 +1418,29 @@ export class FamilyService {
       }
       await tx.profileInvite.updateMany({ where: { patientProfileId: child.id, status: 'PENDING' }, data: { status: 'CANCELLED' } });
       await this.audit(tx, userId, 'PROFILE_CLAIMED', child.id, claim.id, 'PROFILE_CLAIM');
-      for (const g of grants.filter((x) => x.status !== 'PENDING')) {
-        const gp = await tx.patientProfile.findUnique({ where: { userId: g.granteeUserId }, select: { id: true } });
+      const told = [...new Set(grants.filter((x) => x.status !== 'PENDING').map((x) => x.granteeUserId))];
+      for (const guardianId of told) {
+        const gp = await tx.patientProfile.findUnique({ where: { userId: guardianId }, select: { id: true } });
         if (gp) await this.item(tx, gp.id, 'family_claimed', `family_claimed:${claim.id}:${gp.id}`, { outcome: 'claimed', name: patientNameOrNull(child.fullName) ?? '' });
       }
+      return told;
     });
+    for (const guardianId of formerGuardians) await this.opts.claimedPush?.(guardianId, patientNameOrNull(child.fullName)).catch(() => undefined);
     const session = await this.opts.phoneAuth.sessionAfterClaim(userId, deviceId);
     if (!session) throw notFound();
     return { profileId: child.id, name: patientNameOrNull(child.fullName), session };
+  }
+
+  /**
+   * R3-01: has the install this session runs on ever held a session of a guardian of this profile? Device rows are kept
+   * when signed out, so "ever" holds. A guardian claiming with their own account is caught the same way. No device: refused.
+   */
+  private async isGuardianPhone(deviceId: string, profileId: string, initiatorUserId: string): Promise<boolean> {
+    const device = await this.prisma.device.findUnique({ where: { id: deviceId }, select: { installIdHmac: true } });
+    if (!device) return true;
+    const guardians = await this.prisma.profileGrant.findMany({ where: { patientProfileId: profileId, role: 'GUARDIAN', OR: [{ consentedAt: { not: null } }, { status: 'ACTIVE' }, { endReason: TURNED_18 }] }, select: { granteeUserId: true } });
+    const ids = [initiatorUserId, ...guardians.map((g) => g.granteeUserId)];
+    return (await this.prisma.device.count({ where: { installIdHmac: device.installIdHmac, userId: { in: ids } } })) > 0;
   }
 
   /** Keep or remove each former guardian, by the new owner. Keeping makes them a manager at the level the owner chooses. */
