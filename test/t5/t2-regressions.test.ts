@@ -26,7 +26,7 @@ const THIEF = '+919876511102';
 interface World { app: Express; service: PhoneAuthService; wa: MemoryWhatsAppSender; clock: { now: Date }; alerts: string[] }
 function build(): World {
   const wa = new MemoryWhatsAppSender();
-  const clock = { now: new Date('2026-12-22T10:00:00.000Z') };
+  const clock = { now: new Date() }; // real time: accounts are stamped by the database, so a fixed date goes stale
   const alerts: string[] = [];
   const service = new PhoneAuthService({
     store: asSystem(new PrismaPhoneAuthStore(getPrismaClient())),

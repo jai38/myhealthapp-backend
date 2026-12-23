@@ -6,14 +6,18 @@ on:
   workflow_dispatch:
     inputs:
       seed:
-        description: "Reset and reseed synthetic data after deploying"
+        description: "Reset and reseed the fixed seeded people after deploying (testers' accounts are kept)"
         type: choice
         options: ["no", "reset"]
         default: "no"
       reset_schema:
-        description: "ONE-SHOT: drop everything in the dev schema (including _prisma_migrations), then migrate and reseed"
+        description: "ONE-SHOT: ERASES ALL DEV DATA, testers' accounts included, then migrates and reseeds. Needs confirm_wipe_dev"
         type: boolean
         default: false
+      confirm_wipe_dev:
+        description: "Only with reset_schema: type WIPE-DEV-DATA exactly. Anything else, or empty, refuses the run."
+        type: string
+        default: ""
       users:
         description: "Bulk random users on top of the scenario accounts (when seeding)"
         type: string
@@ -66,6 +70,14 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
+      - name: Refuse an unconfirmed dev schema reset
+        if: inputs.reset_schema
+        env:
+          CONFIRM: ${{ inputs.confirm_wipe_dev }}
+        run: |
+          if [ "$CONFIRM" != "WIPE-DEV-DATA" ]; then
+            echo "reset_schema erases all dev data, testers' accounts included: confirm_wipe_dev must be exactly WIPE-DEV-DATA."; exit 1
+          fi
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:

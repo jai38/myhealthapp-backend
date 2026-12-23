@@ -11,6 +11,7 @@ import { PASSWORD_HASH_PLACEHOLDER, SEED_EMAIL_DOMAIN, World } from './builder.j
 import { RenderedFile, inspectImage, renderPdf, renderPlaceholderPng, sha256 } from './files.js';
 import { runAsPatient } from '../../modules/persistence/patient-context.js';
 import { runTransaction } from '../../modules/persistence/database.js';
+import { phoneForNumber } from './random-users.js';
 import { createItem } from '../../modules/notifications/events.js';
 import { collectExport } from '../../modules/account/export/collect.js';
 import { buildExportZip } from '../../modules/account/export/builder.js';
@@ -94,12 +95,27 @@ async function pool<T>(items: T[], size: number, fn: (item: T) => Promise<void>)
   }));
 }
 
-/** Deletes every seeded account (and its files). Real sign-ups in dev are left alone. */
 /** The synthetic block every seed and dev test number sits in: never a real person's number. */
 export const SEED_TEST_PHONE_PREFIX = '+91999990';
 
+/** +91 99999 00001 to 00016: the fixed seeded people, including the two numbers their handovers are claimed from. */
+export const FIXED_SEED_PHONES: readonly string[] = Array.from({ length: 16 }, (_, i) => phoneForNumber(i + 1));
+
+/**
+ * What a reset may remove: the fixed persona numbers and the accounts the seed itself wrote (by their seed email).
+ * Accounts on any other number (testers sign up on 00100 to 09999) and --add-random accounts (rand-NNNNN@) are kept,
+ * so data a tester added stays there.
+ */
+const seededWhere: Prisma.UserWhereInput = {
+  OR: [
+    { phoneE164: { in: [...FIXED_SEED_PHONES] } },
+    { AND: [{ email: { endsWith: `@${SEED_EMAIL_DOMAIN}` } }, { NOT: { email: { startsWith: 'rand-' } } }] },
+  ],
+};
+
+/** Deletes the fixed seeded accounts (and their files). Every other account is left alone. */
 export async function removeSeedUsers(prisma: PrismaClient, storage: SeedStorage | null, log: (l: string) => void): Promise<number> {
-  return removeUsersWhere(prisma, storage, log, { OR: [{ email: { endsWith: `@${SEED_EMAIL_DOMAIN}` } }, { phoneE164: { startsWith: SEED_TEST_PHONE_PREFIX } }] });
+  return removeUsersWhere(prisma, storage, log, seededWhere);
 }
 
 /** Removes the account on one reserved test number (and the dependents it created, and their files). Returns 0 or 1. */
@@ -109,9 +125,6 @@ export async function removeUserOnPhone(prisma: PrismaClient, storage: SeedStora
 }
 
 async function removeUsersWhere(prisma: PrismaClient, storage: SeedStorage | null, log: (l: string) => void, where: Prisma.UserWhereInput): Promise<number> {
-  // Seed accounts, plus any account on the synthetic test-number block (+91 99999 0xxxx). Those are phone sign-ups made
-  // while testing dev with the fixed OTP numbers: they have no seed email, and left in place they would hold the
-  // numbers the seed's own accounts need (the phone is unique), so a reset could never restore them.
   const users = await prisma.user.findMany({
     where,
     select: { id: true, patientProfile: { select: { id: true } } },
@@ -125,6 +138,18 @@ async function removeUsersWhere(prisma: PrismaClient, storage: SeedStorage | nul
     await pool(profileIds, 8, (id) => storage.deletePatientFiles(id));
   }
   await prisma.auditEvent.deleteMany({ where: { userId: { in: ids } } });
+  // A prescription on a kept profile (one a tester claimed, or manages together with a seeded person) can name a removed
+  // account as its confirmer, which is ON DELETE RESTRICT: hand it to the profile's own account so the profile stays.
+  const gone = new Set<string>([...users.flatMap((u) => (u.patientProfile ? [u.patientProfile.id] : [])), ...dependents.map((d) => d.id)]);
+  const confirmed = await prisma.prescription.findMany({
+    where: { confirmedByUserId: { in: ids } },
+    select: { id: true, patientProfileId: true, patientProfile: { select: { userId: true, createdByUserId: true } } },
+  });
+  for (const rx of confirmed) {
+    if (gone.has(rx.patientProfileId)) continue;
+    const keeper = [rx.patientProfile.userId, rx.patientProfile.createdByUserId].find((u) => u && !ids.includes(u));
+    if (keeper) await prisma.prescription.update({ where: { id: rx.id }, data: { confirmedByUserId: keeper } });
+  }
   // Profiles first: deleting them cascades documents, prescriptions, courses and intake entries. Deleting
   // the users first fails once any prescription exists, because prescriptions.confirmed_by_user_id
   // is ON DELETE RESTRICT and Postgres checks it before the cascade through the profile removes the
@@ -172,12 +197,35 @@ export async function renderFiles(world: World, images: ImageSource | null, log:
   return rendered;
 }
 
+/** Takes these profiles, and everything on them, out of a world before it is written. */
+function dropProfiles(world: World, ids: ReadonlySet<string>): void {
+  const target = world as unknown as Record<string, unknown>;
+  for (const [key, value] of Object.entries(world)) {
+    if (!Array.isArray(value)) continue;
+    target[key] = (value as Array<{ id?: unknown; patientProfileId?: unknown }>).filter(
+      (r) => !ids.has((key === 'profiles' ? r.id : r.patientProfileId) as string),
+    );
+  }
+  const rxIds = new Set(world.prescriptions.map((r) => r.id as string));
+  world.items = world.items.filter((i) => rxIds.has(i.prescriptionId as string));
+  const docIds = new Set(world.documents.map((d) => d.id as string));
+  for (const id of [...world.files.keys()]) if (!docIds.has(id)) world.files.delete(id);
+}
+
 export async function writeWorld(prisma: PrismaClient, world: World, opts: WriteOptions): Promise<void> {
-  const existing = await prisma.user.count({ where: { OR: [{ email: { endsWith: `@${SEED_EMAIL_DOMAIN}` } }, { phoneE164: { startsWith: SEED_TEST_PHONE_PREFIX } }] } });
+  const existing = await prisma.user.count({ where: seededWhere });
   if (existing > 0 && !opts.reset && !opts.append) {
     throw new Error(`${existing} seeded accounts already exist. Re-run with --reset to replace them.`);
   }
   if (opts.reset) await removeSeedUsers(prisma, opts.storage, opts.log);
+  if (opts.reset || opts.append) {
+    // A seeded dependent claimed from a tester's own number now belongs to that account: keep it, do not write it again.
+    const kept = await prisma.patientProfile.findMany({ where: { id: { in: world.profiles.map((p) => p.id as string) } }, select: { id: true } });
+    if (kept.length > 0) {
+      dropProfiles(world, new Set(kept.map((p) => p.id)));
+      opts.log(`Kept ${kept.length} seeded profiles that another account has claimed.`);
+    }
+  }
 
   const files = await renderFiles(world, opts.images, opts.log);
 
