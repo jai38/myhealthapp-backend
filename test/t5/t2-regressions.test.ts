@@ -67,6 +67,8 @@ describe('T2 regressions', () => {
   it('T2-01: a recovery code made from a (stolen) session cannot start a recovery for 24 hours, and the owner is alerted', async () => {
     const owner = await signIn(w, VICTIM);
     await completeS03(w, owner.accessToken);
+    // The database stamps createdAt with the real time; put it on the test's clock, or the age depends on today's date.
+    await sys(() => getPrismaClient().user.updateMany({ where: { phoneE164: VICTIM }, data: { createdAt: w.clock.now } }));
     advance(w, 3600 * 24); // the account is not brand new: the onboarding exemption does not apply
     const stolen = owner.accessToken;
     const fresh = await signIn(w, VICTIM); // keep a valid session after the day passes
