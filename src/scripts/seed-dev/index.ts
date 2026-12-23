@@ -7,8 +7,10 @@
  *
  * Flags
  *   --target dev           required, always
- *   --reset                remove existing seeded accounts first (real dev sign-ups are kept)
- *   --remove               only remove seeded accounts, write nothing
+ *   --reset                remove the fixed seeded accounts first, then write them again. Fixed means +91 99999 00001 to 00016
+ *                          and the seed's own email accounts. Sign-ups on any other number (00100 to 09999 is for
+ *                          testers) and --add-random accounts are kept.
+ *   --remove               only remove the fixed seeded accounts, write nothing
  *   --users N              bulk random users on top of the ~30 scenario accounts (default 60)
  *   --max-rx N             most prescriptions per bulk user (default 40)
  *   --seed N               random seed; same seed, same data (default 20261107)

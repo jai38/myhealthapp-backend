@@ -5,15 +5,16 @@ name: Dev data tools
 # dev, and the seed script itself refuses prod again (--target dev, schema=dev, DEPLOYMENT_ENV=dev).
 # The task uses the latest registered revision of the dev seed family, so run "Deploy to AWS (dev)" first when the image
 # has to carry newer seed code.
-#   reset-all     reset and reseed every seeded persona and the whole test-number block (removes random accounts too)
+#   reset-all     reset and reseed the fixed seeded people (+91 99999 00001 to 00016 and the bulk set). Accounts on other numbers,
+#                 including testers' sign-ups and add-random accounts, are kept
 #   add-random    add `count` random synthetic accounts on the lowest free numbers from +91 99999 00100 up
-#   reset-number  remove the account on one reserved number (+91 99999 0xxxx); a persona is re-created
+#   reset-number  ERASES the account on one reserved number (+91 99999 0xxxx), a tester's too; a persona is re-created
 
 on:
   workflow_dispatch:
     inputs:
       action:
-        description: "What to run on dev"
+        description: "What to run on dev. reset-all keeps testers' accounts; reset-number erases the account on that number"
         type: choice
         options: ["reset-all", "add-random", "reset-number"]
         default: "add-random"

@@ -454,4 +454,25 @@ describe('dev seed family people (database)', () => {
     expect(await sys(() => prisma.patientProfile.count({ where: { kind: 'DEPENDENT' } }))).toBe(0);
     expect(await sys(() => prisma.profileGrant.count())).toBe(0);
   });
+
+  it('keeps a dependent claimed from a tester number, with its data, and reseeds everyone else', { timeout: 120_000 }, async () => {
+    await write(true);
+    const arjun = await sys(() => prisma.patientProfile.findFirstOrThrow({ where: { fullName: 'Arjun Test' } }));
+    const tester = await sys(() => prisma.user.create({ data: { phoneE164: '+919999900150', authProvider: 'PHONE' } as never }));
+    await sys(() => prisma.patientProfile.update({ where: { id: arjun.id }, data: { userId: tester.id, claimedAt: now } }));
+    // A prescription on the kept profile that names a seeded account as confirmer (ON DELETE RESTRICT).
+    const asha = await sys(() => prisma.user.findUniqueOrThrow({ where: { phoneE164: '+919999900001' } }));
+    const documentId = '00000000-0000-4000-8000-000000000150';
+    await sys(() => prisma.document.create({ data: { id: documentId, patientProfileId: arjun.id, storageKey: `documents/${arjun.id}/${documentId}`, originalFilename: 'a.png', mimeType: 'image/png', fileSizeBytes: 1, sha256Checksum: 'x', status: 'CONFIRMED' } as never }));
+    const rx = await sys(() => prisma.prescription.create({ data: { patientProfileId: arjun.id, documentId, confirmedByUserId: asha.id, confirmedAt: now } as never }));
+    await write(true);
+    const kept = await sys(() => prisma.patientProfile.findMany({ where: { fullName: 'Arjun Test' } }));
+    expect(kept).toHaveLength(1);
+    expect(kept[0].userId).toBe(tester.id);
+    expect((await sys(() => prisma.prescription.findUniqueOrThrow({ where: { id: rx.id } }))).confirmedByUserId).toBe(tester.id);
+    expect(await sys(() => prisma.user.count({ where: { phoneE164: '+919999900001' } }))).toBe(1);
+    await sys(() => prisma.patientProfile.deleteMany({ where: { id: arjun.id } }));
+    await sys(() => prisma.user.delete({ where: { id: tester.id } }));
+    await sys(() => removeSeedUsers(prisma, null, log));
+  });
 });

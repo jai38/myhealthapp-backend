@@ -15,7 +15,7 @@ npm run typecheck
 npm test                 # needs Postgres (docker compose up -d postgres); runs as the non-bypass role rls_test. The MinIO suite skips without MinIO
 docker compose up -d     # local Postgres on 5433, MinIO on 9000/9001
 npm run dev              # port 4000
-npm run seed:dev -- --target dev --reset   # synthetic dev data; refuses prod
+npm run seed:dev -- --target dev --reset   # synthetic dev data; refuses prod; keeps testers' accounts
 ```
 
 ## Deploys and infrastructure

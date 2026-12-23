@@ -211,12 +211,20 @@ describe('dev test personas (database)', () => {
   const prisma = getPrismaClient();
   const log = () => {};
 
-  it('writes every persona, and a second --reset run is idempotent and clears free sign-ups on 00100 and up', { timeout: 120_000 }, async () => {
+  it('writes every persona, and a second --reset run is idempotent and keeps sign-ups on 00100 and up', { timeout: 120_000 }, async () => {
     const write = () => sys(() => writeWorld(prisma, generateWorld({ seed: 7, bulkUsers: 0, maxRxPerUser: 5, now, doseHistoryDays: 30 }), { passwordHash: 'x', storage: null, images: null, reset: true, log }));
     await write();
     const signUp = await sys(() => prisma.user.create({ data: { phoneE164: '+919999900100', authProvider: 'PHONE', patientProfile: { create: { fullName: 'Tester Signup' } } } as never }));
+    // A tester's sign-up on a free number, with something they added, and an add-random account.
+    const signUpProfile = await sys(() => prisma.patientProfile.findUniqueOrThrow({ where: { userId: signUp.id } }));
+    await sys(() => prisma.allergy.create({ data: { patientProfileId: signUpProfile.id, allergenAsTyped: 'Testmed X', category: 'MEDICINE', kind: 'ALLERGY', certainty: 'CONFIRMED', source: 'ADDED_BY_YOU' } as never }));
+    const random = await sys(() => prisma.user.create({ data: { email: 'rand-00151@seed.ayoreni.test', phoneE164: '+919999900151', authProvider: 'PHONE' } as never }));
+    const squatter = await sys(() => prisma.user.findUniqueOrThrow({ where: { phoneE164: TEST_PERSONA_PHONES.neha } }));
     await write();
-    expect(await sys(() => prisma.user.findUnique({ where: { id: signUp.id } }))).toBeNull();
+    expect(await sys(() => prisma.user.findUnique({ where: { id: signUp.id } }))).not.toBeNull();
+    expect(await sys(() => prisma.allergy.count({ where: { patientProfileId: signUpProfile.id } }))).toBe(1);
+    expect(await sys(() => prisma.user.findUnique({ where: { id: random.id } }))).not.toBeNull();
+    expect(await sys(() => prisma.user.count({ where: { phoneE164: squatter.phoneE164 } }))).toBe(1);
     for (const [phone, name] of [
       [TEST_PERSONA_PHONES.neha, 'Neha Test'], [TEST_PERSONA_PHONES.ramesh, 'Ramesh Test'], [TEST_PERSONA_PHONES.farida, 'Farida Test'],
       [TEST_PERSONA_PHONES.vikram, 'Vikram Test'], [TEST_PERSONA_PHONES.sunita, 'Sunita Test'], [TEST_PERSONA_PHONES.imran, 'Imran Test'],
@@ -230,5 +238,6 @@ describe('dev test personas (database)', () => {
     expect(await sys(() => prisma.healthRecord.count({ where: { splitFromRecordId: { not: null } } }))).toBe(2);
     expect(await sys(() => prisma.user.count({ where: { phoneE164: TEST_PERSONA_PHONES.meera } }))).toBe(0);
     await sys(() => removeSeedUsers(prisma, null, log));
+    expect(await sys(() => prisma.user.count())).toBe(2); // the tester's sign-up and the random account
   });
 });
