@@ -458,7 +458,7 @@ export async function collectExport(prisma: PrismaClient, input: { userId: strin
       processing: {
         processors: [
           { name: 'Amazon Web Services', role: 'hosting and storage', receives: 'everything you store in Ayoreni, kept encrypted', since: iso(account.user?.createdAt) ?? iso(profile?.createdAt) },
-          ...(aiReadings.length ? [{ name: aiReadings[0]!.provider, role: 'reading your documents (only after you switched it on)', receives: 'the pages of a document you asked Ayoreni to read', readings: aiReadings.length, firstAt: aiReadings[aiReadings.length - 1]!.readAt, lastAt: aiReadings[0]!.readAt }] : []),
+          ...(aiReadings.length ? [{ name: aiReadings[0]!.provider, role: 'reading your documents (only while AI reading is on)', receives: 'the pages of a document you asked Ayoreni to read', readings: aiReadings.length, firstAt: aiReadings[aiReadings.length - 1]!.readAt, lastAt: aiReadings[0]!.readAt }] : []),
           { name: 'Meta (WhatsApp)', role: 'sending sign-in and confirmation codes to your number', receives: 'your phone number and the code. Dates of codes are not kept beyond one day' },
           { name: 'Expo', role: 'delivering reminders and alerts to your phone', receives: 'a phone token and generic text with no health details', note: 'Only if you allowed notifications' },
           { name: 'People who manage this profile', role: 'see this profile as their access level allows', receives: 'see access.json' },

@@ -885,7 +885,7 @@ export function createPhoneAccountRouter(
     }
   });
 
-  router.put('/account/ai-reading', authMiddleware, phoneOnly, async (req: Request, res: Response, next: NextFunction) => {
+  router.put('/account/ai-reading', authMiddleware, async (req: Request, res: Response, next: NextFunction) => {
     try {
       const parsed = AiReadingSchema.safeParse(req.body);
       if (!parsed.success) return validationError(res, parsed.error);

@@ -1,4 +1,4 @@
-import { findNotice } from '../legal/notices.js';
+import { receiptNotice } from '../legal/notices.js';
 import crypto from 'node:crypto';
 import type { PrismaClient } from '@prisma/client';
 import { PHONE_AUTH_LIMITS } from './limits.js';
@@ -514,7 +514,7 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
 
   async addConsent(userId: string, kind: ConsentKind, version: string, now: Date, action: ConsentAction = 'GRANTED'): Promise<void> {
     // EG-04: the receipt binds to the registered text (hash and language) of the version accepted.
-    const notice = findNotice(kind, version);
+    const notice = receiptNotice(kind, version);
     await this.prisma.consentRecord.create({ data: { userId, kind, version, action, acceptedAt: now, textSha256: notice?.textSha256 ?? null, language: notice?.language ?? null } });
   }
 

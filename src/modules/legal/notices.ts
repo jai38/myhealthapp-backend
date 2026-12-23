@@ -22,6 +22,8 @@ export interface NoticeVersion {
   effectiveFrom: string;
   /** Whether this is the version the app should show now (one per kind and language). */
   current: boolean;
+  /** This health-data text also covers reading documents with AI: agreeing to it switches AI reading on. Not served. */
+  coversAiReading?: true;
 }
 
 const registryLabel = (kind: NoticeKind, version: string, language: string): string => `ayoreni-notice:${kind}:${version}:${language}`;
@@ -33,9 +35,19 @@ function entry(kind: NoticeKind, version: string, effectiveFrom: string, current
 
 export const AI_READING_CONSENT_VERSION = 'ai-reading-1';
 
+/** The health-data notice that includes AI reading: one consent at sign-up, no separate AI box. */
+export const HEALTH_DATA_CONSENT_VERSION = '2026-12-health-data-v2';
+
 export const NOTICE_VERSIONS: readonly NoticeVersion[] = [
   entry('TERMS', '2026-11-terms-privacy-v1', '2026-11-01'),
-  entry('HEALTH_DATA', '2026-11-health-data-v1', '2026-11-01'),
+  // Kept so older receipts resolve and older app builds still work. It did not cover AI reading.
+  entry('HEALTH_DATA', '2026-11-health-data-v1', '2026-11-01', false),
+  // v2 covers processing health information, including AI reading of the documents a person adds: the pages are sent
+  // to Google's Gemini (outside India today; Vertex AI in Mumbai is planned), and what it finds is a draft until the
+  // person confirms it. It can be withdrawn on its own in Settings.
+  // TO CONFIRM before the final text: the provider's current terms on retention and model training. Make no claim
+  // about either until then.
+  { ...entry('HEALTH_DATA', HEALTH_DATA_CONSENT_VERSION, '2026-12-23'), coversAiReading: true },
   entry('AI_READING', AI_READING_CONSENT_VERSION, '2026-11-01'),
   // T2-04: the notice a person sees when they allow a family member or guardian to manage their profile (family consent receipts).
   entry('FAMILY_ACCESS', '2026-12-family-v1', '2026-12-01'),
@@ -45,11 +57,23 @@ export function findNotice(kind: NoticeKind, version: string): NoticeVersion | n
   return NOTICE_VERSIONS.find((n) => n.kind === kind && n.version === version) ?? null;
 }
 
+export function coversAiReading(healthDataVersion: string): boolean {
+  return findNotice('HEALTH_DATA', healthDataVersion)?.coversAiReading === true;
+}
+
+/**
+ * The notice a consent row is a receipt for. An AI_READING row written together with a health-data grant carries that
+ * notice's version, so it binds to the same text the person agreed to.
+ */
+export function receiptNotice(kind: NoticeKind, version: string): NoticeVersion | null {
+  return findNotice(kind, version) ?? (kind === 'AI_READING' && coversAiReading(version) ? findNotice('HEALTH_DATA', version) : null);
+}
+
 export function isKnownNotice(kind: NoticeKind, version: string): boolean {
   return findNotice(kind, version) !== null;
 }
 
 /** The public list served by `GET /legal/notices`. */
 export function publicNotices(): Array<Pick<NoticeVersion, 'kind' | 'version' | 'language' | 'textSha256' | 'effectiveFrom' | 'current'>> {
-  return NOTICE_VERSIONS.map((n) => ({ ...n }));
+  return NOTICE_VERSIONS.map(({ coversAiReading: _internal, ...n }) => n);
 }

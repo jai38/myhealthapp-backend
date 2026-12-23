@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { aiReadingState } from '../legal/ai-reading.js';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import { runTransaction } from '../persistence/database.js';
 import { runAsPatient, runAsSystem } from '../persistence/patient-context.js';
@@ -82,8 +83,9 @@ export class ReadingService {
    * read: an empty details card for the person to fill (CLR-08). Returns the id and whether a job must start.
    */
   /**
-   * Whether the person has AI reading on (Phase 10 D7). The latest AI_READING consent row decides, and only a GRANTED one
-   * switches it on: with no row, or a withdrawn one, nothing is sent to the AI provider (EG-01: opt-in, DPDP s.6, SPDI r.5).
+   * Whether the person has AI reading on (Phase 10 D7; aiReadingState). The latest AI_READING consent row decides; with no
+   * row, only a granted health-data notice that covers AI reading switches it on. Otherwise nothing is sent to the AI
+   * provider (DPDP s.6, SPDI r.5).
    */
   async aiReadingOn(tx: Pick<Tx, 'consentRecord' | 'patientProfile'>, userId: string, patientProfileId?: string): Promise<boolean> {
     // Phase 12: the switch that counts belongs to the profile's person. A dependent has no login, so its guardian's switch
@@ -94,8 +96,10 @@ export class ReadingService {
       if (profile?.kind === 'DEPENDENT' && !profile.userId) return profile.aiReadingEnabled && !guardianAccessEnded(profile.dateOfBirth, new Date());
       if (profile?.userId) userId = profile.userId;
     }
-    const latest = await tx.consentRecord.findFirst({ where: { userId, kind: 'AI_READING' }, orderBy: [{ acceptedAt: 'desc' }, { action: 'desc' }], select: { action: true } });
-    return latest?.action === 'GRANTED';
+    const latest = (kind: 'AI_READING' | 'HEALTH_DATA') =>
+      tx.consentRecord.findFirst({ where: { userId, kind }, orderBy: [{ acceptedAt: 'desc' }, { action: 'desc' }], select: { action: true, version: true, acceptedAt: true } });
+    const ai = await latest('AI_READING');
+    return aiReadingState(ai, ai ? null : await latest('HEALTH_DATA')).enabled;
   }
 
   async createReading(tx: Tx, input: NewReading): Promise<{ id: string; needsJob: boolean }> {

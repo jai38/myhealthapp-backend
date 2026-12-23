@@ -38,7 +38,8 @@ import { checkIfMatch, type IfMatch } from '../../middleware/if-match.js';
 const DISABLED_SMS = new DisabledSmsSender();
 /** Phase 10 D7: the version stored with an AI reading switch. The switch has no text of its own yet; the lawyer decides (O2). */
 export { AI_READING_CONSENT_VERSION } from '../legal/notices.js';
-import { AI_READING_CONSENT_VERSION } from '../legal/notices.js';
+import { AI_READING_CONSENT_VERSION, coversAiReading } from '../legal/notices.js';
+import { aiReadingState } from '../legal/ai-reading.js';
 const DEFAULT_SMS_DAILY_CAP = 500;
 
 export type DevicePlatform = 'ios' | 'android' | 'web' | 'other';
@@ -1691,8 +1692,8 @@ export class PhoneAuthService {
       // Left out until recorded, and while the latest answer is a withdrawal (the person must agree again).
       ...(health && health.action === 'GRANTED' ? { healthDataConsent: { version: health.version, recordedAt: health.acceptedAt.toISOString() } } : {}),
       ...(terms && terms.action === 'GRANTED' ? { termsConsent: { version: terms.version, recordedAt: terms.acceptedAt.toISOString() } } : {}),
-      // EG-01: no AI_READING row means OFF. Only a GRANTED latest row is on.
-      aiReading: { enabled: ai?.action === 'GRANTED', ...(ai ? { changedAt: ai.acceptedAt.toISOString() } : {}) },
+      // The same rule the reading gate uses, so the Settings switch shows what will happen.
+      aiReading: aiReadingState(ai, health),
       supportReference,
     };
   }
@@ -1768,6 +1769,7 @@ export class PhoneAuthService {
     const now = this.now();
     await this.opts.store.addConsent(userId, 'TERMS', input.termsVersion, now);
     await this.opts.store.addConsent(userId, 'HEALTH_DATA', input.healthDataConsentVersion, now);
+    await this.grantAiReadingWith(userId, input.healthDataConsentVersion, now);
     await this.opts.store.audit(userId, 'CONSENT_GRANTED', 'CONSENT');
   }
 
@@ -1779,7 +1781,10 @@ export class PhoneAuthService {
 
   async grantHealthDataConsent(userId: string, version: string): Promise<{ version: string; recordedAt: string }> {
     const now = this.now();
+    const before = await this.opts.store.latestConsent(userId, 'HEALTH_DATA');
     await this.opts.store.addConsent(userId, 'HEALTH_DATA', version, now, 'GRANTED');
+    // A repeat of an agreement that already stands must not undo a later withdrawal of AI reading.
+    if (before?.action !== 'GRANTED' || before.version !== version) await this.grantAiReadingWith(userId, version, now);
     await this.lifecycle.clearWithdrawalClock(userId);
     await this.opts.store.audit(userId, 'CONSENT_GRANTED', 'CONSENT');
     return { version, recordedAt: now.toISOString() };
@@ -1789,6 +1794,16 @@ export class PhoneAuthService {
   async withdrawHealthDataConsent(userId: string): Promise<{ ok: true; purgeAfter: Date } | { ok: false }> {
     const done = await this.lifecycle.deactivate(userId, { withdrawHealthConsent: true });
     return done.ok && done.purgeAfter ? { ok: true, purgeAfter: done.purgeAfter } : { ok: false };
+  }
+
+  /**
+   * A new agreement to a health-data notice that covers AI reading also records AI_READING granted, with the same
+   * version and time. It stays a row of its own, so it can be withdrawn on its own.
+   */
+  private async grantAiReadingWith(userId: string, healthDataVersion: string, now: Date): Promise<void> {
+    if (!coversAiReading(healthDataVersion)) return;
+    await this.opts.store.addConsent(userId, 'AI_READING', healthDataVersion, now);
+    await this.opts.store.audit(userId, 'AI_READING_ON', 'CONSENT');
   }
 
   /** PUT /auth/account/ai-reading (D7). Add-only; asking for the state it already has changes nothing, unless no answer was recorded yet. */
@@ -1891,7 +1906,7 @@ export class PhoneAuthService {
       genderSelfDescription?: string;
       email?: string;
       healthDataConsentVersion: string;
-      /** EG-01: the optional AI switch at S03. true records an AI_READING grant; false or left out records nothing (reading stays off). */
+      /** Older app builds (health-data v1) send this: true records an AI_READING grant. A v2 agreement grants it anyway. */
       aiReading?: boolean;
     },
   ): Promise<{ ok: true } | { ok: false; error: 'UNDER_18' | 'INVALID_DATE_OF_BIRTH' }> {
@@ -1911,6 +1926,7 @@ export class PhoneAuthService {
     const consent = await this.opts.store.latestConsent(userId, 'HEALTH_DATA');
     if (!consent || consent.action === 'WITHDRAWN' || consent.version !== input.healthDataConsentVersion) {
       await this.opts.store.addConsent(userId, 'HEALTH_DATA', input.healthDataConsentVersion, now);
+      await this.grantAiReadingWith(userId, input.healthDataConsentVersion, now);
       await this.lifecycle.clearWithdrawalClock(userId);
     }
     if (input.aiReading === true) await this.setAiReading(userId, true);
