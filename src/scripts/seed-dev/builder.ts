@@ -249,7 +249,8 @@ export class WorldBuilder {
   }
 
   /**
-   * TERMS and HEALTH_DATA granted at the current registry versions, as a real receipt. AI reading gets no row (off).
+   * TERMS and HEALTH_DATA granted at the current registry versions, as a real receipt. The current health-data notice covers AI
+   * reading, so these accounts have it on (aiReadingState), with no AI_READING row of their own.
    * Without the health-data row the app asks for consent again on every sign-in (T5-02).
    */
   grantConsents(userId: string, acceptedAt: Date): void {

@@ -830,17 +830,21 @@ describe('Phase 10 T1: personal details, the account summary and consents (D7)',
       expect((await as(c, t).get('/auth/account')).body.data.healthDataConsent.version).toBe(CONSENT);
     });
 
-    it('the consent routes need a phone session and take no patient id', async () => {
+    it('the health-data consent routes need a phone session; none takes a patient id', async () => {
       const p = await createPatient();
       for (const [method, url, body] of [
         ['post', '/auth/account/consents/health-data', { version: 'v' }],
         ['post', '/auth/account/consents/health-data/withdraw', {}],
-        ['put', '/auth/account/ai-reading', { enabled: false }],
       ] as const) {
         const res = await request(c.app)[method](`${API}${url}`).set('Authorization', p.token).send(body);
         expect(res.status, url).toBe(404);
         expect((await request(c.app)[method](`${API}${url}`).send(body)).status, url).toBe(401);
       }
+      // AI reading is different: an email account agrees to the same notice at sign-up, so it can withdraw it too.
+      const off = await request(c.app).put(`${API}/auth/account/ai-reading`).set('Authorization', p.token).send({ enabled: false });
+      expect(off.status).toBe(200);
+      expect(off.body.data.aiReading.enabled).toBe(false);
+      expect((await request(c.app).put(`${API}/auth/account/ai-reading`).send({ enabled: false })).status).toBe(401);
       const a = await account(c, P(67));
       expect((await as(c, a.token).post('/auth/account/consents/health-data/withdraw', { patientProfileId: a.pid })).status).toBe(400);
       expect((await db.user(a.userId)).accountState).toBe('ACTIVE');
