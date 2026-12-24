@@ -1,6 +1,6 @@
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { runTransaction } from '../persistence/database.js';
-import { noPhoneRings } from '../persistence/reminder-phone.js';
+import { canRing, noPhoneRings } from '../persistence/reminder-phone.js';
 import { createItem } from '../notifications/events.js';
 
 /**
@@ -251,7 +251,7 @@ export class AccountLifecycle {
         // This phone is where reminders ring, unless another signed-in one already does. Each medicine's own switch
         // stays off (above) until the person checks the times.
         const device = await tx.device.create({
-          data: { userId, installIdHmac: input.device.installIdHmac, name: input.device.name, platform: input.device.platform, model: input.device.model, createdAt: now, lastSeenAt: now, remindersEnabled: await noPhoneRings(tx, userId) },
+          data: { userId, installIdHmac: input.device.installIdHmac, name: input.device.name, platform: input.device.platform, model: input.device.model, createdAt: now, lastSeenAt: now, remindersEnabled: canRing(input.device.platform) && (await noPhoneRings(tx, userId)) },
         });
         await tx.refreshToken.create({ data: { userId, deviceId: device.id, ...input.refresh } });
         await this.audit(tx, userId, kind === 'RESTORE' ? 'ACCOUNT_RESTORED' : 'ACCOUNT_REACTIVATED');
