@@ -147,7 +147,8 @@ describe('Error bodies never leak internals (T10)', () => {
   let token: string;
   beforeAll(async () => {
     token = (await createPatient()).token;
-    app = createApp();
+    // The sweep sends hundreds of writes as one account, so the write limit (T14-02) is out of its way.
+    app = createApp({ writeLimits: { writes: 100_000, doseWrites: 100_000 } });
   });
 
   it('the list of parameter routes is complete', () => {

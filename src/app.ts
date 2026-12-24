@@ -3,6 +3,7 @@ import { parseTestNumberRange } from './config/test-number-range.js';
 import cors from 'cors';
 import helmet from 'helmet';
 import { env } from './config/env.js';
+import { createWriteLimiter, type WriteLimits } from './middleware/write-limit.js';
 import { createAuthMiddleware, createRequireCompletedAccount, type AccountStateLookup } from './middleware/auth.js';
 import { isUuid } from './middleware/ids.js';
 import { PrismaPatientAccessRepository, type PatientAccessRepository } from './modules/access/patient-access.js';
@@ -138,6 +139,8 @@ export interface AppOptions {
   docRepo?: DocumentRepository;
   prescriptionRepo?: PrescriptionRepository;
   uploadIntentRepo?: UploadIntentRepository;
+  /** T14-02: per-account writes a minute. Defaults to the env settings. */
+  writeLimits?: WriteLimits;
   timelineRepo?: TimelineRepository;
   patientProfileRepo?: PatientProfileRepository;
   /** Phone sign-in (Phase 5). Tests pass a sender or a whole service; the store is always Postgres. */
@@ -327,7 +330,12 @@ export const createApp = (options?: AppOptions): Express => {
     const row = await runAsSystem(async () => await getPrismaClient().user.findUnique({ where: { id: userId }, select: { accountState: true } }));
     return row?.accountState ?? null;
   };
-  const authMiddleware = createAuthMiddleware(authAdapter, (token) => phoneAuth.verifyAccessToken(token), accountStateLookup);
+  const signIn = createAuthMiddleware(authAdapter, (token) => phoneAuth.verifyAccessToken(token), accountStateLookup);
+  // T14-02: every signed-in route counts its writes per account, after the token is verified.
+  const writeLimit = createWriteLimiter(options?.writeLimits ?? { writes: env.WRITE_LIMIT_PER_MINUTE, doseWrites: env.DOSE_WRITE_LIMIT_PER_MINUTE });
+  const authMiddleware: typeof signIn = async (req, res, next) => {
+    await signIn(req, res, (err?: unknown) => (err ? next(err) : writeLimit(req, res, next)));
+  };
 
   // The single access guard every patient-data route goes through (Phase 6 task 2).
   const patientAccessRepo =

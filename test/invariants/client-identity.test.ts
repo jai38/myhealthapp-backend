@@ -56,13 +56,10 @@ describe('Invariant: a client-supplied patientProfileId is ignored', () => {
     }
   });
 
-  it('upload-intent: the storage key is built from the token, not the body', async () => {
-    const res = await asB('post', `${API}/documents/upload-intent`).send({
-      filename: 'x.pdf',
-      mimeType: 'application/pdf',
-      fileSizeBytes: 1000,
-      patientProfileId: w.A.patientProfileId,
-    });
+  it('upload-intent: a body naming User A is refused (400); the storage key is built from the token', async () => {
+    const body = { filename: 'x.pdf', mimeType: 'application/pdf', fileSizeBytes: 1000 };
+    expect((await asB('post', `${API}/documents/upload-intent`).send({ ...body, patientProfileId: w.A.patientProfileId })).status).toBe(400);
+    const res = await asB('post', `${API}/documents/upload-intent`).send(body);
     expect(res.status).toBe(200);
     expect(res.body.data.storageKey.startsWith(`documents/${w.B.patientProfileId}/`)).toBe(true);
     expect(res.body.data.storageKey).not.toContain(w.A.patientProfileId);

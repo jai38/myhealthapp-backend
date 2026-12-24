@@ -96,6 +96,10 @@ export const envSchema = z.object({
   // Which copy of the backend this is. dev and prod share one AWS account; validateProductionConfig
   // refuses a dev deployment wired to prod data or the reverse. Unset means prod in production, local elsewhere.
   DEPLOYMENT_ENV: z.enum(['local', 'dev', 'prod']).optional(),
+  // T14-02: writes (POST, PUT, PATCH, DELETE) one signed-in account may send in a minute, counted on each API task.
+  // Dose recording has its own, larger count, as a phone sends everything it queued offline in one go.
+  WRITE_LIMIT_PER_MINUTE: z.coerce.number().int().min(30).max(100_000).default(120),
+  DOSE_WRITE_LIMIT_PER_MINUTE: z.coerce.number().int().min(60).max(100_000).default(600),
   // EG-09: days audit rows are kept after the account they are about is purged. At least 30, so a typo can't erase them at once.
   AUDIT_RETENTION_DAYS: z.coerce.number().int().min(30).max(3650).default(365),
 

@@ -20,7 +20,7 @@ import {
   MAX_FILE_SIZE_BYTES,
 } from './file-parser-validator.js';
 import { ServiceBusyError } from '../../middleware/busy.js';
-import { UploadIntentRepository, PrismaUploadIntentRepository } from '../documents/upload-intent-repository.js';
+import { UploadIntentRepository, PrismaUploadIntentRepository, UploadAlreadyClaimedError } from '../documents/upload-intent-repository.js';
 
 export interface StorageObjectMetadata {
   storageKey: string;
@@ -175,6 +175,7 @@ export class S3StorageProvider implements StorageProvider {
     const lockResult = await this.uploadIntentRepo.acquireVerificationLock(storageKey, patientProfileId);
     if (!lockResult.success) {
       const reason = lockResult.reason || 'Upload intent is invalid or could not be verified';
+      if (lockResult.claimed) throw new UploadAlreadyClaimedError(reason, lockResult.claimed);
       throw new Error(reason);
     }
 
@@ -479,6 +480,7 @@ export class MemoryStorageProvider implements StorageProvider {
     const lockResult = await this.uploadIntentRepo.acquireVerificationLock(storageKey, patientProfileId);
     if (!lockResult.success) {
       const reason = lockResult.reason || 'Upload intent is invalid or could not be verified';
+      if (lockResult.claimed) throw new UploadAlreadyClaimedError(reason, lockResult.claimed);
       throw new Error(reason);
     }
 
