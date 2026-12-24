@@ -9,6 +9,7 @@ import {
   validIsoDate,
   type DocumentType,
 } from '../ai-extraction/document-types.js';
+import { parseChange } from '../reconcile/rules.js';
 
 /**
  * Rules of the review (S-RX-03, D8, D10), as pure functions so they are easy to test and cannot touch the
@@ -67,6 +68,13 @@ export interface Progress {
   needAttention: number;
 }
 
+/** A note or advice line that says to stop or hold a medicine counts like a medicine line: it has to be checked. */
+function isStopNote(item: ItemLike): boolean {
+  if (item.kind !== 'note' && item.kind !== 'advice') return false;
+  const text = item.fields.find((f) => f.key === 'text');
+  return Boolean(text && parseChange(effectiveValue(text)));
+}
+
 /**
  * S-RX-03 §12 (RX-VER-01). Units are the blocking items that are not removed, plus each required section
  * that has no item. A unit is resolved when its item is checked, or its empty section was confirmed "none".
@@ -85,7 +93,7 @@ export function computeVerification(
   for (const item of items) {
     if (item.state === 'removed') continue;
     const kd = kindDef(type, item.group, item.kind);
-    if (!kd?.blocking) continue;
+    if (!kd?.blocking && !isStopNote(item)) continue;
     total += 1;
     if (isChecked(item.state)) {
       checked += 1;

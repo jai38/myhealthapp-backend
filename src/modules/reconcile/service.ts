@@ -20,6 +20,7 @@ import {
   looksLikeInjection,
   looksLikeTaper,
   matchKey,
+  medicineStopLine,
   needsCurrentUse,
   OPEN_DECISIONS,
   parseChange,
@@ -356,7 +357,12 @@ export class ReconcileService {
 
   private build(type: DocumentType, record: { id: string; documentDate: Date | null; savedAt: Date }, readingItems: readonly ItemRow[], ctx: MatchContext | null, readingStatus: string, providerLabel: string | null, resolved: ReadonlySet<string>): Built {
     const items = readingItems.filter((i) => i.state !== 'removed');
-    const medicineItems = items.filter((i) => i.groupKey === MEDICINE_GROUP && i.kind === 'medicine');
+    // R2-N1: a "Stop ..." line left in the medicines list (an older reading, or one typed there) is an instruction.
+    const listed = items
+      .filter((i) => i.groupKey === MEDICINE_GROUP && i.kind === 'medicine')
+      .map((item) => ({ item, stop: medicineStopLine(fieldOut(item, 'medicineName').value, fieldOut(item, 'instructions').value, item.asWritten) }));
+    const medicineItems = listed.filter((l) => !l.stop || l.stop.mixed).map((l) => l.item);
+    const mixed = new Set(listed.filter((l) => l.stop?.mixed).map((l) => l.item.id));
     const documentDate = record.documentDate ? dateToIso(record.documentDate) : null;
     const keyCount = new Map<string, number>();
     for (const i of medicineItems) {
@@ -365,15 +371,23 @@ export class ReconcileService {
       if (k) keyCount.set(k, (keyCount.get(k) ?? 0) + 1);
     }
 
-    // Stop and hold instructions (v1.1): explicit wording only, and only once the person confirmed the item.
-    const changeItems = items.filter((i) => isChecked(i.state) && (i.groupKey === 'medicine_changes' || (CHANGE_SCAN_KINDS.has(i.kind) && i.groupKey !== MEDICINE_GROUP)));
-    const instructions = changeItems.flatMap((item) => {
-      const text = fieldOut(item, 'text').value ?? item.asWritten ?? '';
-      const parsed = parseChange(text);
-      return parsed ? [{ item, text, parsed }] : [];
-    });
-    // Instructions the person has not resolved. Resolved: they kept the medicine as it is, after checking with their doctor.
-    const open = instructions.filter((c) => !resolved.has(c.item.id));
+    // Stop and hold instructions (v1.1): explicit wording only.
+    const changeItems = items.filter((i) => i.groupKey === 'medicine_changes' || (CHANGE_SCAN_KINDS.has(i.kind) && i.groupKey !== MEDICINE_GROUP));
+    const found = [
+      ...changeItems.flatMap((item) => {
+        const text = fieldOut(item, 'text').value ?? item.asWritten ?? '';
+        const parsed = parseChange(text);
+        return parsed ? [{ item, text, parsed }] : [];
+      }),
+      ...listed.flatMap(({ item, stop }) =>
+        stop && !stop.mixed ? [{ item, text: item.asWritten ?? `${stop.action === 'hold' ? 'Hold' : 'Stop'} ${stop.medicine}`, parsed: { action: stop.action, medicine: stop.medicine } }] : [],
+      ),
+    ];
+    // A change card only once the person confirmed the item (rule 10).
+    const instructions = found.filter((c) => isChecked(c.item.state));
+    // Instructions the person has not resolved. Resolved: they kept the medicine as it is, after checking with their
+    // doctor. One not confirmed yet still stops tracking the same medicine: that only holds back, it changes nothing.
+    const open = found.filter((c) => !resolved.has(c.item.id));
 
     const medicines: BuiltMedicine[] = medicineItems.map((item) => {
       const fields: Record<string, FieldOut> = {};
@@ -443,7 +457,7 @@ export class ReconcileService {
       }
       if (looksLikeTaper(frequency, fields.duration!.value, fields.instructions!.value, fields.amount!.value)) labels.push({ code: 'changing_dose', kind: 'status' });
       const disagrees = open.filter((c) => sameMedicine(c.parsed.medicine, name));
-      if (disagrees.length > 0) labels.push({ code: 'instructions_disagree', kind: 'safety', lineIds: disagrees.map((c) => c.item.id) });
+      if (disagrees.length > 0 || mixed.has(item.id)) labels.push({ code: 'instructions_disagree', kind: 'safety', lineIds: disagrees.length > 0 ? disagrees.map((c) => c.item.id) : [item.id] });
       if (asNeeded) labels.push({ code: 'as_needed', kind: 'status' });
       if (injection) labels.push({ code: 'prescribed_not_given_yet', kind: 'status' });
       if (key && (keyCount.get(key) ?? 0) > 1) labels.push({ code: 'several_instructions', kind: 'status', lineIds: medicineItems.filter((o) => { const n = fieldOf(o, 'medicineName'); return n && effectiveValue(n) && matchKey(effectiveValue(n)!) === key; }).map((o) => o.id) });
@@ -451,7 +465,7 @@ export class ReconcileService {
       const sorted = sortLabels(labels);
       const codes = sorted.map((l) => l.code);
       const currentUseNeeded = ready && ctx ? needsCurrentUse({ labels: codes, primary: primaryKind }) : false;
-      const basis = this.basisOf(matches, { allergies: allergyMatches.map((a) => a.id).sort(), unavailable: !ctx, newer: Boolean(codes.includes('older_prescription')), ...(disagrees.length > 0 ? { disagrees: true } : {}) });
+      const basis = this.basisOf(matches, { allergies: allergyMatches.map((a) => a.id).sort(), unavailable: !ctx, newer: Boolean(codes.includes('older_prescription')), ...(disagrees.length > 0 || mixed.has(item.id) ? { disagrees: true } : {}) });
       const allowed = ready
         ? allowedDecisions({ kind: 'medicine', labels: codes, hasLiveMatch: matches.some((c) => c.status === 'ACTIVE' || c.status === 'PAUSED'), primary: primaryKind, matchingOk: Boolean(ctx), hasTracked: ctx?.courses.some((c) => c.status === 'ACTIVE' || c.status === 'PAUSED') })
         : (['record_only', 'decide_later'] as Decision[]);

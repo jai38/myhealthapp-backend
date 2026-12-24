@@ -155,19 +155,23 @@ export interface ChangeInstruction {
 
 /** Bullets, dashes, tick boxes and list numbers or letters printed before a line ("- ", "• ", "1. ", "(a) "). */
 const LIST_MARKER = /^(?:\s*(?:[-–—−•●▪■◦‣⁃·*>→➤✓✔☐□]+|\(?(?:\d{1,2}|[a-z]|[ivx]{1,4})\)|(?:\d{1,2}|[a-z]|[ivx]{1,4})[.)](?=\s)))+\s*/i;
-const CHANGE = /^\s*(?:please\s+)?(stop|discontinue|withhold|hold|do not (?:take|continue|give))\s+(?:taking\s+)?(.+?)\s*$/i;
+const CHANGE = /^\s*(?:please\s+)?(stop|discontinue|withhold|hold|do not (?:take|continue|give))(?:\s*:\s*|\s+[-–—]\s*|\s+)(?:taking\s+)?(.+?)\s*$/i;
+/** "Testmed C - Stop", "Testmed C: hold": the verb printed after the medicine, set apart by a dash or colon. */
+const TRAILING_CHANGE = /^\s*(.+?)(?:\s*:|\s+[-–—])\s*(stop|discontinue|withhold|hold)\s*[.!]?\s*$/i;
 const CUT = /\s+(?:until|till|if|when|for|and|but|after|before|while|during)\b|[,;.(]|\s[-–—]\s/i;
 
 /** "Stop Aspirin" or "Hold Metformin until review": explicit instructions only. The wording stays as written. */
 export function parseChange(text: string | null | undefined): ChangeInstruction | null {
   if (!text) return null;
-  const m = text.replace(LIST_MARKER, '').match(CHANGE);
-  if (!m) return null;
-  const rest = m[2]!;
+  const line = text.replace(LIST_MARKER, '');
+  const leading = line.match(CHANGE);
+  const trailing = leading ? null : line.match(TRAILING_CHANGE);
+  if (!leading && !trailing) return null;
+  const rest = leading ? leading[2]! : trailing![1]!;
   const cut = rest.search(CUT);
   const medicine = (cut > 0 ? rest.slice(0, cut) : rest).replace(/^(tab|tablet|cap|capsule|inj|syrup)\.?\s+/i, '').trim();
   if (!medicine || foldName(medicine).length < 3) return null;
-  const verb = m[1]!.toLowerCase();
+  const verb = (leading ? leading[1]! : trailing![2]!).toLowerCase();
   return { action: verb === 'hold' || verb === 'withhold' ? 'hold' : 'stop', medicine };
 }
 
@@ -179,6 +183,32 @@ export function sameMedicine(changeMedicine: string, lineName: string): boolean 
   const bare = (t: string) => matchKey(t.replace(/\b\d+(?:\.\d+)?\s*(?:mg|mcg|µg|g|ml|iu|units?|%)(?![a-z])/gi, ' ').replace(/\b(?:tab|tablets?|cap|capsules?|syrup|inj)\b\.?/gi, ' '));
   const key = matchKey(lineName);
   return key !== '' && (matchKey(changeMedicine) === key || bare(changeMedicine) === bare(lineName));
+}
+
+/** An instructions field that is only the verb ("Stop", "Hold this"). "Stop if rash" or "Stop after 5 days" are not. */
+const BARE_VERB = /^\s*(stop|stopped|discontinue|discontinued|withhold|hold)(?:\s+(?:this|it|now|immediately))?\s*[.!]*\s*$/i;
+/** The same printed line also says to take something: it is not only a stop line. */
+const ALSO_TAKE = /\b(start|restart|resume|continue|change to|switch to|replace with|increase|reduce|then take)\b/i;
+
+export interface StopLine extends ChangeInstruction {
+  /** The line also says to start or continue something, so it stays a medicine line and is marked as disagreeing. */
+  mixed: boolean;
+}
+
+/**
+ * Whether a line of a medicines list is really a stop or hold instruction (R2-N1): from the name as read, the printed
+ * line, or an instructions field that is only the verb. The verb has to be about this medicine.
+ */
+export function medicineStopLine(name: string | null, instructions: string | null, line: string | null): StopLine | null {
+  const own = parseChange(name);
+  if (own) return { ...own, mixed: ALSO_TAKE.test(line ?? '') };
+  if (!name) return null;
+  const printed = [parseChange(line), parseChange(instructions)].find((c) => c && sameMedicine(c.medicine, name));
+  if (printed) return { action: printed.action, medicine: name, mixed: ALSO_TAKE.test(`${line ?? ''} ${instructions ?? ''}`) };
+  const bare = instructions?.match(BARE_VERB);
+  if (!bare) return null;
+  const verb = bare[1]!.toLowerCase();
+  return { action: verb === 'hold' || verb === 'withhold' ? 'hold' : 'stop', medicine: name, mixed: ALSO_TAKE.test(line ?? '') };
 }
 
 // ------------------------------------------------------------------------------------------------ comparison

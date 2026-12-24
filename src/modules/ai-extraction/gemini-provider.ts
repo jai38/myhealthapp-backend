@@ -25,6 +25,18 @@ function describeType(type: DocumentType): string {
     .join('\n');
 }
 
+/** What differs by type. The reading is checked again in code, so these only help the model get it right. */
+const TYPE_RULES: Partial<Record<DocumentType, string>> = {
+  prescription: stopLineRule('diagnoses_notes', 'note'),
+  consultation: stopLineRule('notes', 'advice'),
+  hospitalization: stopLineRule('medicine_changes', 'medicine_change'),
+  medical_bill: `For "lines" and "amounts", never say "none" because you see no rows: say "unreadable". Only when the page itself prints that there are no items (for example "No items"), add one item of group "lines", kind "line" whose "description" is those printed words.`,
+};
+
+function stopLineRule(group: string, kind: string): string {
+  return `A line that says to stop or hold a medicine (for example "Stop Testmed C" or "Hold: Testmed C"), even inside the list of medicines, is not a medicine: give it as group "${group}", kind "${kind}" with the whole line as "text", and make no medicine item for it.`;
+}
+
 export function classificationPrompt(input: ReadingInput): string {
   return `You sort health documents. Decide what kind of document the attached pages are.
 Allowed types: ${DOCUMENT_TYPES.join(', ')}.
@@ -57,7 +69,7 @@ Return ONLY a JSON object:
 Give every group listed below a value in "sections". Say "none" for a group only when the document clearly has no such items.
 When the page itself says there is nothing ("Nil", "None", "No medicines prescribed"), say "none" for that group and make no item for those words. Say "unreadable" when the part of the document for that group cannot be read.
 Include one item of group "details", kind "details" for the document's own details.
-If the pages are blank or nothing on them is legible, return no fields at all and say "unreadable" for every group.
+${TYPE_RULES[type] ? `${TYPE_RULES[type]}\n` : ''}If the pages are blank or nothing on them is legible, return no fields at all and say "unreadable" for every group.
 Groups, kinds and fields (use only these):
 ${describeType(type)}`;
 }
