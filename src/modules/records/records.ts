@@ -10,7 +10,7 @@ import type { RowExtra } from './review-rules.js';
 import { providerFor, rowExtraFor, readingStatusOf, verificationOf, type ReadingStatusApi } from './reading-view.js';
 import type { Progress } from './review-rules.js';
 import { PopplerPageRenderer, renderStorageKey, RenderUnavailableError, type PdfPageRenderer } from './page-render.js';
-import { buildPartOriginal, partStorageKey } from './part-original.js';
+import { ensurePartOriginal } from './part-original.js';
 import { reassignTasks } from './record-tasks.js';
 
 /**
@@ -423,12 +423,7 @@ export class RecordService {
     try {
       // A part of a split PDF: never the whole upload, only a file of this part's own pages.
       if (page.document.mimeType === 'application/pdf' && page.pdfPageFrom && page.pdfPageTo) {
-        const key = partStorageKey(patientProfileId, page.document.id, page.pdfPageFrom, page.pdfPageTo);
-        if (!(await this.storage.checkObjectExists(key, patientProfileId)).exists) {
-          const whole = await this.storage.getObjectBuffer(page.document.storageKey, patientProfileId);
-          const part = await buildPartOriginal(this.renderer, whole, page.pdfPageFrom, page.pdfPageTo);
-          await this.storage.putObject(key, patientProfileId, part, 'application/pdf');
-        }
+        const key = await ensurePartOriginal(this.storage, this.renderer, patientProfileId, { documentId: page.document.id, sourceKey: page.document.storageKey, from: page.pdfPageFrom, to: page.pdfPageTo });
         const url = await this.storage.getDownloadSignedUrl(key, patientProfileId, 'application/pdf');
         return { ok: true, value: { signedUrl: url, expiresInSeconds: SIGNED_URL_SECONDS, mimeType: 'application/pdf' } };
       }

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { PDFDocument } from 'pdf-lib';
+import type { StorageProvider } from '../storage/storage-provider.js';
 import { RenderUnavailableError, type PdfPageRenderer } from './page-render.js';
 
 /**
@@ -27,6 +28,24 @@ export async function buildPartOriginal(renderer: PdfPageRenderer, pdf: Buffer, 
   const bytes = Buffer.from(await out.save());
   if (bytes.length > MAX_PART_BYTES) throw new RenderUnavailableError('The part is too large to prepare');
   return bytes;
+}
+
+/**
+ * The stored key of a part's own file, making it first if needed. It is what the person is given as the part's original
+ * and what the reading provider is sent: neither ever gets the whole upload of a split PDF (CLR-08).
+ */
+export async function ensurePartOriginal(
+  storage: StorageProvider,
+  renderer: PdfPageRenderer,
+  patientProfileId: string,
+  part: { documentId: string; sourceKey: string; from: number; to: number },
+): Promise<string> {
+  const key = partStorageKey(patientProfileId, part.documentId, part.from, part.to);
+  if (!(await storage.checkObjectExists(key, patientProfileId)).exists) {
+    const whole = await storage.getObjectBuffer(part.sourceKey, patientProfileId);
+    await storage.putObject(key, patientProfileId, await buildPartOriginal(renderer, whole, part.from, part.to), 'application/pdf');
+  }
+  return key;
 }
 
 /** documents/<patientProfileId>/<uuid>, the uuid derived from the upload and the page range, like the page pictures. */

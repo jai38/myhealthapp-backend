@@ -16,6 +16,8 @@ import { partStorageKey } from '../src/modules/records/part-original.js';
 import { parseChange, sameMedicine } from '../src/modules/reconcile/rules.js';
 import { MockReadingProvider } from '../src/modules/ai-extraction/mock-provider.js';
 import { runReading } from '../src/modules/ai-extraction/pipeline.js';
+import type { ReadingWorkMessage } from '../src/modules/ai-extraction/messages.js';
+import type { ReadingInput } from '../src/modules/ai-extraction/provider.js';
 import { describeFailure } from '../src/modules/ai-extraction/extraction-worker.js';
 import { createPatient, sys, useDb, type TestPatient } from './support/db.js';
 
@@ -198,6 +200,108 @@ describe('e2e T04: records and reconcile', () => {
       expect(res.status).toBe(503);
       expect(res.body.error.code).toBe('RENDER_UNAVAILABLE');
       expect(JSON.stringify(res.body)).not.toContain('signedUrl');
+    });
+  });
+
+  describe('CLR-08: what the reading provider is sent', () => {
+    let provider: MockReadingProvider;
+    let seen: Array<{ op: string; pdfPages: number[] }>;
+
+    beforeEach(() => {
+      provider = new MockReadingProvider({
+        extractions: {
+          prescription: { sections: {}, items: [{ group: 'medicines', kind: 'medicine', page: 2, line: 'Testmed A', fields: { medicineName: { text: 'Testmed A' } } }] },
+        },
+      });
+      seen = [];
+      const record = (op: 'classify' | 'extract') => {
+        const inner = provider[op].bind(provider) as (i: ReadingInput, t?: any) => Promise<unknown>;
+        (provider as any)[op] = async (input: ReadingInput, type?: any) => {
+          const pdfPages: number[] = [];
+          for (const p of input.pages) pdfPages.push(p.mimeType === 'application/pdf' ? (await PDFDocument.load(p.data)).getPageCount() : 1);
+          seen.push({ op, pdfPages });
+          return inner(input, type);
+        };
+      };
+      record('classify');
+      record('extract');
+      app = createApp({ storageProvider: storage, pageRenderer: renderer, readingProvider: provider });
+    });
+
+    const idle = async () => {
+      // Readings start by themselves; wait until none is queued or running.
+      for (let i = 0; i < 200; i++) {
+        const left = await sys(() => prisma().recordReading.count({ where: { supersededAt: null, status: { in: ['queued', 'reading'] } } }));
+        if (left === 0) return;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      throw new Error('reading did not finish');
+    };
+
+    async function upload() {
+      const bytes = await threePagePdf();
+      const intent = await as(a).post('/documents/upload-intent', { filename: 'mixed.pdf', mimeType: 'application/pdf', fileSizeBytes: bytes.length });
+      await storage.putObject(intent.body.data.storageKey, a.patientProfileId, bytes, 'application/pdf');
+      const up = await as(a).post('/documents/confirm-upload', { storageKey: intent.body.data.storageKey });
+      const rec = await as(a).post('/records', { documentIds: [up.body.data.id] });
+      await idle();
+      return rec.body.data.id as string;
+    }
+
+    it('sends a split part only its own pages, keeps upload page numbers, and never sends a genetic part', async () => {
+      provider.config.classification = { segments: [{ fromPage: 1, toPage: 1, type: 'genetic_report' }, { fromPage: 2, toPage: 3, type: 'prescription' }] };
+      const id = await upload();
+      // The first classification is the one time the whole upload is seen: classification only, and the file is restricted.
+      expect(seen).toEqual([{ op: 'classify', pdfPages: [3] }]);
+      expect((await as(a).get(`/records/${id}`)).body.data.isRestricted).toBe(true);
+      seen.length = 0;
+      const res = await as(a).post(`/records/${id}/split`, { segments: [{ fromPage: 1, toPage: 1, type: 'genetic_report' }, { fromPage: 2, toPage: 3, type: 'prescription' }] });
+      await idle();
+      expect(seen).toEqual([{ op: 'extract', pdfPages: [2] }]);
+      expect(renderer.calls).toEqual([2, 3]);
+      const reading = (await as(a).get(`/records/${res.body.data.records[1].id}/reading`)).body.data;
+      // Page 2 of the part is page 3 of the upload.
+      expect(reading.items.find((i: any) => i.group === 'medicines').sourcePage).toBe(3);
+    });
+
+    it('gives the worker the key of the part file, never the upload', async () => {
+      const sent: ReadingWorkMessage[] = [];
+      app = createApp({ storageProvider: storage, pageRenderer: renderer, readingProvider: provider, readingDispatcher: { dispatch: async (m) => void sent.push(m) } });
+      const bytes = await threePagePdf();
+      const intent = await as(a).post('/documents/upload-intent', { filename: 'mixed.pdf', mimeType: 'application/pdf', fileSizeBytes: bytes.length });
+      const storageKey: string = intent.body.data.storageKey;
+      await storage.putObject(storageKey, a.patientProfileId, bytes, 'application/pdf');
+      const up = await as(a).post('/documents/confirm-upload', { storageKey });
+      const rec = await as(a).post('/records', { documentIds: [up.body.data.id], read: false });
+      const split = await as(a).post(`/records/${rec.body.data.id}/split`, { segments: [{ fromPage: 1, toPage: 2, type: 'prescription' }, { fromPage: 3, toPage: 3, type: 'genetic_report' }] });
+      await as(a).post(`/records/${split.body.data.records[0].id}/read`);
+      for (let i = 0; i < 100 && sent.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+      const key = partStorageKey(a.patientProfileId, up.body.data.id, 1, 2);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({ pageCount: 2, pages: [{ storageKey: key, mimeType: 'application/pdf' }] });
+      expect(sent[0]!.pageRange).toBeUndefined();
+    });
+
+    it('never reads the content of a mixed file with a genetic part that is kept as one record', async () => {
+      provider.config.classification = { segments: [{ fromPage: 1, toPage: 2, type: 'prescription' }, { fromPage: 3, toPage: 3, type: 'genetic_report' }] };
+      const id = await upload();
+      seen.length = 0;
+      const res = await as(a).post(`/records/${id}/type`, { type: 'prescription' });
+      await idle();
+      expect(res.body.data).toMatchObject({ readingStatus: 'read', contentRead: false });
+      expect(seen).toEqual([]);
+    });
+
+    it('does not read a genetic report whose type is changed while it stays restricted', async () => {
+      provider.config.classification = { type: 'genetic_report' };
+      const id = await upload();
+      await as(a).post(`/records/${id}/type`, { type: 'laboratory_report' });
+      await as(a).post(`/records/${id}/read`, { discardChecked: true });
+      await idle();
+      expect(seen.map((s) => s.op)).toEqual(['classify']);
+      await as(a).post(`/records/${id}/type`, { type: 'prescription', removeRestriction: true });
+      await idle();
+      expect(seen.map((s) => s.op)).toEqual(['classify', 'extract']);
     });
   });
 

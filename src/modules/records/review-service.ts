@@ -214,7 +214,7 @@ export class ReviewService {
         patientProfileId: pid,
         userId,
         requestedType: typeOrNull(record.documentType),
-        carry: cur ? { suggestedType: cur.suggestedType, typeUncertain: cur.typeUncertain } : undefined,
+        carry: cur ? { suggestedType: cur.suggestedType, typeUncertain: cur.typeUncertain, mixedSegments: cur.mixedSegments } : undefined,
       });
       if (created.needsJob) kicks.push(created.id);
       await syncRecord(tx, recordId);
