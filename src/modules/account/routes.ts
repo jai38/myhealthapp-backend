@@ -19,8 +19,11 @@ export function createAccountRouter(
   authMiddleware: RequestHandler,
   patientGuard: RequestHandler[],
   exportService?: ExportService,
-  /** Phase 12: who may export the acting profile (the owner, or a guardian of a dependent). Default: anyone past the guard. */
-  exportAccess: RequestHandler = (_req, _res, next) => next(),
+  /**
+   * Phase 12: the guard of the export routes. It answers who may export the acting profile (the owner, or a guardian of a
+   * dependent) before the access level, so an adult manager gets 404 at any level. Default: the plain patient guard.
+   */
+  exportGuard: RequestHandler[] = patientGuard,
 ): Router {
   const router = Router();
 
@@ -85,7 +88,7 @@ export function createAccountRouter(
     };
 
     // D8: "About 180 MB · Wi-Fi recommended", and how many genetic records the switch would add.
-    router.get('/export/estimate', ...patientGuard, exportAccess, async (req: Request, res: Response, next: NextFunction) => {
+    router.get('/export/estimate', ...exportGuard, async (req: Request, res: Response, next: NextFunction) => {
       try {
         res.status(200).json({ data: await exportService.estimate(req.authContext!.patientProfileId) });
       } catch (err) {
@@ -93,7 +96,7 @@ export function createAccountRouter(
       }
     });
 
-    router.post('/exports', ...patientGuard, exportAccess, async (req: Request, res: Response, next: NextFunction) => {
+    router.post('/exports', ...exportGuard, async (req: Request, res: Response, next: NextFunction) => {
       try {
         const parsed = ExportRequestSchema.safeParse(req.body ?? {});
         if (!parsed.success) {
@@ -109,7 +112,7 @@ export function createAccountRouter(
       }
     });
 
-    router.get('/exports/latest', ...patientGuard, exportAccess, async (req: Request, res: Response, next: NextFunction) => {
+    router.get('/exports/latest', ...exportGuard, async (req: Request, res: Response, next: NextFunction) => {
       try {
         const view = await exportService.latest(req.authContext!.patientProfileId);
         if (!view) {
@@ -123,7 +126,7 @@ export function createAccountRouter(
     });
 
     // A fresh link on every Save, signed for at most 900 seconds (rule 6). Never stored on the phone.
-    router.get('/exports/:id/download-url', ...patientGuard, exportAccess, async (req: Request, res: Response, next: NextFunction) => {
+    router.get('/exports/:id/download-url', ...exportGuard, async (req: Request, res: Response, next: NextFunction) => {
       try {
         const out = await exportService.downloadUrl(req.authContext!.userId, req.authContext!.patientProfileId, String(req.params.id));
         res.set('Cache-Control', 'no-store');

@@ -470,6 +470,26 @@ describe('B3-7: what the owner hears about', () => {
     expect(await feed(w, asha, mom.pid)).not.toContain('shared your Emergency card');
   });
 
+  it('repeated shares in ten minutes add one Activity row for each manager, and a new one after that', async () => {
+    const w = buildFamilyWorld();
+    const { mom, asha, dad } = await trio(w);
+    await w.link(asha, mom, 'VIEW');
+    await w.link(dad, mom, 'VIEW');
+    const share = async (who: Person) => expect((await w.api('post', `${API}/patient/emergency-card/share`, who, {}, mom.pid)).status).toBe(200);
+    const rows = async () => ((await w.api('get', `${API}/family/access/activity`, mom)).body.data as any[]).filter((a) => a.action === 'FAMILY_MANAGER_SHARED_EMERGENCY_CARD').length;
+    // Start at the beginning of a ten-minute window.
+    w.advance(600 - (Math.floor(w.clock.now.getTime() / 1000) % 600));
+    for (let i = 0; i < 5; i++) await share(asha);
+    await Promise.all([share(asha), share(asha), share(asha)]);
+    expect(await rows()).toBe(1);
+    await share(dad);
+    expect(await rows()).toBe(2);
+    w.advance(600);
+    await share(asha);
+    await share(asha);
+    expect(await rows()).toBe(3);
+  });
+
   it('a View-only manager still cannot change anything else (the share record is the one open write)', async () => {
     const w = buildFamilyWorld();
     const { mom, asha } = await trio(w);
