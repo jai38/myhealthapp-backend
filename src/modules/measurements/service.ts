@@ -1,4 +1,5 @@
 import type { Prisma, PrismaClient } from '@prisma/client';
+import { BEFORE_BIRTH_MESSAGE, DATE_BEFORE_BIRTH, birthDateOf, instantBeforeBirth } from '../access/birth-date.js';
 import { inOneScope, runTransaction } from '../persistence/database.js';
 import { isUuid } from '../../middleware/ids.js';
 import { effectiveValue } from '../records/review-rules.js';
@@ -278,6 +279,7 @@ export class MeasurementService {
 
   async create(userId: string, pid: string, body: ReadingBody) {
     const takenAt = this.resolveTakenAt(body.takenAt);
+    await this.checkAfterBirth(pid, takenAt);
     const stored = normalize(body, 'USER');
     await this.checkFixedUnit(this.prisma, pid, stored);
     const row = await runTransaction(this.prisma, async (tx) => {
@@ -310,6 +312,7 @@ export class MeasurementService {
     };
     const stored = normalize(merged, 'USER');
     const takenAt = patch.takenAt !== undefined ? this.resolveTakenAt(patch.takenAt) : cur.takenAt;
+    if (patch.takenAt !== undefined) await this.checkAfterBirth(pid, takenAt);
     // A unit fix converts nothing (HM-01 12.2), so only a changed value, unit or time is checked again.
     const changed = patch.value !== undefined || patch.systolic !== undefined || patch.diastolic !== undefined || patch.pulse !== undefined || patch.unit !== undefined || patch.takenAt !== undefined;
     if (changed) await this.checks(this.prisma, pid, stored, takenAt, { saveAnyway: patch.saveAnyway === true, addAnyway: true, excludeId: id });
@@ -371,6 +374,7 @@ export class MeasurementService {
     } else {
       throw invalid('takenAt', 'This visit has no checked date. Say when this was taken');
     }
+    await this.checkAfterBirth(pid, takenAt);
     const stored = normalize(body, 'DOCTOR_NOTE');
     const details = await this.prisma.recordReadingItem.findFirst({
       where: { recordId: item.recordId, patientProfileId: pid, kind: 'details', state: { in: CHECKED_STATES }, reading: { supersededAt: null } },
@@ -400,6 +404,11 @@ export class MeasurementService {
     if (at.getTime() > now.getTime()) throw invalid('takenAt', 'The time can’t be in the future');
     if (at.getUTCFullYear() < 1900) throw invalid('takenAt', 'That date is too early');
     return at;
+  }
+
+  private async checkAfterBirth(pid: string, takenAt: Date): Promise<void> {
+    if (!instantBeforeBirth(takenAt, await birthDateOf(this.prisma, pid))) return;
+    throw new MeasurementError(400, DATE_BEFORE_BIRTH, BEFORE_BIRTH_MESSAGE, [{ path: 'takenAt', message: BEFORE_BIRTH_MESSAGE }]);
   }
 
   /** HM-01 11.3: the unit of a weight, blood sugar or temperature reading is the person's fixed unit. */

@@ -1,3 +1,4 @@
+import { BEFORE_BIRTH_MESSAGE, DATE_BEFORE_BIRTH, beforeBirth } from '../access/birth-date.js';
 import { findSuggestion, suggestAllergens, type AllergyCategory } from './allergens.js';
 import {
   HEIGHT_CM_RANGE,
@@ -171,6 +172,8 @@ export class HealthProfileService {
   async addAllergy(userId: string, patientProfileId: string, input: AllergyBody): Promise<Result<ReturnType<typeof allergyView>> & { created?: boolean }> {
     const checked = checkAllergy(input, true);
     if (!checked.ok) return checked;
+    const early = await this.reactionsBeforeBirth(patientProfileId, (input.reactions ?? []).map((r, i) => [`reactions.${i}.when`, r] as const));
+    if (early) return early;
     if (input.sourceRecordId && !(await this.store.recordExists(patientProfileId, input.sourceRecordId))) return NOT_FOUND_RECORD;
     // PR-02 §4: the same name is never listed twice. Either the person adds the reaction to the entry, or nothing is saved.
     const existing = findSameName(await this.store.listActiveAllergies(patientProfileId), checked.value.allergenAsTyped!, checked.value.matchedName ?? null);
@@ -232,12 +235,24 @@ export class HealthProfileService {
     return row ? { ok: true, value: allergyView(row) } : NOT_FOUND_ALLERGY;
   }
 
+  private async reactionsBeforeBirth(patientProfileId: string, reactions: ReadonlyArray<readonly [string, Partial<ReactionBody>]>) {
+    const dated = reactions.filter(([, r]) => r.when?.year != null);
+    if (dated.length === 0) return null;
+    const dob = await this.store.getBirthDate(patientProfileId);
+    const fields = dated.filter(([, r]) => beforeBirth(r.when!.year!, r.when!.month, dob)).map(([path]) => ({ path: `${path}.year`, message: BEFORE_BIRTH_MESSAGE }));
+    return fields.length ? { ok: false as const, status: 400 as const, code: DATE_BEFORE_BIRTH, message: BEFORE_BIRTH_MESSAGE, fields } : null;
+  }
+
   async addReaction(userId: string, patientProfileId: string, allergyId: string, input: ReactionBody): Promise<Result<ReturnType<typeof allergyView>>> {
+    const early = await this.reactionsBeforeBirth(patientProfileId, [['when', input]]);
+    if (early) return early;
     const row = await this.store.addReaction(patientProfileId, allergyId, toReactionInput(input), userId);
     return row ? { ok: true, value: allergyView(row) } : NOT_FOUND_ALLERGY;
   }
 
   async editReaction(userId: string, patientProfileId: string, allergyId: string, reactionId: string, input: Partial<ReactionBody>): Promise<Result<ReturnType<typeof allergyView>>> {
+    const early = await this.reactionsBeforeBirth(patientProfileId, [['when', input]]);
+    if (early) return early;
     const row = await this.store.updateReaction(patientProfileId, allergyId, reactionId, toReactionPatch(input), userId);
     return row ? { ok: true, value: allergyView(row) } : NOT_FOUND_ALLERGY;
   }

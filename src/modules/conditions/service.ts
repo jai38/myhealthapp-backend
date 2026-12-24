@@ -1,3 +1,4 @@
+import { BEFORE_BIRTH_MESSAGE, DATE_BEFORE_BIRTH, beforeBirth, birthDateOf } from '../access/birth-date.js';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import { runTransaction } from '../persistence/database.js';
 import { assertFresh, type IfMatch } from '../../middleware/if-match.js';
@@ -199,6 +200,14 @@ export class ConditionService {
     if (fields.length) throw new ConditionError(400, 'VALIDATION_ERROR', 'Invalid condition', fields);
   }
 
+  private async checkAfterBirth(tx: Tx, pid: string, dates: Record<string, YearMonth | null | undefined>): Promise<void> {
+    const dob = await birthDateOf(tx, pid);
+    const fields = Object.entries(dates)
+      .filter(([, v]) => v && beforeBirth(v.year, v.month, dob))
+      .map(([k]) => ({ path: `${k}.year`, message: BEFORE_BIRTH_MESSAGE }));
+    if (fields.length) throw new ConditionError(400, DATE_BEFORE_BIRTH, BEFORE_BIRTH_MESSAGE, fields);
+  }
+
   private async duplicate(tx: Tx, pid: string, name: string, matched: string | null | undefined, exceptId?: string) {
     const f = fold(name);
     const m = matched ? fold(matched) : null;
@@ -218,6 +227,7 @@ export class ConditionService {
     const since = input.since ?? null;
     const until = input.until ?? null;
     this.validateDates(input.status, since, until);
+    await this.checkAfterBirth(tx, pid, { since, until });
     const row = await tx.condition.create({
       data: {
         patientProfileId: pid,
@@ -263,6 +273,8 @@ export class ConditionService {
       // Moving off Past clears the end; sending an end for a non-past condition is a 400 (validateDates).
       if (patch.status && patch.status !== 'PAST' && patch.until === undefined) until = null;
       this.validateDates(status, since, until);
+      // Only a date being sent now is checked, so an older entry can still be renamed or removed.
+      await this.checkAfterBirth(tx, pid, { since: patch.since, until: patch.until });
       const data: Prisma.ConditionUncheckedUpdateInput = {
         ...(patch.nameAsTyped !== undefined ? { nameAsTyped: patch.nameAsTyped } : {}),
         ...(patch.matchedName !== undefined ? { matchedName: patch.matchedName } : {}),

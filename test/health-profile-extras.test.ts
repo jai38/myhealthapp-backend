@@ -93,7 +93,7 @@ describe('Plan v2 Phase 3 T1: implants and the emergency contact', () => {
     });
 
     it('date check uses the clock: this year is fine up to this month', async () => {
-      const store = { create: async (_p: string, input: object) => ({ id: 'x', createdAt: new Date(), updatedAt: new Date(), deletedAt: null, removalReason: null, patientProfileId: 'p', ...input }) as ImplantRow } as unknown as ImplantStore;
+      const store = { create: async (_p: string, input: object) => ({ id: 'x', createdAt: new Date(), updatedAt: new Date(), deletedAt: null, removalReason: null, patientProfileId: 'p', ...input }) as ImplantRow, getBirthDate: async () => null } as unknown as ImplantStore;
       const svc = new ImplantService(store, () => new Date('2026-12-10T00:00:00Z'));
       expect((await svc.add('u', 'p', { name: 'Stent', placedYear: 2026, placedMonth: 12 })).ok).toBe(true);
       expect((await svc.add('u', 'p', { name: 'Stent', placedYear: 2026 })).ok).toBe(true);

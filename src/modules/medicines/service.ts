@@ -429,7 +429,10 @@ export class MedicineService {
         where: { patientProfileId: pid, status: 'ACTIVE' },
         include: { schedules: { orderBy: { version: 'asc' } } },
       });
-      const { doses } = await this.dosesForDay(courses, now, timeZone, day);
+      const day_ = await this.dosesForDay(courses, now, timeZone, day);
+      // T06-03: the same flag, from the same matcher, as the medicine list and screen.
+      const allergens = await this.allergens(pid);
+      const doses = day_.doses.map((d) => ({ ...d, reactionOnRecord: matchAllergies(d.nameAsWritten, allergens).length > 0 }));
       const upcoming = doses.find((d) => d.status === 'UPCOMING');
       const count = (s: DoseStatus) => doses.filter((d) => d.status === s).length;
       const pending = count('UPCOMING') + count('DUE_NOW') + count('NOT_CONFIRMED');
@@ -450,6 +453,7 @@ export class MedicineService {
             nameAsWritten: first.nameAsWritten,
             kind: first.kind,
             strength: first.strength,
+            reactionOnRecord: first.reactionOnRecord,
             intervalHours,
             taken: own.filter((d) => d.status === 'TAKEN').length,
             total: own.length,

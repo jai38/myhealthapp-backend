@@ -53,7 +53,8 @@ Return ONLY a JSON object:
   ]
 }
 "box" is a rectangle around the item on its page, as integers from 0 to 1000 (relative to the page's height and width). Use null if unsure.
-Say "none" for a group only when the document clearly has no such items. Say "unreadable" when the part of the document for that group cannot be read.
+Give every group listed below a value in "sections". Say "none" for a group only when the document clearly has no such items.
+When the page itself says there is nothing ("Nil", "None", "No medicines prescribed"), say "none" for that group and make no item for those words. Say "unreadable" when the part of the document for that group cannot be read.
 Include one item of group "details", kind "details" for the document's own details.
 Groups, kinds and fields (use only these):
 ${describeType(type)}`;

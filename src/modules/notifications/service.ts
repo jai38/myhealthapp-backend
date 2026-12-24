@@ -280,7 +280,7 @@ export class NotificationService {
   private async views(pid: string, rows: Notification[], now: Date, marks?: Map<string, ViewerMarks>): Promise<NotificationView[]> {
     const p = this.prisma;
     const recordIds = [...new Set(rows.map((n) => n.recordId).filter((x): x is string => !!x))];
-    const records = recordIds.length ? await p.healthRecord.findMany({ where: { id: { in: recordIds }, patientProfileId: pid }, select: { id: true, title: true, createdAt: true, documentDate: true, documentType: true, deletedAt: true } }) : [];
+    const records = recordIds.length ? await p.healthRecord.findMany({ where: { id: { in: recordIds }, patientProfileId: pid }, select: { id: true, title: true, createdAt: true, documentDate: true, documentType: true, deletedAt: true, isRestricted: true, savedAt: true } }) : [];
     const recMap = new Map(records.map((r) => [r.id, r]));
     const deviceIds = [...new Set(rows.map((n) => n.deviceId).filter((x): x is string => !!x))];
     const devices = deviceIds.length ? await p.device.findMany({ where: { id: { in: deviceIds } }, select: { id: true, name: true, model: true } }) : [];

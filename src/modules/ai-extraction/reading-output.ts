@@ -21,7 +21,7 @@ import {
  *   - the literal wording is kept as written; nothing is expanded, converted, rounded or normalised
  *   - a date is kept only when it is a real calendar date; otherwise it is left empty and flagged unclear
  *   - a missing value stays missing, an item with no main value is dropped, a placeholder is never invented
- *   - a section the model did not clearly call "none" is "unreadable", never "none" (RX-MAT-17)
+ *   - a section is "none" only when the reading or the page says so; otherwise it is "unreadable" (RX-MAT-17)
  *   - there is no confidence value anywhere
  */
 
@@ -99,6 +99,34 @@ export const ReadingOutputSchema = z.object({
 
 /** Placeholder names a model may emit when it cannot read a medicine. Never kept as a row (B4). */
 const PLACEHOLDER = /(unidentified|unknown|unreadable|illegible|unclear)\b.*\b(medicine|drug|name|item)|please specify|\bn\/a\b|^[-–—?\s.]*$/i;
+/** T05-04: the page itself saying there is nothing ("Nil", "None.", "No medicines prescribed"). Never a row. */
+const SAYS_NONE = /^(nil|none|no (medicines?|tests?|results?|doses?|diagnosis)( (prescribed|advised|required|given|recorded))?|none (prescribed|advised|required|given|recorded))[\s.]*$/i;
+/** T05-04: an empty-field mark. Never a row, but no claim that the page says "none". "NA" is also sodium, so it counts only alone. */
+const BLANK_MARK = /^(n\.?\s?a\.?|n\/a|not applicable|[-–—]+)[\s.]*$/i;
+/** Kinds where such a word is a real value ("Balance: Nil", "Restrictions: None"). */
+const VALUE_KINDS: ReadonlySet<string> = new Set(['amount', 'total', 'extra', 'content']);
+
+/** T05-02: the words and marks a printed frequency is made of. Anything else is for the person to check (rule 13). */
+const FREQ_TOKEN =
+  /^(\d+(\.\d+)?|[½¼¾]|od|bd|bid|tds|tid|qid|qds|qd|qod|eod|hs|qhs|qam|qpm|sos|prn|stat|om|on|mane|nocte|ac|pc|bbf|q\d+h|once|twice|thrice|one|two|three|four|five|six|daily|day|days|night|nightly|morning|afternoon|evening|noon|bedtime|bed|time|times|x|a|an|per|every|each|hour|hours|hourly|hr|hrs|h|week|weeks|weekly|month|months|monthly|fortnight|fortnightly|alternate|other|as|needed|required|when|if|before|after|with|without|food|meal|meals|breakfast|lunch|dinner|empty|stomach|in|at|the|and|or|then|for|of|to|only|tab|tabs|tablet|tablets|cap|caps|capsule|capsules|drop|drops|puff|puffs|ml|tsp|tbsp|spoon|spoons|unit|units|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun|monday|tuesday|wednesday|thursday|friday|saturday|sunday)$/;
+/** At least one token has to say how often. */
+const FREQ_CORE = /^(\d+(\.\d+)?|[½¼¾]|od|bd|bid|tds|tid|qid|qds|qd|qod|eod|hs|qhs|qam|qpm|sos|prn|stat|om|mane|nocte|bbf|q\d+h|once|twice|thrice|daily|nightly|morning|afternoon|evening|night|noon|bedtime|hourly|weekly|monthly|fortnightly|needed|required|alternate)$/;
+
+export function knownFrequency(value: string): boolean {
+  const tokens = value
+    .toLowerCase()
+    // "Q.I.D." and "b. d." are qid and bd.
+    .replace(/\b([a-z])\.\s?(?=[a-z]\b)/g, '$1')
+    .replace(/(\d)\s*\/\s*(\d)/g, '$1 $2')
+    // "1tab", "3times", "8hourly" come apart; "q8h" stays one token.
+    .replace(/\bq\s?(\d+)\s?h(rs?|ourly)?\b/g, 'q$1h')
+    .replace(/(?<![a-z\d])(\d+)(?=[a-z])/g, '$1 ')
+    .replace(/([½¼¾])/g, ' $1 ')
+    .split(/[\s,;:()&+*×\-–—./]+/)
+    .filter(Boolean);
+  return tokens.length > 0 && tokens.every((t) => FREQ_TOKEN.test(t)) && tokens.some((t) => FREQ_CORE.test(t));
+}
+
 /** A government id number (12 digits, as Aadhaar prints) or the word for one: never extracted (DOC-06 VAC-D05). */
 const GOVT_ID = /\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b|aadh?aa?r|passport\s*(no|number)?/i;
 /** A card number or a UPI id: never extracted from a bill (DOC-07 BIL-A04). */
@@ -199,7 +227,8 @@ function normalizeFields(type: DocumentType, group: string, kind: string, raw: u
       const iso = validIsoDate(rawValue ?? literal ?? '');
       out.push({ key, asWritten: literal, readValue: iso, unclear: iso === null || flaggedUnclear });
     } else {
-      const doubtful = group === 'medicines' && literal !== null && doubtfulMedicineField(literal, rawValue, line);
+      const doubtful =
+        group === 'medicines' && literal !== null && (doubtfulMedicineField(literal, rawValue, line) || (key === 'frequency' && !knownFrequency(literal)));
       out.push({ key, asWritten: literal, readValue: literal, unclear: flaggedUnclear || doubtful });
     }
   }
@@ -210,10 +239,8 @@ function guardFields(type: DocumentType, kind: string, fields: ExtractedField[])
   return fields.map((f) => {
     const value = f.asWritten ?? '';
     const isGovtIdType = type === 'vaccination' || type === 'other_document';
-    if (isGovtIdType && value && GOVT_ID.test(value) && !(f.key === 'referenceId' || f.key === 'referenceNumber') ) {
-      return { key: f.key, asWritten: null, readValue: null, unclear: false };
-    }
-    if (isGovtIdType && value && /aadh?aa?r|passport/i.test(value)) {
+    // The certificate and reference id fields too (T05-17): other reference formats pass the pattern.
+    if (isGovtIdType && value && (GOVT_ID.test(value) || /aadh?aa?r|passport/i.test(value))) {
       return { key: f.key, asWritten: null, readValue: null, unclear: false };
     }
     if (type === 'medical_bill' && kind === 'payment_mode' && value && PAYMENT_ID.test(value)) {
@@ -235,6 +262,7 @@ export function normalizeExtraction(type: DocumentType, raw: unknown, pageCount:
 
   const items: ExtractedItem[] = [];
   let details: ExtractedItem | null = null;
+  const saidNone = new Set<string>();
 
   for (const entry of rawItems.slice(0, MAX_ITEMS)) {
     const obj = asObject(entry);
@@ -246,17 +274,28 @@ export function normalizeExtraction(type: DocumentType, raw: unknown, pageCount:
     if (!kd) continue; // not a group or kind of this type
 
     const rawFields = obj.fields;
-    const line = clean(obj.line ?? obj.asWritten);
+    let line = clean(obj.line ?? obj.asWritten);
     const fields = guardFields(type, kind, normalizeFields(type, group, kind, Array.isArray(rawFields) ? fieldsFromList(rawFields) : rawFields, line));
     const primary = kd.primary ? fields.find((f) => f.key === kd.primary) : undefined;
     if (kd.primary) {
       // No main value, or a placeholder in its place: no row (B4). The section then reads as unreadable, not as "none".
       if (!primary || primary.readValue === null && primary.asWritten === null) continue;
-      if (PLACEHOLDER.test(primary.asWritten ?? '')) continue;
+      const main = primary.asWritten ?? '';
+      if (!VALUE_KINDS.has(kind)) {
+        if (SAYS_NONE.test(main)) {
+          saidNone.add(group);
+          continue;
+        }
+        if (BLANK_MARK.test(main) && fields.every((f) => f === primary || f.asWritten === null)) continue;
+      }
+      if (PLACEHOLDER.test(main) && !BLANK_MARK.test(main)) continue;
     } else if (fields.every((f) => f.asWritten === null)) {
       // A details card with nothing in it is made below; do not keep an empty duplicate.
       if (group !== 'details') continue;
     }
+
+    // The whole printed line must not carry the ID number the fields had to drop.
+    if ((type === 'vaccination' || type === 'other_document') && line !== null && GOVT_ID.test(line)) line = null;
 
     const item: ExtractedItem = {
       group,
@@ -286,8 +325,8 @@ export function normalizeExtraction(type: DocumentType, raw: unknown, pageCount:
       continue;
     }
     const said = clean(rawSections[g.group])?.toLowerCase();
-    // Only an explicit "none" is none. A required section the model did not call none is unreadable (RX-MAT-17).
-    sections[g.group] = said === 'none' ? 'none' : g.requiredSection ? 'unreadable' : said === 'unreadable' ? 'unreadable' : 'none';
+    // T05-01, rule 13: "none" only when the reading or the page says so. A group not reported is not read.
+    sections[g.group] = said === 'none' || (saidNone.has(g.group) && said !== 'unreadable') ? 'none' : 'unreadable';
   }
   return { sections, items: withDetails };
 }

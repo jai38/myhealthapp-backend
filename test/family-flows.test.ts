@@ -349,7 +349,7 @@ describe('Phase 12 B2: revoke and lists', () => {
     const list = await w.api('get', `${API}/family/access/activity`, mom);
     expect(list.status).toBe(200);
     expect(list.body.data.length).toBeGreaterThan(0);
-    for (const row of list.body.data) expect(Object.keys(row).sort()).toEqual(['action', 'actorId', 'actorName', 'at', 'isYou']);
+    for (const row of list.body.data) expect(Object.keys(row).sort()).toEqual(['action', 'actorId', 'actorName', 'at', 'isYou', 'label']);
     expect(list.body.data.some((r: any) => r.actorName === 'Asha Test' && r.isYou === false)).toBe(true);
     expect(JSON.stringify(list.body)).not.toContain('Testmed');
     // Only the owner of a profile reads its activity: Asha gets her own (none from Mom's profile).
