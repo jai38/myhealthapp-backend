@@ -1,3 +1,4 @@
+import { auditProfile } from '../audit/acting-profile.js';
 import type { Prisma } from '@prisma/client';
 
 /**
@@ -32,10 +33,12 @@ export interface AuditTarget {
   userId: string;
   kind: HealthAuditKind;
   resourceId: string;
+  /** Defaults to the profile the request is acting on. */
+  patientProfileId?: string;
 }
 
 /** Writes the audit row inside the caller's transaction, so a change and its audit row stand or fall together. */
 export async function recordAudit(tx: Pick<Prisma.TransactionClient, 'auditEvent'>, target: AuditTarget): Promise<void> {
   const [action, resourceType] = HEALTH_AUDIT[target.kind];
-  await tx.auditEvent.create({ data: { userId: target.userId, action, resourceType, resourceId: target.resourceId } });
+  await tx.auditEvent.create({ data: { userId: target.userId, action, resourceType, resourceId: target.resourceId, ...auditProfile(target.patientProfileId) } });
 }

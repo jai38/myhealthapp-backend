@@ -132,6 +132,17 @@ describe('Phase 8 T1: notifications', () => {
 
   // -------------------------------------------------------------------------------------------
   describe('events that make items (D10, D11)', () => {
+    it('the worker writes its audit rows against the record’s profile, so they reach Activity', async () => {
+      await newRecord(c, c.a);
+      c.provider.config = { failWith: 'synthetic failure' };
+      await newRecord(c, c.a);
+      for (const action of ['HEALTH_RECORD_CREATED', 'HEALTH_RECORD_READ', 'HEALTH_RECORD_READING_FAILED']) {
+        const rows = (await db.audit()).filter((r) => r.action === action);
+        expect(rows.length, action).toBeGreaterThan(0);
+        for (const row of rows) expect(row.patientProfileId, action).toBe(c.a.patientProfileId);
+      }
+    });
+
     it('a reading finished with items to check: Attention "ready to check", bell count +1, no medicine or value in the text', async () => {
       const recordId = await newRecord(c, c.a);
       const f = await feed(c, c.a.token);

@@ -1,3 +1,4 @@
+import { auditProfile } from '../audit/acting-profile.js';
 import type { Prisma } from '@prisma/client';
 
 /**
@@ -28,8 +29,8 @@ export type ReconcileAuditKind = keyof typeof RECONCILE_AUDIT;
 /** Writes the audit row inside the caller's transaction, so a change and its audit row stand or fall together. */
 export async function recordReconcileAudit(
   tx: Pick<Prisma.TransactionClient, 'auditEvent'>,
-  target: { userId: string; kind: ReconcileAuditKind; resourceId: string },
+  target: { userId: string; kind: ReconcileAuditKind; resourceId: string; patientProfileId?: string },
 ): Promise<void> {
   const [action, resourceType] = RECONCILE_AUDIT[target.kind];
-  await tx.auditEvent.create({ data: { userId: target.userId, action, resourceType, resourceId: target.resourceId } });
+  await tx.auditEvent.create({ data: { userId: target.userId, action, resourceType, resourceId: target.resourceId, ...auditProfile(target.patientProfileId) } });
 }

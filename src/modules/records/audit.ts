@@ -1,3 +1,4 @@
+import { auditProfile } from '../audit/acting-profile.js';
 import type { Prisma } from '@prisma/client';
 
 /**
@@ -37,7 +38,7 @@ const ITEM_KINDS: ReadonlySet<RecordAuditKind> = new Set(['ITEM_CONFIRMED', 'ITE
 /** Writes the audit row inside the caller's transaction, so a change and its audit row stand or fall together. */
 export async function recordAudit(
   tx: Pick<Prisma.TransactionClient, 'auditEvent'>,
-  target: { userId: string; kind: RecordAuditKind; resourceId: string },
+  target: { userId: string; kind: RecordAuditKind; resourceId: string; patientProfileId?: string },
 ): Promise<void> {
   await tx.auditEvent.create({
     data: {
@@ -45,6 +46,7 @@ export async function recordAudit(
       action: RECORD_AUDIT[target.kind],
       resourceType: ITEM_KINDS.has(target.kind) ? 'HEALTH_RECORD_ITEM' : 'HEALTH_RECORD',
       resourceId: target.resourceId,
+      ...auditProfile(target.patientProfileId),
     },
   });
 }

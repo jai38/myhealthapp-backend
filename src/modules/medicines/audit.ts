@@ -1,5 +1,5 @@
 import type { Prisma } from '@prisma/client';
-import { currentPatientContext } from '../persistence/patient-context.js';
+import { auditProfile } from '../audit/acting-profile.js';
 
 /**
  * Audit action codes for the medicine engine (Plan v2 Phase 6). A row holds the account, an action code, a
@@ -33,7 +33,5 @@ export async function recordMedicineAudit(
   target: { userId: string; kind: MedicineAuditKind; resourceId: string; patientProfileId?: string },
 ): Promise<void> {
   const [action, resourceType] = MEDICINE_AUDIT[target.kind];
-  // The profile the person acted on (the owner's own, or a managed one), so a manager's dose and course actions show in that owner's Activity.
-  const patientProfileId = target.patientProfileId ?? currentPatientContext()?.patientProfileId;
-  await tx.auditEvent.create({ data: { userId: target.userId, action, resourceType, resourceId: target.resourceId, ...(patientProfileId ? { patientProfileId } : {}) } });
+  await tx.auditEvent.create({ data: { userId: target.userId, action, resourceType, resourceId: target.resourceId, ...auditProfile(target.patientProfileId) } });
 }

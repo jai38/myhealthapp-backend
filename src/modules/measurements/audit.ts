@@ -1,3 +1,4 @@
+import { auditProfile } from '../audit/acting-profile.js';
 import type { Prisma } from '@prisma/client';
 
 /**
@@ -17,8 +18,8 @@ export type MeasurementAuditKind = keyof typeof MEASUREMENT_AUDIT;
 
 export async function recordMeasurementAudit(
   tx: Pick<Prisma.TransactionClient, 'auditEvent'>,
-  target: { userId: string; kind: MeasurementAuditKind; resourceId: string },
+  target: { userId: string; kind: MeasurementAuditKind; resourceId: string; patientProfileId?: string },
 ): Promise<void> {
   const [action, resourceType] = MEASUREMENT_AUDIT[target.kind];
-  await tx.auditEvent.create({ data: { userId: target.userId, action, resourceType, resourceId: target.resourceId } });
+  await tx.auditEvent.create({ data: { userId: target.userId, action, resourceType, resourceId: target.resourceId, ...auditProfile(target.patientProfileId) } });
 }

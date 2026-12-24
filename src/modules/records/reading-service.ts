@@ -256,7 +256,7 @@ export class ReadingService {
 
           if (failure || !output) {
             await tx.recordReading.update({ where: { id: reading.id }, data: { status: 'failed', failureCode: failure ?? 'INVALID_OUTPUT', completedAt: new Date() } });
-            await recordAudit(tx, { userId: reading.requestedByUserId, kind: 'READING_FAILED', resourceId: record.id });
+            await recordAudit(tx, { userId: reading.requestedByUserId, kind: 'READING_FAILED', resourceId: record.id, patientProfileId: record.patientProfileId });
             await notifyReadingFailed(tx, { patientProfileId: record.patientProfileId, recordId: record.id, readingId: reading.id });
             return true;
           }
@@ -282,7 +282,7 @@ export class ReadingService {
           if (output.suggestedType && !typeDef(output.suggestedType).contentRead && !record.isRestricted) {
             await tx.healthRecord.update({ where: { id: record.id }, data: { isRestricted: true } });
           }
-          await recordAudit(tx, { userId: reading.requestedByUserId, kind: 'READ', resourceId: record.id });
+          await recordAudit(tx, { userId: reading.requestedByUserId, kind: 'READ', resourceId: record.id, patientProfileId: record.patientProfileId });
           await syncRecord(tx, record.id);
           const needsCheck = await tx.recordReadingItem.count({ where: { readingId: reading.id, state: 'needs_check' } });
           await notifyReadingRead(tx, { patientProfileId: record.patientProfileId, recordId: record.id, readingId: reading.id, documentType: output.extractedType, needsCheck });
@@ -366,7 +366,7 @@ export class ReadingService {
                 data: { status: 'failed', failureCode: 'TIMEOUT', completedAt: new Date() },
               });
               if (changed.count === 1) {
-                await recordAudit(tx, { userId: r.requestedByUserId, kind: 'READING_FAILED', resourceId: r.recordId });
+                await recordAudit(tx, { userId: r.requestedByUserId, kind: 'READING_FAILED', resourceId: r.recordId, patientProfileId: r.patientProfileId });
                 await notifyReadingFailed(tx, { patientProfileId: r.patientProfileId, recordId: r.recordId, readingId: r.id });
               }
             }),

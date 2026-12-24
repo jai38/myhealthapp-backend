@@ -210,6 +210,11 @@ export const createApp = (options?: AppOptions): Express => {
   // Origin lock: with ORIGIN_VERIFY_SECRET set, only requests carrying the edge's header are served (/healthz stays open).
   app.use(originLock(env.ORIGIN_VERIFY_SECRET));
   app.use(helmet());
+  // T15-01: API replies carry tokens, signed links and health data. Nothing on the way may keep a copy.
+  app.use(env.API_PREFIX, (_req, res, next) => {
+    res.set({ 'Cache-Control': 'no-store', Pragma: 'no-cache' });
+    next();
+  });
   const appCors = cors({
     origin: env.CLIENT_URL === '*' ? true : env.CLIENT_URL,
     credentials: true,
