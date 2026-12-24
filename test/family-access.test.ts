@@ -208,6 +208,9 @@ describe('Phase 12 B1: the acting-profile guard', () => {
       const res = await send(w.app, method!, fill(path!, policy, a, w.A.patientProfileId), users.view!.token, policy.body?.(a) ?? {}).set(header(w.A.patientProfileId));
       if (allowed.has(key)) {
         if (res.status === 403 || res.status === 404) failures.push(`${key} should be open to View only -> ${res.status}`);
+      } else if (key === `POST ${API}/account/exports`) {
+        // Owner-only access answers before the level: an adult's manager gets 404.
+        if (res.status !== 404) failures.push(`${key} -> ${res.status}`);
       } else if (res.status !== 403 || res.body?.error?.code !== 'VIEW_ONLY') {
         failures.push(`${key} -> ${res.status} ${JSON.stringify(res.body)}`);
       }
@@ -377,6 +380,22 @@ describe('Phase 12 B1: the acting-profile guard', () => {
     const row = await sys(() => getPrismaClient().dataExport.findFirst({ where: { patientProfileId: dep!.id } }));
     expect(row).toMatchObject({ userId: asha.userId, forDeletion: false });
     expect((await call('POST', `${API}/account/exports`, w.A.token, w.A.patientProfileId, { includeGenetic: false })).status).toBe(202);
+  });
+
+  it('exports: a View-only manager of an adult gets 404 like a Full one, not 403 VIEW_ONLY, and nothing is written', async () => {
+    await sys(() => getPrismaClient().profileGrant.updateMany({ where: { patientProfileId: w.A.patientProfileId, granteeUserId: asha.userId }, data: { accessLevel: 'VIEW' } }));
+    const before = await sys(() => getPrismaClient().dataExport.count());
+    for (const [method, url, body] of [
+      ['GET', `${API}/account/export/estimate`, undefined],
+      ['POST', `${API}/account/exports`, { includeGenetic: false }],
+      ['GET', `${API}/account/exports/latest`, undefined],
+    ] as const) {
+      const r = await call(method, url, asha.token, w.A.patientProfileId, body);
+      expect(r.status, `${method} ${url}`).toBe(404);
+      expect(r.body.error.code, `${method} ${url}`).toBe('NOT_FOUND');
+    }
+    expect(await sys(() => getPrismaClient().dataExport.count())).toBe(before);
+    await sys(() => getPrismaClient().profileGrant.updateMany({ where: { patientProfileId: w.A.patientProfileId, granteeUserId: asha.userId }, data: { accessLevel: 'FULL' } }));
   });
 
   // ------------------------------------------------------------------ the viewer's own bell marks

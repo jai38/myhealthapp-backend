@@ -104,7 +104,8 @@ export class FamilyAlerts {
    * A manager did something the owner should hear about: changed a medicine schedule, or shared the Emergency card. The
    * owner gets a bell item with the manager's plain name (never a medicine) and a generic push; the action goes into the
    * owner's Activity as an id and an action code. Nothing is written when the actor is the owner, or the profile has no
-   * owner (a child: the guardians act for them). Repeats within ten minutes make one item.
+   * owner (a child: the guardians act for them). Repeats within ten minutes make one item, and for a shared
+   * card one Activity row too.
    */
   async managerAction(patientProfileId: string, actorUserId: string, kind: 'schedule_changed' | 'emergency_shared', extra: { courseId?: string } = {}): Promise<void> {
     const profile = await this.prisma.patientProfile.findUnique({ where: { id: patientProfileId }, select: { userId: true } });
@@ -114,7 +115,17 @@ export class FamilyAlerts {
     const bucket = Math.floor(this.clock().getTime() / 600_000);
     const action = kind === 'schedule_changed' ? 'FAMILY_MANAGER_CHANGED_SCHEDULE' : 'FAMILY_MANAGER_SHARED_EMERGENCY_CARD';
     const fresh = await runTransaction(this.prisma, async (tx) => {
-      await tx.auditEvent.create({ data: { userId: actorUserId, action, resourceType: kind === 'schedule_changed' ? 'COURSE' : 'EMERGENCY_CARD', resourceId: extra.courseId ?? patientProfileId, patientProfileId } });
+      const row = { userId: actorUserId, action, resourceType: kind === 'schedule_changed' ? 'COURSE' : 'EMERGENCY_CARD', resourceId: extra.courseId ?? patientProfileId, patientProfileId };
+      if (kind === 'schedule_changed') await tx.auditEvent.create({ data: row });
+      else {
+        // Sharing changes nothing and is open to View only, so repeats must not fill the owner's Activity: one row per
+        // manager and profile in the same ten minutes as the item. The lock keeps parallel calls to one.
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${kind}:${actorUserId}:${patientProfileId}`}))`;
+        const createdAt = { gte: new Date(bucket * 600_000), lt: new Date((bucket + 1) * 600_000) };
+        if ((await tx.auditEvent.count({ where: { patientProfileId, userId: actorUserId, action, createdAt } })) === 0) {
+          await tx.auditEvent.create({ data: { ...row, createdAt: this.clock() } });
+        }
+      }
       if (!profile.userId) return false;
       const dedupeKey = `${kind}:${actorUserId}:${extra.courseId ?? ''}:${bucket}`;
       if ((await tx.notification.count({ where: { patientProfileId, dedupeKey } })) > 0) return false;

@@ -329,18 +329,23 @@ export const createApp = (options?: AppOptions): Express => {
     options?.patientAccessRepo ??
     asSystem(new PrismaPatientAccessRepository(getPrismaClient()));
   const grantRepo = options?.grantRepo ?? asSystem(new PrismaGrantRepository(getPrismaClient(), options?.now));
-  const patientGuard = [
+  const actingProfile = [
     authMiddleware,
     resolveActingProfile(patientAccessRepo, grantRepo, {
       enabled: options?.familyProfilesEnabled ?? env.FAMILY_PROFILES_ENABLED,
       requiredFromVersion: options?.familyAppVersion ?? env.FAMILY_APP_VERSION,
     }),
+  ];
+  const afterProfile = [
     enforceAccessLevel(env.API_PREFIX),
     // H3: phone sessions need S03 done; any other session needs recorded terms and health-data consent.
     createRequireCompletedAccount((userId) => phoneAuth.hasRequiredConsents(userId), !(authAdapter instanceof MockAuthProviderAdapter)),
     // Phase 12 B3: ids of who recorded, added or checked something become names, for people who may see them.
     attributeActors,
   ];
+  const patientGuard = [...actingProfile, ...afterProfile];
+  // Exports: who may export answers before the access level, so a View-only manager of an adult gets 404, not 403.
+  const exportGuard = [...actingProfile, requireExportAccess, ...afterProfile];
   // Routes that act on the login (devices, phone, recovery code, account, consents) take no acting profile: an
   // X-Profile-Id other than the caller's own is 404. Same signature as authMiddleware, so the routers need no change.
   const ownerOnlyCheck = ownerOnly();
@@ -493,7 +498,7 @@ export const createApp = (options?: AppOptions): Express => {
 
   // Module routers mounted under API_PREFIX
   // Phase 10: deactivate, delete with a 30-day window, and the closed pauses.
-  app.use(`${env.API_PREFIX}/account`, createAccountRouter(phoneAuth.lifecycle, ownerAuth, patientGuard, exportService, requireExportAccess));
+  app.use(`${env.API_PREFIX}/account`, createAccountRouter(phoneAuth.lifecycle, ownerAuth, patientGuard, exportService, exportGuard));
   app.use(
     `${env.API_PREFIX}/documents`,
     ...patientGuard,
