@@ -192,6 +192,10 @@ export class DocumentService {
    */
   async getSignedPreviewUrl(patientProfileId: string, documentId: string): Promise<string> {
     const doc = await this.getDocument(patientProfileId, documentId);
+    // The whole upload of a split PDF is nobody's original once one part is restricted: each part serves its own pages.
+    if (await this.docRepository.holdsRestrictedPart(documentId)) {
+      throw new Error('Document not found');
+    }
     return this.storageProvider.getDownloadSignedUrl(doc.storageKey, patientProfileId, doc.mimeType);
   }
 

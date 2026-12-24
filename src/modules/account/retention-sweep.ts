@@ -2,6 +2,7 @@ import type { PrismaClient } from '@prisma/client';
 import { runAsSystem } from '../persistence/patient-context.js';
 import { runTransaction } from '../persistence/database.js';
 import { renderStorageKey } from '../records/page-render.js';
+import { partStorageKey } from '../records/part-original.js';
 
 /**
  * EG-02 (data-protection pack): the retention sweep. A record the person deleted, or marked "Not mine", is hidden at once
@@ -59,7 +60,7 @@ async function sweepAsSystem(deps: SweepDeps): Promise<SweepResult> {
     deps.prisma.healthRecord.findMany({
       where: { deletedAt: { lt: cutoff } },
       orderBy: { deletedAt: 'asc' },
-      select: { id: true, patientProfileId: true, createdByUserId: true, patientProfile: { select: { userId: true } }, pages: { select: { documentId: true } } },
+      select: { id: true, patientProfileId: true, createdByUserId: true, patientProfile: { select: { userId: true } }, pages: { select: { documentId: true, pdfPageFrom: true, pdfPageTo: true } } },
     }),
   );
 
@@ -89,11 +90,15 @@ async function sweepAsSystem(deps: SweepDeps): Promise<SweepResult> {
       }
 
       // Files first. A failure here leaves every row in place for the next run.
+      // A split part's own original goes with its record, even while the shared upload stays for the other parts.
+      for (const p of rec.pages) {
+        if (p.pdfPageFrom && p.pdfPageTo) await deps.deleteObject(pid, partStorageKey(pid, p.documentId, p.pdfPageFrom, p.pdfPageTo));
+      }
       for (const doc of orphaned) {
         await deps.deleteObject(pid, doc.storageKey);
         result.filesDeleted += 1;
         // The cached page images of a PDF (made for the crop view) live at deterministic keys of their own.
-        for (let page = 1; page <= (doc.pageCount ?? 0); page++) await deps.deleteObject(pid, renderStorageKey(pid, doc.id, page));
+        for (const key of derivedKeys(pid, doc)) await deps.deleteObject(pid, key);
       }
 
       await runAsSystem(() =>
@@ -158,6 +163,16 @@ async function sweepAsSystem(deps: SweepDeps): Promise<SweepResult> {
  * ids and a code only.
  */
 export const ORPHAN_GRACE_HOURS = 24;
+
+/** Files made from an upload, at their deterministic keys: the page pictures and the originals of split parts (any range). */
+function derivedKeys(patientProfileId: string, doc: { id: string; pageCount: number | null }): string[] {
+  const keys: string[] = [];
+  for (let from = 1; from <= (doc.pageCount ?? 0); from++) {
+    keys.push(renderStorageKey(patientProfileId, doc.id, from));
+    for (let to = from; to <= doc.pageCount!; to++) keys.push(partStorageKey(patientProfileId, doc.id, from, to));
+  }
+  return keys;
+}
 const HOUR_MS = 3_600_000;
 
 export interface OrphanSweepResult {
@@ -207,7 +222,7 @@ async function sweepOrphansAsSystem(deps: SweepDeps): Promise<OrphanSweepResult>
   for (const doc of docs) {
     try {
       await deps.deleteObject(doc.patientProfileId, doc.storageKey);
-      for (let page = 1; page <= (doc.pageCount ?? 0); page++) await deps.deleteObject(doc.patientProfileId, renderStorageKey(doc.patientProfileId, doc.id, page));
+      for (const key of derivedKeys(doc.patientProfileId, doc)) await deps.deleteObject(doc.patientProfileId, key);
       const userId = await actorOf(doc.patientProfileId);
       await runAsSystem(() =>
         runTransaction(deps.prisma, async (tx) => {

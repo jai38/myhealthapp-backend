@@ -19,12 +19,20 @@ const MAX_CONCURRENT = 2;
 
 export interface PdfPageRenderer {
   /** `page` is 1-based and already checked against the file's page count. Returns PNG bytes. */
-  render(pdf: Buffer, page: number): Promise<Buffer>;
+  render(pdf: Buffer, page: number, options?: RenderOptions): Promise<Buffer>;
+}
+
+export interface RenderOptions {
+  format?: 'png' | 'jpeg';
+  /** The longer side of the picture in pixels. */
+  longSide?: number;
 }
 
 export class RenderUnavailableError extends Error {}
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
 
 class Gate {
   private active = 0;
@@ -46,7 +54,9 @@ export class PopplerPageRenderer implements PdfPageRenderer {
 
   constructor(private readonly binary: string = process.env.PDFTOPPM_PATH || 'pdftoppm') {}
 
-  render(pdf: Buffer, page: number): Promise<Buffer> {
+  render(pdf: Buffer, page: number, options: RenderOptions = {}): Promise<Buffer> {
+    const jpeg = options.format === 'jpeg';
+    const magic = jpeg ? JPEG_MAGIC : PNG_MAGIC;
     return this.gate.run(async () => {
       const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ayoreni-render-'));
       try {
@@ -55,16 +65,16 @@ export class PopplerPageRenderer implements PdfPageRenderer {
         await new Promise<void>((resolve, reject) => {
           execFile(
             this.binary,
-            ['-png', '-singlefile', '-f', String(page), '-l', String(page), '-scale-to', String(RENDER_LONG_SIDE_PX), input, path.join(dir, 'out')],
+            [jpeg ? '-jpeg' : '-png', '-singlefile', '-f', String(page), '-l', String(page), '-scale-to', String(options.longSide ?? RENDER_LONG_SIDE_PX), input, path.join(dir, 'out')],
             { timeout: RENDER_TIMEOUT_MS, maxBuffer: 64 * 1024, windowsHide: true },
             (err) => (err ? reject(new RenderUnavailableError('PDF page could not be rendered')) : resolve()),
           );
         });
-        const png = await fs.readFile(path.join(dir, 'out.png'));
-        if (png.length === 0 || png.length > MAX_PNG_BYTES || !png.subarray(0, 8).equals(PNG_MAGIC)) {
+        const image = await fs.readFile(path.join(dir, jpeg ? 'out.jpg' : 'out.png'));
+        if (image.length === 0 || image.length > MAX_PNG_BYTES || !image.subarray(0, magic.length).equals(magic)) {
           throw new RenderUnavailableError('PDF page could not be rendered');
         }
-        return png;
+        return image;
       } catch (err) {
         throw err instanceof RenderUnavailableError ? err : new RenderUnavailableError('PDF page could not be rendered');
       } finally {

@@ -10,6 +10,8 @@ import type { RowExtra } from './review-rules.js';
 import { providerFor, rowExtraFor, readingStatusOf, verificationOf, type ReadingStatusApi } from './reading-view.js';
 import type { Progress } from './review-rules.js';
 import { PopplerPageRenderer, renderStorageKey, RenderUnavailableError, type PdfPageRenderer } from './page-render.js';
+import { buildPartOriginal, partStorageKey } from './part-original.js';
+import { reassignTasks } from './record-tasks.js';
 
 /**
  * Plan v2 Phase 4 T1: health records. A record is one PDF (up to 10 pages) or 1 to 10 images, as ordered
@@ -338,6 +340,7 @@ export class RecordService {
     return runTransaction(this.prisma, async (tx) => {
       const changed = await tx.healthRecord.updateMany({ where: { id, patientProfileId, deletedAt: null }, data: { deletedAt: now } });
       if (changed.count !== 1) return false;
+      await reassignTasks(tx, patientProfileId, id);
       await recordAudit(tx, { userId, kind: 'DELETED', resourceId: id });
       return true;
     });
@@ -418,9 +421,21 @@ export class RecordService {
     });
     if (!page) return { ok: false, status: 404, code: 'NOT_FOUND', message: 'Page not found' };
     try {
+      // A part of a split PDF: never the whole upload, only a file of this part's own pages.
+      if (page.document.mimeType === 'application/pdf' && page.pdfPageFrom && page.pdfPageTo) {
+        const key = partStorageKey(patientProfileId, page.document.id, page.pdfPageFrom, page.pdfPageTo);
+        if (!(await this.storage.checkObjectExists(key, patientProfileId)).exists) {
+          const whole = await this.storage.getObjectBuffer(page.document.storageKey, patientProfileId);
+          const part = await buildPartOriginal(this.renderer, whole, page.pdfPageFrom, page.pdfPageTo);
+          await this.storage.putObject(key, patientProfileId, part, 'application/pdf');
+        }
+        const url = await this.storage.getDownloadSignedUrl(key, patientProfileId, 'application/pdf');
+        return { ok: true, value: { signedUrl: url, expiresInSeconds: SIGNED_URL_SECONDS, mimeType: 'application/pdf' } };
+      }
       const signedUrl = await this.storage.getDownloadSignedUrl(page.document.storageKey, patientProfileId, page.document.mimeType);
       return { ok: true, value: { signedUrl, expiresInSeconds: SIGNED_URL_SECONDS, mimeType: page.document.mimeType } };
     } catch (err) {
+      if (err instanceof RenderUnavailableError) return { ok: false, status: 503, code: 'RENDER_UNAVAILABLE', message: 'This file could not be prepared right now' };
       if (err instanceof Error && /not found/i.test(err.message)) {
         return { ok: false, status: 404, code: 'NOT_FOUND', message: 'Page not found' };
       }

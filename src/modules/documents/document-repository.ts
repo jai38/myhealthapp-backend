@@ -39,6 +39,8 @@ export interface DocumentRepository {
   delete(id: string): Promise<void>;
   /** True when the document is a page of a soft-deleted health record: its bytes are no longer served. */
   isPageOfDeletedRecord(id: string): Promise<boolean>;
+  /** True when the document was split into parts and one of them is restricted: the whole file is then never served. */
+  holdsRestrictedPart(id: string): Promise<boolean>;
 }
 
 export class PrismaDocumentRepository implements DocumentRepository {
@@ -125,6 +127,14 @@ export class PrismaDocumentRepository implements DocumentRepository {
   async isPageOfDeletedRecord(id: string): Promise<boolean> {
     const page = await this.prisma.healthRecordPage.findFirst({
       where: { documentId: id, record: { deletedAt: { not: null } } },
+      select: { id: true },
+    });
+    return page !== null;
+  }
+
+  async holdsRestrictedPart(id: string): Promise<boolean> {
+    const page = await this.prisma.healthRecordPage.findFirst({
+      where: { documentId: id, isSplitCopy: true, record: { isRestricted: true } },
       select: { id: true },
     });
     return page !== null;

@@ -31,6 +31,7 @@ Allowed types: ${DOCUMENT_TYPES.join(', ')}.
 - prescription: a doctor's order of medicines. A visit note that mainly records the visit is consultation. A discharge summary is hospitalization. A report of a lab test is laboratory_report; scans, ECG, echo are imaging_report. A bill or receipt is medical_bill.
 - genetic_report: any DNA, genetic or pharmacogenomic report. Do not read it; only name its type.
 If you cannot tell, answer "unknown". Do not guess.
+If the pages are blank, or are a broken or blurred picture with no legible words at all, answer "unreadable".
 If the file holds different documents on different pages (for example pages 1-2 a prescription and page 3 a bill), list "segments" covering pages 1..${input.pageCount} once each, in order. Otherwise leave "segments" out.
 Return ONLY a JSON object: {"type":"<type or unknown>","segments":[{"fromPage":1,"toPage":2,"type":"<type>"}]}`;
 }
@@ -56,6 +57,7 @@ Return ONLY a JSON object:
 Give every group listed below a value in "sections". Say "none" for a group only when the document clearly has no such items.
 When the page itself says there is nothing ("Nil", "None", "No medicines prescribed"), say "none" for that group and make no item for those words. Say "unreadable" when the part of the document for that group cannot be read.
 Include one item of group "details", kind "details" for the document's own details.
+If the pages are blank or nothing on them is legible, return no fields at all and say "unreadable" for every group.
 Groups, kinds and fields (use only these):
 ${describeType(type)}`;
 }

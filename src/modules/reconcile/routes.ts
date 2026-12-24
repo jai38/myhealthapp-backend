@@ -16,7 +16,7 @@ const DecisionSchema = z.discriminatedUnion('decision', [
   none('record_only'),
   none('decide_later'),
   z.object({ ...common, decision: z.literal('link'), basis, courseId: z.string().uuid() }).strict(),
-  z.object({ ...common, decision: z.literal('track'), basis, schedule: ScheduleSchema }).strict(),
+  z.object({ ...common, decision: z.literal('track'), basis, schedule: ScheduleSchema, withLineIds: z.array(z.string().uuid()).min(1).max(5).optional() }).strict(),
   z.object({ ...common, decision: z.literal('change'), basis, courseId: z.string().uuid(), schedule: ScheduleSchema }).strict(),
   z.object({ ...common, decision: z.literal('restart'), basis, courseId: z.string().uuid(), schedule: ScheduleSchema }).strict(),
   z.object({ ...common, decision: z.literal('new_course'), basis, courseId: z.string().uuid().optional(), schedule: ScheduleSchema }).strict(),
