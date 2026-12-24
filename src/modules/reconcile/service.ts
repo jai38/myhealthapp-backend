@@ -24,6 +24,7 @@ import {
   OPEN_DECISIONS,
   parseChange,
   releaseOf,
+  sameMedicine,
   sortLabels,
   type ComparisonRow,
   type CourseRegimen,
@@ -155,6 +156,8 @@ export interface ConfirmDecision {
   reason?: string | null;
   aroundDate?: string;
   reminder?: boolean;
+  /** `track` only: the other lines of the same medicine that this one schedule covers (its several doses). */
+  withLineIds?: string[];
 }
 
 export interface ConfirmBody {
@@ -202,6 +205,8 @@ interface BuiltMedicine {
   ready: boolean;
   reasons: NotReadyReason[];
   requiresDoctorCheck: boolean;
+  /** The other lines of this medicine that can be tracked with this one as one schedule with several doses; else empty. */
+  combinesWith: string[];
 }
 
 interface BuiltChange {
@@ -349,7 +354,7 @@ export class ReconcileService {
     return sha(stableStringify({ parts, extra })).slice(0, 32);
   }
 
-  private build(type: DocumentType, record: { id: string; documentDate: Date | null; savedAt: Date }, readingItems: readonly ItemRow[], ctx: MatchContext | null, readingStatus: string, providerLabel: string | null): Built {
+  private build(type: DocumentType, record: { id: string; documentDate: Date | null; savedAt: Date }, readingItems: readonly ItemRow[], ctx: MatchContext | null, readingStatus: string, providerLabel: string | null, resolved: ReadonlySet<string>): Built {
     const items = readingItems.filter((i) => i.state !== 'removed');
     const medicineItems = items.filter((i) => i.groupKey === MEDICINE_GROUP && i.kind === 'medicine');
     const documentDate = record.documentDate ? dateToIso(record.documentDate) : null;
@@ -359,6 +364,16 @@ export class ReconcileService {
       const k = n && effectiveValue(n) ? matchKey(effectiveValue(n)!) : '';
       if (k) keyCount.set(k, (keyCount.get(k) ?? 0) + 1);
     }
+
+    // Stop and hold instructions (v1.1): explicit wording only, and only once the person confirmed the item.
+    const changeItems = items.filter((i) => isChecked(i.state) && (i.groupKey === 'medicine_changes' || (CHANGE_SCAN_KINDS.has(i.kind) && i.groupKey !== MEDICINE_GROUP)));
+    const instructions = changeItems.flatMap((item) => {
+      const text = fieldOut(item, 'text').value ?? item.asWritten ?? '';
+      const parsed = parseChange(text);
+      return parsed ? [{ item, text, parsed }] : [];
+    });
+    // Instructions the person has not resolved. Resolved: they kept the medicine as it is, after checking with their doctor.
+    const open = instructions.filter((c) => !resolved.has(c.item.id));
 
     const medicines: BuiltMedicine[] = medicineItems.map((item) => {
       const fields: Record<string, FieldOut> = {};
@@ -427,6 +442,8 @@ export class ReconcileService {
         if (newer && documentDate && newer.documentDate > documentDate) labels.push({ code: 'older_prescription', kind: 'status', newerRecordId: newer.recordId, newerDocumentDate: newer.documentDate });
       }
       if (looksLikeTaper(frequency, fields.duration!.value, fields.instructions!.value, fields.amount!.value)) labels.push({ code: 'changing_dose', kind: 'status' });
+      const disagrees = open.filter((c) => sameMedicine(c.parsed.medicine, name));
+      if (disagrees.length > 0) labels.push({ code: 'instructions_disagree', kind: 'safety', lineIds: disagrees.map((c) => c.item.id) });
       if (asNeeded) labels.push({ code: 'as_needed', kind: 'status' });
       if (injection) labels.push({ code: 'prescribed_not_given_yet', kind: 'status' });
       if (key && (keyCount.get(key) ?? 0) > 1) labels.push({ code: 'several_instructions', kind: 'status', lineIds: medicineItems.filter((o) => { const n = fieldOf(o, 'medicineName'); return n && effectiveValue(n) && matchKey(effectiveValue(n)!) === key; }).map((o) => o.id) });
@@ -434,25 +451,23 @@ export class ReconcileService {
       const sorted = sortLabels(labels);
       const codes = sorted.map((l) => l.code);
       const currentUseNeeded = ready && ctx ? needsCurrentUse({ labels: codes, primary: primaryKind }) : false;
-      const basis = this.basisOf(matches, { allergies: allergyMatches.map((a) => a.id).sort(), unavailable: !ctx, newer: Boolean(codes.includes('older_prescription')) });
+      const basis = this.basisOf(matches, { allergies: allergyMatches.map((a) => a.id).sort(), unavailable: !ctx, newer: Boolean(codes.includes('older_prescription')), ...(disagrees.length > 0 ? { disagrees: true } : {}) });
       const allowed = ready
-        ? allowedDecisions({ kind: 'medicine', labels: codes, hasLiveMatch: matches.some((c) => c.status === 'ACTIVE' || c.status === 'PAUSED'), primary: primaryKind, matchingOk: Boolean(ctx) })
+        ? allowedDecisions({ kind: 'medicine', labels: codes, hasLiveMatch: matches.some((c) => c.status === 'ACTIVE' || c.status === 'PAUSED'), primary: primaryKind, matchingOk: Boolean(ctx), hasTracked: ctx?.courses.some((c) => c.status === 'ACTIVE' || c.status === 'PAUSED') })
         : (['record_only', 'decide_later'] as Decision[]);
       return {
         item, name, fields, regimen, injection, matches, primary, primaryKind, labels: sorted, allowed,
         allergyMatches, currentUseNeeded, basis, rows, ready, reasons,
         requiresDoctorCheck: codes.includes('different_instructions_other_doctor'),
+        combinesWith: [],
       };
     });
+    combineDoses(medicines);
 
-    // Stop and hold instructions (v1.1): explicit wording only, and only once the person confirmed the item.
-    const changeItems = items.filter((i) => isChecked(i.state) && (i.groupKey === 'medicine_changes' || (CHANGE_SCAN_KINDS.has(i.kind) && i.groupKey !== MEDICINE_GROUP)));
     const changes: BuiltChange[] = [];
-    for (const item of changeItems) {
-      const text = fieldOut(item, 'text').value ?? item.asWritten ?? '';
-      const parsed = parseChange(text);
-      if (!parsed) continue;
+    for (const { item, text, parsed } of instructions) {
       const key = matchKey(parsed.medicine);
+      const disagree = medicines.some((m) => sameMedicine(parsed.medicine, m.name));
       const live = ctx ? ctx.courses.filter((c) => c.status === 'ACTIVE' || c.status === 'PAUSED') : [];
       const equalLive = live.filter((c) => c.key === key);
       const equalFinished = ctx ? ctx.courses.filter((c) => c.key === key && (c.status === 'DISCONTINUED' || c.status === 'COMPLETED')) : [];
@@ -468,13 +483,13 @@ export class ReconcileService {
       } else if (equalFinished.length > 0) {
         matchState = 'already_stopped';
         matched = equalFinished.sort((a, b) => b.row.updatedAt.getTime() - a.row.updatedAt.getTime())[0];
-      } else if (live.length > 0) {
+      } else if (live.length > 0 && (!disagree || live.some((c) => sameMedicine(parsed.medicine, c.row.nameAsWritten)))) {
+        // When the document itself names the medicine, other medicines are not offered: only ones of that name.
         matchState = 'ask';
-        candidates = live;
+        candidates = disagree ? live.filter((c) => sameMedicine(parsed.medicine, c.row.nameAsWritten)) : live;
       } else {
         matchState = 'not_tracked';
       }
-      const disagree = medicines.some((m) => key !== '' && matchKey(m.name) === key);
       const labels: Label[] = [{ code: parsed.action === 'stop' ? 'summary_says_stop' : 'summary_says_hold', kind: 'status' }];
       if (disagree) labels.push({ code: 'instructions_disagree', kind: 'safety' });
       if (!ctx) labels.push({ code: 'matching_unavailable', kind: 'safety' });
@@ -518,7 +533,8 @@ export class ReconcileService {
       ctx = null;
     }
     const providerLabel = providerOf(type, reading.items.map((i) => ({ group: i.groupKey, kind: i.kind, state: i.state, fields: i.fields })));
-    const built = this.build(type, { id: record.id, documentDate: record.documentDate, savedAt: record.savedAt }, reading.items, ctx, reading.status, providerLabel);
+    const resolved = new Set(loaded.decisions.filter((d) => d.checkedWithDoctor && (d.decision === 'keep_existing' || d.decision === 'record_only')).map((d) => d.itemId));
+    const built = this.build(type, { id: record.id, documentDate: record.documentDate, savedAt: record.savedAt }, reading.items, ctx, reading.status, providerLabel, resolved);
     return { loaded, type, built, ctx, providerLabel };
   }
 
@@ -561,7 +577,7 @@ export class ReconcileService {
         asNeeded: m.regimen.asNeeded,
         ready: m.ready,
         ...(m.ready ? {} : { reasons: m.reasons }),
-        labels: m.labels,
+        labels: m.labels.map((l) => (l.code === 'several_instructions' ? { ...l, combinable: m.combinesWith.length > 0 } : l)),
         hasSafetyLabel: alert,
         allowedDecisions: m.allowed,
         ...(m.allergyMatches.length > 0
@@ -690,7 +706,7 @@ export class ReconcileService {
     }
     const rows = await this.prisma.recordTask.findMany({
       // T5-21: a task follows a live record; one from a deleted record is not listed.
-      where: { patientProfileId: pid, status: 'planned', record: { deletedAt: null }, ...(opts.recordId ? { recordId: opts.recordId } : {}) },
+      where: { patientProfileId: pid, status: 'planned', record: { deletedAt: null }, ...(opts.recordId ? { OR: [{ recordId: opts.recordId }, { decisions: { some: { recordId: opts.recordId } } }] } : {}) },
       orderBy: [{ aroundDate: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }],
     });
     return { ok: true, value: rows.map(taskView) };
@@ -759,6 +775,11 @@ export class ReconcileService {
     const decisions = new Map(r.loaded.decisions.map((d) => [d.itemId, d]));
     const seen = new Set<string>();
     for (const d of body.decisions) {
+      if (d.withLineIds?.some((id) => body.decisions.some((o) => o.lineId === id))) {
+        results.push({ lineId: d.lineId, decision: d.decision, status: 'rejected', code: 'DUPLICATE_LINE', message: 'One decision for each line' });
+        seen.add(d.lineId);
+        continue;
+      }
       if (seen.has(d.lineId)) {
         results.push({ lineId: d.lineId, decision: d.decision, status: 'rejected', code: 'DUPLICATE_LINE', message: 'One decision for each line' });
         continue;
@@ -818,7 +839,13 @@ export class ReconcileService {
     const allowed: Decision[] = med ? med.allowed : chg ? chg.allowed : ['add_to_plan', 'record_only', 'decide_later'];
     if (!allowed.includes(d.decision)) {
       const why = med?.labels.find((l) => isSafety(l.code))?.code ?? med?.labels.find((l) => l.code === 'changing_dose')?.code;
-      return rejected(why ? why.toUpperCase() : 'DECISION_NOT_ALLOWED', why === 'reaction_on_record' ? 'A reaction is recorded for this medicine. Record it only, or decide later' : 'That choice is not available for this line');
+      const message =
+        why === 'reaction_on_record'
+          ? 'A reaction is recorded for this medicine. Record it only, or decide later'
+          : why === 'instructions_disagree'
+            ? 'This document also says to stop or hold this medicine. Check with your doctor, then resolve that instruction first'
+            : 'That choice is not available for this line';
+      return rejected(why ? why.toUpperCase() : 'DECISION_NOT_ALLOWED', message);
     }
     if (med && !ctx && d.decision !== 'record_only' && d.decision !== 'decide_later') return rejected('MATCHING_UNAVAILABLE', "We couldn't compare with your medicines. Try again");
 
@@ -905,7 +932,33 @@ export class ReconcileService {
           if (!med || med.injection) return rejected('DECISION_NOT_ALLOWED', 'That choice is not available for this line');
           if (!d.schedule) return rejected('SCHEDULE_REQUIRED', 'Choose the times yourself. They are never filled in for you');
           if (med.regimen.asNeeded && !d.schedule.asNeeded) return rejected('AS_NEEDED_SCHEDULE', 'A when-needed medicine has no times. Track it as needed');
+          const others: BuiltMedicine[] = [];
+          for (const id of new Set(d.withLineIds ?? [])) {
+            const o = built.medicines.find((x) => x.item.id === id);
+            if (!o || !med.combinesWith.includes(id) || !o.allowed.includes('track')) return rejected('LINES_NOT_COMBINABLE', 'These lines cannot be one schedule. Track them on their own, or decide later');
+            const before = await tx.reconcileDecision.findUnique({ where: { recordId_itemId: { recordId, itemId: id } } });
+            if (before && !OPEN_DECISIONS.has(before.decision as Decision)) return conflict('ALREADY_APPLIED', 'One of these lines was already decided');
+            others.push(o);
+          }
           const s = this.medicines.normalizeSchedule(d.schedule, now, {});
+          if (others.length > 0) {
+            if (prior && !OPEN_DECISIONS.has(prior.decision as Decision)) return conflict('ALREADY_APPLIED', 'This line was already decided');
+            const all = [med, ...others];
+            const amounts = all.map((m) => verified(m.fields.amount!));
+            const sameAmount = new Set(amounts.map((a) => (a === null ? null : foldName(a)))).size === 1;
+            // Different amounts: the person says which amount is at which time. They are never matched to times here.
+            if (!sameAmount && (s.asNeeded || s.timesOfDay.some((t) => !s.timeAmounts?.[t]))) return rejected('DOSE_AMOUNTS_REQUIRED', 'Say the amount for each time. They are never filled in for you');
+            if (s.timesOfDay.length < 2) return rejected('DOSE_TIMES_REQUIRED', 'Choose a time for each dose');
+            const instructions = [...new Set(all.map((m) => verified(m.fields.instructions!)).filter((x): x is string => Boolean(x)))].join('; ') || null;
+            const id = await this.medicines.createCourseIn(tx, userId, pid, { ...detailsOf(med), amountPerDose: sameAmount ? amounts[0]! : null, instructions }, s, { source: 'PRESCRIBED', suggestedBy: 'DOCTOR', route: verified(med.fields.route!) });
+            await save({ courseId: id });
+            for (const o of others) {
+              const common = { decision: 'track', courseId: id, taskId: null, checkedWithDoctor: false, ...(currentUse ? { currentUse: currentUse.current_use, currentUseAt: currentUse.at } : {}) };
+              await tx.reconcileDecision.upsert({ where: { recordId_itemId: { recordId, itemId: o.item.id } }, create: { patientProfileId: pid, recordId, itemId: o.item.id, ...common }, update: common });
+              await recordReconcileAudit(tx, { userId, kind: 'TRACKED', resourceId: o.item.id });
+            }
+            return ok({ courseId: id });
+          }
           if (prior?.decision === 'record_only' && prior.courseId) {
             // Upgrade the "Prescribed, not started" course made earlier from this line.
             const c = await loadCourse(prior.courseId);
@@ -1031,6 +1084,31 @@ function finish(recordId: string, results: LineResult[]): ConfirmResult {
     allApplied: summary.conflicts + summary.rejected + summary.failed === 0,
     needsReview: results.filter((r) => r.status === 'conflict' || r.status === 'rejected').map((r) => r.lineId),
   };
+}
+
+/**
+ * Several lines of one new medicine ("1 tablet in the morning", "2 tablets at night") can be one schedule with several
+ * doses when they differ only in amount, timing and instructions, and nothing about any of them needs a closer look.
+ * Otherwise they stay separate lines.
+ */
+function combineDoses(medicines: BuiltMedicine[]): void {
+  const groups = new Map<string, BuiltMedicine[]>();
+  for (const m of medicines) {
+    const key = matchKey(m.name);
+    if (key) (groups.get(key) ?? groups.set(key, []).get(key)!).push(m);
+  }
+  const same = (m: BuiltMedicine) => JSON.stringify(['strength', 'form', 'route', 'duration'].map((k) => foldName(m.fields[k]!.value ?? '')).concat(m.regimen.release ?? ''));
+  for (const lines of groups.values()) {
+    if (lines.length < 2) continue;
+    const fits = lines.every(
+      (m) =>
+        m.ready && !m.injection && !m.regimen.asNeeded && m.primaryKind === 'none' && m.allowed.includes('track') &&
+        !m.labels.some((l) => isSafety(l.code) || l.code === 'changing_dose') &&
+        ['strength', 'form', 'route', 'duration'].every((k) => m.fields[k]!.state !== 'unverified'),
+    );
+    if (!fits || new Set(lines.map(same)).size !== 1) continue;
+    for (const m of lines) m.combinesWith = lines.filter((o) => o !== m).map((o) => o.item.id);
+  }
 }
 
 function detailsOf(m: BuiltMedicine): DetailsInput {

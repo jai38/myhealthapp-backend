@@ -29,7 +29,7 @@ export function describeFailure(err: unknown): FailureCode {
   if (err instanceof ZodError || /invalid json|returned no text/i.test(message)) return 'INVALID_OUTPUT';
   if (/timed out|timeout/i.test(message)) return 'TIMEOUT';
   if (/429|rate limit/i.test(message)) return 'RATE_LIMIT';
-  if (/not found in storage|Forbidden: Storage key|exceeded maximum size/i.test(message)) return 'UNREADABLE_FILE';
+  if (/not found in storage|Forbidden: Storage key|exceeded maximum size|nothing could be read/i.test(message)) return 'UNREADABLE_FILE';
   return 'PROVIDER_ERROR';
 }
 

@@ -3,6 +3,7 @@ import { Prisma, type PrismaClient } from '@prisma/client';
 import { runTransaction } from '../persistence/database.js';
 import { assertFresh, type IfMatch } from '../../middleware/if-match.js';
 import { DOCUMENT_TYPES, allFieldKeys, groupDef, isPersonField, kindDef, typeDef, type DocumentType } from '../ai-extraction/document-types.js';
+import { reassignTasks } from './record-tasks.js';
 import { recordAudit, type RecordAuditKind } from './audit.js';
 import { ReadingService, syncRecord } from './reading-service.js';
 import {
@@ -213,7 +214,7 @@ export class ReviewService {
         patientProfileId: pid,
         userId,
         requestedType: typeOrNull(record.documentType),
-        carry: cur ? { suggestedType: cur.suggestedType, typeUncertain: cur.typeUncertain } : undefined,
+        carry: cur ? { suggestedType: cur.suggestedType, typeUncertain: cur.typeUncertain, mixedSegments: cur.mixedSegments } : undefined,
       });
       if (created.needsJob) kicks.push(created.id);
       await syncRecord(tx, recordId);
@@ -670,6 +671,7 @@ export class ReviewService {
     return runTransaction(this.prisma, async (tx) => {
       const changed = await tx.healthRecord.updateMany({ where: { id: recordId, patientProfileId: pid, deletedAt: null }, data: { deletedAt: new Date() } });
       if (changed.count !== 1) return false;
+      await reassignTasks(tx, pid, recordId);
       await recordAudit(tx, { userId, kind: 'NOT_MINE', resourceId: recordId });
       return true;
     });

@@ -4,9 +4,13 @@ import {
   emptyDetailsItem,
   normalizeClassification,
   normalizeExtraction,
+  readNothing,
   type ReadingOutput,
 } from './reading-output.js';
 import type { ReadingInput, ReadingProvider } from './provider.js';
+
+/** Mapped to the UNREADABLE_FILE failure code by describeFailure. */
+export const UNREADABLE_PAGES = 'Nothing could be read from the pages';
 
 /**
  * One reading, start to finish (D2): classify, then read the content for the type. The same function runs
@@ -25,7 +29,9 @@ export async function runReading(
   let uncertain = false;
 
   if (!type) {
-    const cls = normalizeClassification(await provider.classify(input), input.pageCount);
+    const answer = await provider.classify(input);
+    if ((answer as { type?: unknown } | null)?.type === 'unreadable') throw new Error(UNREADABLE_PAGES);
+    const cls = normalizeClassification(answer, input.pageCount);
     if (cls.segments) {
       return { suggestedType: null, typeUncertain: false, segments: cls.segments, extractedType: null, contentRead: false, sections: {}, items: [] };
     }
@@ -44,6 +50,9 @@ export async function runReading(
     };
   }
 
-  const { sections, items } = normalizeExtraction(type, await provider.extract(input, type), input.pageCount);
+  const raw = await provider.extract(input, type);
+  const { sections, items } = normalizeExtraction(type, raw, input.pageCount);
+  // Blank or broken pages fail the reading (UNREADABLE_FILE), so nobody is offered "no medicines" for them.
+  if (readNothing(raw, items)) throw new Error(UNREADABLE_PAGES);
   return { suggestedType: type, typeUncertain: uncertain, segments: null, extractedType: type, contentRead: true, sections, items };
 }

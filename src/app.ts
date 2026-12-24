@@ -420,6 +420,7 @@ export const createApp = (options?: AppOptions): Express => {
     options?.documentService ?? new DocumentService(storageProvider, docRepo, new PrismaExactCopyFinder(getPrismaClient()));
 
   const readingService = new ReadingService(getPrismaClient(), storageProvider, {
+    renderer: options?.pageRenderer,
     provider: readingProvider,
     dispatcher: readingDispatcher,
     autoStart: options?.readingAutoStart,

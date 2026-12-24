@@ -331,6 +331,26 @@ export function normalizeExtraction(type: DocumentType, raw: unknown, pageCount:
   return { sections, items: withDetails };
 }
 
+/**
+ * T04-18, rule 13: whether nothing at all was read: no field, no line, and no words anywhere saying "none". A blank or
+ * broken page looks like this, and a model may still answer "none" for its sections. That is unreadable, never "none".
+ */
+export function readNothing(raw: unknown, items: readonly ExtractedItem[]): boolean {
+  if (items.some((i) => i.asWritten !== null || i.fields.some((f) => f.asWritten !== null || f.readValue !== null))) return false;
+  const root = asObject(raw) ?? {};
+  const rawItems = Array.isArray(root.items) ? root.items : [];
+  return !rawItems.some((entry) => {
+    const o = asObject(entry);
+    if (!o) return false;
+    const fields = Array.isArray(o.fields) ? fieldsFromList(o.fields) : (asObject(o.fields) ?? {});
+    const texts = [o.line, o.asWritten, ...Object.values(fields).map((v) => (asObject(v) ? (asObject(v)!.text ?? asObject(v)!.value) : v))];
+    return texts.some((t) => {
+      const c = clean(t);
+      return c !== null && SAYS_NONE.test(c);
+    });
+  });
+}
+
 /** The model may list fields as [{ key, text, unclear }] instead of an object. */
 function fieldsFromList(list: unknown[]): Record<string, unknown> {
   const out: Record<string, unknown> = {};

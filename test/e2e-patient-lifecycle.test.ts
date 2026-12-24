@@ -121,12 +121,13 @@ describe('Phase 6 End-to-End Validation: Complete Patient Workflow & Release Rea
     const created = await request(app)
       .post('/api/v1/courses')
       .set('Authorization', tokenA)
-      .send({ kind: 'medicine', nameAsWritten: 'Tab Testmed A 500 mg', instructions: 'Take after meals', schedule: { times: ['08:00', '20:00'] } });
+      // 00:00 has always passed, so the dose marked Taken below is never in the future, whatever the time of day.
+      .send({ kind: 'medicine', nameAsWritten: 'Tab Testmed A 500 mg', instructions: 'Take after meals', schedule: { times: ['00:00', '20:00'] } });
     expect(created.status).toBe(201);
     const med = created.body.data;
     expect(med.status).toBe('ACTIVE');
     expect(med.instructions).toBe('Take after meals');
-    expect(med.schedule.times).toEqual(['08:00', '20:00']);
+    expect(med.schedule.times).toEqual(['00:00', '20:00']);
 
     // 10. The person marks a dose taken (the only way it becomes Taken)
     const today = await request(app).get('/api/v1/today').set('Authorization', tokenA);

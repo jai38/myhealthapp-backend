@@ -11,6 +11,8 @@ import type { ReadingDispatcher, ReadingResultMessage, ReadingWorkMessage, Failu
 import { emptyDetailsItem, reparseReadingOutput, type ReadingOutput } from '../ai-extraction/reading-output.js';
 import { typeDef, isDocumentType, type DocumentType } from '../ai-extraction/document-types.js';
 import { recordAudit } from './audit.js';
+import { PopplerPageRenderer, type PdfPageRenderer } from './page-render.js';
+import { ensurePartOriginal } from './part-original.js';
 import { computeVerification, documentDateOf } from './review-rules.js';
 import { notifyReadingFailed, notifyReadingRead } from '../notifications/events.js';
 import { itemsAsLike, sectionsOf, typeOrNull, type ReadingRow } from './reading-view.js';
@@ -39,6 +41,8 @@ export interface ReadingServiceOptions {
   /** Tests that drive reading by hand turn the automatic start off. */
   autoStart?: boolean;
   log?: (line: string) => void;
+  /** Draws a split part's own pages, which is all the provider is sent for it. */
+  renderer?: PdfPageRenderer;
 }
 
 export interface NewReading {
@@ -48,13 +52,14 @@ export interface NewReading {
   /** The confirmed type, or null to classify first. */
   requestedType: DocumentType | null;
   /** A reading made for a confirmed type keeps the earlier suggestion for 3B. */
-  carry?: { suggestedType: string | null; typeUncertain: boolean };
+  carry?: { suggestedType: string | null; typeUncertain: boolean; mixedSegments?: Prisma.JsonValue };
 }
 
 export class ReadingService {
   private readonly inflight = new Set<Promise<void>>();
   private readonly autoStart: boolean;
   private readonly log: (line: string) => void;
+  private readonly renderer: PdfPageRenderer;
 
   constructor(
     private readonly prisma: PrismaClient,
@@ -63,6 +68,7 @@ export class ReadingService {
   ) {
     this.autoStart = options.autoStart ?? true;
     this.log = options.log ?? (() => {});
+    this.renderer = options.renderer ?? new PopplerPageRenderer();
   }
 
   get providerName(): string {
@@ -140,14 +146,17 @@ export class ReadingService {
 
   async createReading(tx: Tx, input: NewReading): Promise<{ id: string; needsJob: boolean }> {
     const id = crypto.randomUUID();
-    const genetic = input.requestedType !== null && !typeDef(input.requestedType).contentRead;
+    const { readingDeclined: declined, isRestricted } = await tx.healthRecord.findUniqueOrThrow({ where: { id: input.recordId }, select: { readingDeclined: true, isRestricted: true } });
+    // CLR-08: a genetic report, or any record kept restricted, is never sent to the provider. With a type confirmed the
+    // person types the details; with none, they choose the type themselves.
+    const closed = isRestricted || (input.requestedType !== null && !typeDef(input.requestedType).contentRead);
+    const manual = closed && input.requestedType !== null;
     // D7: with AI reading off, nothing is queued. The reading is made already failed (AI_READING_OFF), which is the state
     // the existing "Save Without Reading" path works from: the person types the details themselves.
     // A record the person asked not to be read is never queued either; it carries no failure code, so "Try Again"
     // (POST /records/:id/read) stays available.
-    const { readingDeclined: declined } = await tx.healthRecord.findUniqueOrThrow({ where: { id: input.recordId }, select: { readingDeclined: true } });
-    const off = !genetic && !declined && !(await this.aiReadingOn(tx, input.userId, input.patientProfileId));
-    const skip = !genetic && (declined || off);
+    const off = !closed && !declined && !(await this.aiReadingOn(tx, input.userId, input.patientProfileId));
+    const skip = !closed && (declined || off);
     const now = new Date();
     await tx.recordReading.create({
       data: {
@@ -155,24 +164,25 @@ export class ReadingService {
         recordId: input.recordId,
         patientProfileId: input.patientProfileId,
         requestedByUserId: input.userId,
-        status: genetic ? 'read' : skip ? 'failed' : 'queued',
+        status: closed ? 'read' : skip ? 'failed' : 'queued',
         requestedType: input.requestedType,
-        suggestedType: input.carry?.suggestedType ?? (genetic ? input.requestedType : null),
+        suggestedType: input.carry?.suggestedType ?? (manual ? input.requestedType : null),
         typeUncertain: input.carry?.typeUncertain ?? false,
-        extractedType: genetic ? input.requestedType : null,
+        extractedType: manual ? input.requestedType : null,
+        ...(closed && !manual && input.carry?.mixedSegments ? { mixedSegments: input.carry.mixedSegments as Prisma.InputJsonValue } : {}),
         contentRead: false,
         providerName: this.providerName,
         failureCode: off ? 'AI_READING_OFF' : null,
-        completedAt: genetic || skip ? now : null,
+        completedAt: closed || skip ? now : null,
       },
     });
-    if (genetic && input.requestedType) {
+    if (manual && input.requestedType) {
       await this.writeItems(tx, { id, recordId: input.recordId, patientProfileId: input.patientProfileId }, [emptyDetailsItem(input.requestedType)]);
       await tx.healthRecord.update({ where: { id: input.recordId }, data: { isRestricted: true } });
-    } else if (!skip) {
+    } else if (!closed && !skip) {
       await recordAudit(tx, { userId: input.userId, kind: 'READING_QUEUED', resourceId: input.recordId });
     }
-    return { id, needsJob: !genetic && !skip };
+    return { id, needsJob: !closed && !skip };
   }
 
   /** Starts a created reading after its transaction committed. Never throws. */
@@ -212,22 +222,18 @@ export class ReadingService {
 
       const first = record.pages[0]?.document;
       const isPdf = first?.mimeType === 'application/pdf';
-      const page = record.pages[0];
-      const pageCount = isPdf ? (first?.pageCount ?? 1) : record.pages.length;
-      const pageRange = isPdf && page?.pdfPageFrom && page.pdfPageTo ? { from: page.pdfPageFrom, to: page.pdfPageTo } : undefined;
+      const part = splitPartOf(record.pages);
+      const pageCount = part ? part.to - part.from + 1 : isPdf ? (first?.pageCount ?? 1) : record.pages.length;
       const requestedType = isDocumentType(reading.requestedType) ? reading.requestedType : null;
+      // A part of a split PDF is read from a file of its own pages: the upload, with the other parts, is never sent.
+      const sources = async () =>
+        part
+          ? [{ mimeType: 'application/pdf' as const, storageKey: await ensurePartOriginal(this.storage, this.renderer, patientProfileId, part) }]
+          : record.pages.map((p) => ({ storageKey: p.document.storageKey, mimeType: p.document.mimeType as 'image/jpeg' | 'image/png' | 'application/pdf' }));
 
       if (this.options.dispatcher) {
-        const message: ReadingWorkMessage = {
-          version: 2,
-          readingId,
-          patientProfileId,
-          requestedType,
-          pageCount,
-          ...(pageRange ? { pageRange } : {}),
-          pages: record.pages.map((p) => ({ storageKey: p.document.storageKey, mimeType: p.document.mimeType as 'image/jpeg' | 'image/png' | 'application/pdf' })),
-        };
         try {
+          const message: ReadingWorkMessage = { version: 2, readingId, patientProfileId, requestedType, pageCount, pages: await sources() };
           await this.options.dispatcher.dispatch(message);
         } catch {
           // Back to queued: the sweep sends it again.
@@ -257,8 +263,8 @@ export class ReadingService {
       let result: ReadingResultMessage;
       try {
         const pages: ReadingInput['pages'] = [];
-        for (const p of record.pages) pages.push({ mimeType: p.document.mimeType, data: await this.storage.getObjectBuffer(p.document.storageKey, patientProfileId) });
-        const payload = await runReading(provider, { pages, pageCount, pageRange }, requestedType);
+        for (const p of await sources()) pages.push({ mimeType: p.mimeType, data: await this.storage.getObjectBuffer(p.storageKey, patientProfileId) });
+        const payload = await runReading(provider, { pages, pageCount }, requestedType);
         result = { version: 2, readingId, patientProfileId, outcome: 'SUCCEEDED', payload };
       } catch (err) {
         if (err === cancelled) return;
@@ -297,7 +303,8 @@ export class ReadingService {
             return true;
           }
           const first = record.pages[0]?.document;
-          const pageCount = first?.mimeType === 'application/pdf' ? (first.pageCount ?? 1) : record.pages.length;
+          const part = splitPartOf(record.pages);
+          const pageCount = part ? part.to - part.from + 1 : first?.mimeType === 'application/pdf' ? (first.pageCount ?? 1) : record.pages.length;
 
           let output: ReadingOutput | null = null;
           let failure: FailureCode | null = null;
@@ -306,6 +313,8 @@ export class ReadingService {
           } else {
             try {
               output = reparseReadingOutput(message.payload, pageCount);
+              // The provider numbered the part's pages from 1; items keep the upload's page numbers, as `render` takes them.
+              if (part) output.items = output.items.map((i) => (i.sourcePage === null ? i : { ...i, sourcePage: i.sourcePage + part.from - 1 }));
               // A reading made for a confirmed type must be for that type.
               if (reading.requestedType && output.extractedType !== reading.requestedType) failure = 'INVALID_OUTPUT';
             } catch {
@@ -338,7 +347,9 @@ export class ReadingService {
           });
           await this.writeItems(tx, { id: reading.id, recordId: record.id, patientProfileId: record.patientProfileId }, output.items);
           // Genetic is private by default from the moment it is suggested (CLR-08).
-          if (output.suggestedType && !typeDef(output.suggestedType).contentRead && !record.isRestricted) {
+          // So is a mixed file with a genetic part: kept as one record it is never read for content (split parts get their own).
+          const suggested = [output.suggestedType, ...(output.segments ?? []).map((x) => x.type)];
+          if (suggested.some((t) => t !== null && !typeDef(t).contentRead) && !record.isRestricted) {
             await tx.healthRecord.update({ where: { id: record.id }, data: { isRestricted: true } });
           }
           await recordAudit(tx, { userId: reading.requestedByUserId, kind: 'READ', resourceId: record.id, patientProfileId: record.patientProfileId });
@@ -441,6 +452,13 @@ export class ReadingService {
       return n;
     });
   }
+}
+
+/** The page range of a record that is one part of a split PDF; null for any other record. */
+function splitPartOf(pages: ReadonlyArray<{ pdfPageFrom: number | null; pdfPageTo: number | null; document: { id: string; storageKey: string; mimeType: string } }>): { documentId: string; sourceKey: string; from: number; to: number } | null {
+  const p = pages[0];
+  if (!p || p.document.mimeType !== 'application/pdf' || !p.pdfPageFrom || !p.pdfPageTo) return null;
+  return { documentId: p.document.id, sourceKey: p.document.storageKey, from: p.pdfPageFrom, to: p.pdfPageTo };
 }
 
 /**

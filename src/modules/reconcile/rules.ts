@@ -153,13 +153,15 @@ export interface ChangeInstruction {
   medicine: string;
 }
 
+/** Bullets, dashes, tick boxes and list numbers or letters printed before a line ("- ", "• ", "1. ", "(a) "). */
+const LIST_MARKER = /^(?:\s*(?:[-–—−•●▪■◦‣⁃·*>→➤✓✔☐□]+|\(?(?:\d{1,2}|[a-z]|[ivx]{1,4})\)|(?:\d{1,2}|[a-z]|[ivx]{1,4})[.)](?=\s)))+\s*/i;
 const CHANGE = /^\s*(?:please\s+)?(stop|discontinue|withhold|hold|do not (?:take|continue|give))\s+(?:taking\s+)?(.+?)\s*$/i;
 const CUT = /\s+(?:until|till|if|when|for|and|but|after|before|while|during)\b|[,;.(]|\s[-–—]\s/i;
 
 /** "Stop Aspirin" or "Hold Metformin until review": explicit instructions only. The wording stays as written. */
 export function parseChange(text: string | null | undefined): ChangeInstruction | null {
   if (!text) return null;
-  const m = text.match(CHANGE);
+  const m = text.replace(LIST_MARKER, '').match(CHANGE);
   if (!m) return null;
   const rest = m[2]!;
   const cut = rest.search(CUT);
@@ -167,6 +169,16 @@ export function parseChange(text: string | null | undefined): ChangeInstruction 
   if (!medicine || foldName(medicine).length < 3) return null;
   const verb = m[1]!.toLowerCase();
   return { action: verb === 'hold' || verb === 'withhold' ? 'hold' : 'stop', medicine };
+}
+
+/**
+ * Whether a stop or hold line means this medicine line. Its words may carry the strength ("Testmed T 5 mg"), which is
+ * set aside. Only used to block tracking and to say the document disagrees with itself, never to link or stop anything.
+ */
+export function sameMedicine(changeMedicine: string, lineName: string): boolean {
+  const bare = (t: string) => matchKey(t.replace(/\b\d+(?:\.\d+)?\s*(?:mg|mcg|µg|g|ml|iu|units?|%)(?![a-z])/gi, ' ').replace(/\b(?:tab|tablets?|cap|capsules?|syrup|inj)\b\.?/gi, ' '));
+  const key = matchKey(lineName);
+  return key !== '' && (matchKey(changeMedicine) === key || bare(changeMedicine) === bare(lineName));
 }
 
 // ------------------------------------------------------------------------------------------------ comparison
@@ -255,6 +267,8 @@ export interface DecisionFacts {
   primary: 'none' | 'active' | 'paused' | 'finished';
   /** Matching worked. */
   matchingOk: boolean;
+  /** The person tracks (active or paused) some medicine they could say this line is, whatever its name. */
+  hasTracked?: boolean;
 }
 
 /**
@@ -272,6 +286,8 @@ export function allowedDecisions(f: DecisionFacts): Decision[] {
   }
   const limited: Decision[] = ['record_only', 'decide_later'];
   if (!f.matchingOk || f.labels.includes('matching_unavailable')) return limited;
+  // The same document says to take it and to stop or hold it: nothing is tracked until the person resolves that.
+  if (f.labels.includes('instructions_disagree')) return limited;
   if (f.labels.includes('reaction_on_record') || f.labels.includes('changing_dose')) return limited;
   if (f.labels.includes('prescribed_not_given_yet')) return ['add_to_plan', 'record_only', 'decide_later'];
 
@@ -296,6 +312,9 @@ export function allowedDecisions(f: DecisionFacts): Decision[] {
     menu = menu.filter((d) => d !== 'change' && d !== 'restart' && d !== 'new_course' && d !== 'link');
     if (f.primary === 'none' && !menu.includes('track')) menu.unshift('track');
   }
+  // Nothing matched by name: the person may still say it is one they track ("This is the same as..."). Linking changes
+  // nothing on that medicine; which one is theirs to choose.
+  if (f.primary === 'none' && f.hasTracked) menu.splice(1, 0, 'link');
   // The person's other doctor disagrees with what they track: no change until they say they checked (enforced on confirm).
   if (f.labels.includes('different_instructions_other_doctor') && !menu.includes('keep_existing')) menu.splice(1, 0, 'keep_existing');
   return menu;
