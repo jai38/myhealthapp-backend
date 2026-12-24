@@ -46,6 +46,8 @@ describe('T5-04 dose identity across time zones', () => {
     expect(today.body.data.hero.taken).toBe(1);
     expect(today.body.data.hero.total).toBe(2);
     // The London dose can still be recorded (before: 409 INTAKE_EXISTS), with its instant, and then it is Taken too.
+    // T03-13: within 2 hours of the London dose (13:30 IST).
+    clock = zonedToInstant('2026-12-11', '11:45', 'Asia/Kolkata');
     const rec = await post(`/courses/${id}/intakes`, { status: 'taken', scheduledDate: '2026-12-11', scheduledTime: '08:00', scheduledAt: london.scheduledAt });
     expect(rec.status, JSON.stringify(rec.body)).toBe(201);
     // Without scheduledAt a second tap on the same date/time goes to the dose that has no entry yet, never over the taken one.

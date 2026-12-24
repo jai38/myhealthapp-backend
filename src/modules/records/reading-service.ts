@@ -102,6 +102,42 @@ export class ReadingService {
     return aiReadingState(ai, ai ? null : await latest('HEALTH_DATA')).enabled;
   }
 
+  /**
+   * T01-21: whether a reading asked for at `since` may still go on. Consent must be on now, and neither AI reading nor
+   * the health-data consent may have been withdrawn since it was asked for (agreeing again does not revive it).
+   */
+  private async consentStillStands(tx: Tx, userId: string, patientProfileId: string, since: Date): Promise<boolean> {
+    if (!(await this.aiReadingOn(tx, userId, patientProfileId))) return false;
+    const profile = await tx.patientProfile.findUnique({ where: { id: patientProfileId }, select: { userId: true } });
+    // The person the record is about; a dependent has no login, so the guardian who asked.
+    const subject = profile?.userId ?? userId;
+    const health = await tx.consentRecord.findFirst({ where: { userId: subject, kind: 'HEALTH_DATA' }, orderBy: [{ acceptedAt: 'desc' }, { action: 'desc' }], select: { action: true } });
+    if (health?.action === 'WITHDRAWN') return false;
+    const withdrawn = await tx.consentRecord.findFirst({
+      where: { userId: subject, kind: { in: ['HEALTH_DATA', 'AI_READING'] }, action: 'WITHDRAWN', acceptedAt: { gte: since } },
+      select: { id: true },
+    });
+    return !withdrawn;
+  }
+
+  /** Ends a reading that lost its consent: nothing it found is kept. The same state as "AI reading is off". */
+  private async cancelForConsent(tx: Tx, readingId: string, recordId: string): Promise<void> {
+    await tx.recordReading.update({ where: { id: readingId }, data: { status: 'failed', failureCode: 'AI_READING_OFF', completedAt: new Date() } });
+    await syncRecord(tx, recordId);
+    this.log(`reading ${readingId} cancelled: consent withdrawn`);
+  }
+
+  /** Checked right before each call to the provider. False: the reading has been cancelled (or is no longer running). */
+  private async mayCallProvider(readingId: string, patientProfileId: string): Promise<boolean> {
+    return runTransaction(this.prisma, async (tx) => {
+      const reading = await tx.recordReading.findFirst({ where: { id: readingId, patientProfileId, supersededAt: null, status: 'reading' } });
+      if (!reading) return false;
+      if (await this.consentStillStands(tx, reading.requestedByUserId, patientProfileId, reading.createdAt)) return true;
+      await this.cancelForConsent(tx, reading.id, reading.recordId);
+      return false;
+    });
+  }
+
   async createReading(tx: Tx, input: NewReading): Promise<{ id: string; needsJob: boolean }> {
     const id = crypto.randomUUID();
     const genetic = input.requestedType !== null && !typeDef(input.requestedType).contentRead;
@@ -161,9 +197,8 @@ export class ReadingService {
         if (!record) return null;
         // D7: a job queued before AI reading was switched off must not start. Checked here, in the same transaction that
         // claims it, so nothing is dispatched and no provider is called (retries and the stale sweep come through here too).
-        if (!(await this.aiReadingOn(tx, reading.requestedByUserId, patientProfileId))) {
-          await tx.recordReading.update({ where: { id: readingId }, data: { status: 'failed', failureCode: 'AI_READING_OFF', completedAt: new Date() } });
-          await syncRecord(tx, record.id);
+        if (!(await this.consentStillStands(tx, reading.requestedByUserId, patientProfileId, reading.createdAt))) {
+          await this.cancelForConsent(tx, readingId, record.id);
           return null;
         }
         await tx.recordReading.update({
@@ -201,13 +236,32 @@ export class ReadingService {
         return;
       }
 
+      // T01-21: consent is asked again right before each call to the provider (classify, then read).
+      const cancelled = new Error('cancelled');
+      const guard = async () => {
+        if (!(await this.mayCallProvider(readingId, patientProfileId))) throw cancelled;
+      };
+      const inner = this.options.provider;
+      const provider: ReadingProvider = {
+        providerName: inner.providerName,
+        classify: async (input) => {
+          await guard();
+          return inner.classify(input);
+        },
+        extract: async (input, type) => {
+          await guard();
+          return inner.extract(input, type);
+        },
+      };
+
       let result: ReadingResultMessage;
       try {
         const pages: ReadingInput['pages'] = [];
         for (const p of record.pages) pages.push({ mimeType: p.document.mimeType, data: await this.storage.getObjectBuffer(p.document.storageKey, patientProfileId) });
-        const payload = await runReading(this.options.provider, { pages, pageCount, pageRange }, requestedType);
+        const payload = await runReading(provider, { pages, pageCount, pageRange }, requestedType);
         result = { version: 2, readingId, patientProfileId, outcome: 'SUCCEEDED', payload };
       } catch (err) {
+        if (err === cancelled) return;
         result = { version: 2, readingId, patientProfileId, outcome: 'FAILED', failureCode: describeFailure(err) };
       }
       await this.applyResult(result);
@@ -237,6 +291,11 @@ export class ReadingService {
             include: { pages: { orderBy: { position: 'asc' }, include: { document: true } } },
           });
           if (!record) return false;
+          // T01-21: nothing the provider found is written once consent is withdrawn (worker and inline alike).
+          if (!(await this.consentStillStands(tx, reading.requestedByUserId, record.patientProfileId, reading.createdAt))) {
+            await this.cancelForConsent(tx, reading.id, record.id);
+            return true;
+          }
           const first = record.pages[0]?.document;
           const pageCount = first?.mimeType === 'application/pdf' ? (first.pageCount ?? 1) : record.pages.length;
 

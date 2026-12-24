@@ -2,7 +2,7 @@ import { Prisma, type PrismaClient, type Course, type ScheduleVersion, type Inta
 import { inOneScope, runTransaction } from '../persistence/database.js';
 import { recordMedicineAudit } from './audit.js';
 import { writeCourseEvent } from './course-events.js';
-import {
+import { EARLY_RECORD_WINDOW_MS,
   doseStatus,
   effectiveStatus,
   groupOf,
@@ -1158,6 +1158,19 @@ export class MedicineService {
     return at.getTime() > now.getTime() ? now : at;
   }
 
+  /**
+   * T03-13 and T03-14 (rules 14 and 15): a scheduled dose is not taken before its early window opens, and a dose with no
+   * scheduled time is not taken before the medicine's first start date. A medicine with no schedule has no start to check.
+   */
+  private checkTakenAt(at: Date, slotAt: Date | null, versions: VersionFacts[]): void {
+    if (slotAt) {
+      if (at.getTime() < slotAt.getTime() - EARLY_RECORD_WINDOW_MS - FUTURE_SKEW_MS) throw invalid('actualAt', 'That time is too long before this dose');
+      return;
+    }
+    const start = versions.map((v) => v.startDate).sort()[0];
+    if (start && localDate(at, latestVersion(versions)!.timeZone) < start) throw invalid('actualAt', 'That is before this medicine started');
+  }
+
   /** The only way a dose becomes Taken, Skipped or Missed: the person says so. Nothing else writes here. */
   async recordIntake(userId: string, pid: string, courseId: string, input: IntakeInput) {
     const now = this.clock();
@@ -1180,7 +1193,11 @@ export class MedicineService {
       const busy = await this.prisma.intakeEntry.findMany({ where: { courseId, scheduledDate: isoToDate(input.scheduledDate), scheduledTime: input.scheduledTime }, select: { slotTimeZone: true } });
       const { real, at, timeZone } = this.slotInstant(versions, input.scheduledDate, input.scheduledTime, pauses, { ...(input.scheduledAt ? { at: input.scheduledAt } : {}), busyZones: new Set(busy.flatMap((b) => (b.slotTimeZone ? [b.slotTimeZone] : []))) });
       if (!real) throw invalid('scheduledTime', 'That is not a scheduled dose of this medicine');
-      if (input.scheduledDate > localDate(now, timeZone)) throw invalid('scheduledDate', 'A dose of a later day cannot be recorded yet');
+      // T03-13: a dose still ahead can be recorded only within the early window (which may cross midnight).
+      if (at.getTime() - now.getTime() > EARLY_RECORD_WINDOW_MS + FUTURE_SKEW_MS) {
+        if (input.scheduledDate > localDate(now, timeZone)) throw invalid('scheduledDate', 'A dose of a later day cannot be recorded yet');
+        throw invalid('scheduledTime', 'A dose can only be recorded from 2 hours before its time');
+      }
       scheduledDate = input.scheduledDate;
       scheduledTime = input.scheduledTime;
       slotAt = at;
@@ -1191,6 +1208,7 @@ export class MedicineService {
     if (input.status === 'taken') {
       actualAt = this.checkNotFuture(input.actualAt ?? now, now, 'actualAt');
       this.checkNotTooEarly(actualAt.toISOString().slice(0, 10), await this.earliestDay(pid), 'actualAt');
+      this.checkTakenAt(actualAt, slotAt, versions);
       occurredAt = actualAt;
     } else {
       if (!slotAt) throw invalid('scheduledDate', 'Name the scheduled dose');
@@ -1207,6 +1225,7 @@ export class MedicineService {
             scheduledDate: scheduledDate ? isoToDate(scheduledDate) : null,
             scheduledTime,
             slotTimeZone: slotZone,
+            scheduledAt: slotAt,
             actualAt,
             occurredAt,
             skipReason: input.status === 'skipped' ? (input.skipReason ?? null) : null,
@@ -1245,6 +1264,7 @@ export class MedicineService {
       first.status === input.status &&
       (first.scheduledDate ? dateToIso(first.scheduledDate) : undefined) === input.scheduledDate &&
       (first.scheduledTime ?? undefined) === input.scheduledTime &&
+      (input.scheduledAt === undefined || first.scheduledAt === null || first.scheduledAt.getTime() === input.scheduledAt.getTime()) &&
       (first.skipReason ?? undefined) === input.skipReason &&
       sameTime;
     if (!same) throw conflict('IDEMPOTENCY_KEY_REUSED', 'That clientEntryId was used for a different dose action');
@@ -1266,6 +1286,7 @@ export class MedicineService {
       if (patch.actualAt === undefined) throw invalid('actualAt', 'Give the exact time to change this dose');
       const at = this.checkNotFuture(patch.actualAt, now, 'actualAt');
       this.checkNotTooEarly(at.toISOString().slice(0, 10), await this.earliestDay(pid), 'actualAt');
+      this.checkTakenAt(at, null, versions);
       const entry = await runTransaction(this.prisma, async (tx) => {
         const updated = await tx.intakeEntry.update({
           where: { id },
@@ -1288,6 +1309,8 @@ export class MedicineService {
     if (status === 'taken') {
       actualAt = this.checkNotFuture(patch.actualAt ?? old.actualAt ?? now, now, 'actualAt');
       this.checkNotTooEarly(actualAt.toISOString().slice(0, 10), await this.earliestDay(pid), 'actualAt');
+      // A time already stored is left alone; a new one must pass the same rules as recording.
+      if (patch.actualAt !== undefined) this.checkTakenAt(actualAt, slot?.at ?? null, versions);
       occurredAt = actualAt;
     } else {
       occurredAt = slot!.at;
@@ -1426,6 +1449,7 @@ function intakeView(e: IntakeEntry) {
     status: e.status,
     scheduledDate: isoDay(e.scheduledDate),
     scheduledTime: e.scheduledTime,
+    scheduledAt: iso(e.scheduledAt),
     actualAt: iso(e.actualAt),
     occurredAt: e.occurredAt.toISOString(),
     skipReason: e.skipReason,

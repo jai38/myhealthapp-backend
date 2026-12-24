@@ -372,6 +372,7 @@ export function createPhoneAuthRouter(service: PhoneAuthService): Router {
         return;
       }
       if (outcome.error === 'LOCKED') {
+        if (outcome.retryAfterSeconds) res.setHeader('Retry-After', String(outcome.retryAfterSeconds));
         res.status(429).json({
           error: {
             code: 'LOCKED',
@@ -789,7 +790,8 @@ export function createPhoneAccountRouter(
     }
   });
 
-  router.put('/account', authMiddleware, phoneOnly, async (req: Request, res: Response, next: NextFunction) => {
+  // T01-23: an email session finishes its account here too (date of birth, 18 or over), or it never reaches health data.
+  router.put('/account', authMiddleware, async (req: Request, res: Response, next: NextFunction) => {
     try {
       const parsed = AccountSchema.safeParse(req.body);
       if (!parsed.success) return validationError(res, parsed.error);

@@ -1631,7 +1631,7 @@ export class PhoneAuthService {
     // session. A brand-new account (first 15 minutes) is not alerted about its own onboarding.
     const onboarding = !replacing && now.getTime() - user.createdAt.getTime() < 15 * 60_000;
     if (!onboarding) this.sendSecurityAlert(user.phoneE164);
-    if (!onboarding) await this.emit({ type: 'recovery_code_changed', userId, patientProfileId: user.patientProfileId, at: now, currentDeviceId: deviceId });
+    if (!onboarding) await this.emit({ type: 'recovery_code_changed', userId, patientProfileId: user.patientProfileId, at: now, currentDeviceId: deviceId, ...(replacing ? {} : { first: true }) });
     return { ok: true, code };
   }
 
@@ -1773,10 +1773,16 @@ export class PhoneAuthService {
     await this.opts.store.audit(userId, 'CONSENT_GRANTED', 'CONSENT');
   }
 
-  /** H3: whether the account's latest terms and health-data answers are both GRANTED. */
-  async hasRequiredConsents(userId: string): Promise<boolean> {
+  /**
+   * H3 and T01-23: what an account that did not sign up by phone still lacks before health data: the latest terms and
+   * health-data answers GRANTED, then finished details (S03) with a date of birth of 18 or over.
+   */
+  async signupGap(userId: string): Promise<'CONSENT_REQUIRED' | 'ACCOUNT_INCOMPLETE' | null> {
     const [terms, health] = await Promise.all([this.opts.store.latestConsent(userId, 'TERMS'), this.opts.store.latestConsent(userId, 'HEALTH_DATA')]);
-    return terms?.action === 'GRANTED' && health?.action === 'GRANTED';
+    if (terms?.action !== 'GRANTED' || health?.action !== 'GRANTED') return 'CONSENT_REQUIRED';
+    const profile = await this.opts.store.getProfile(userId);
+    const age = profile?.profileCompletedAt && profile.dateOfBirth ? ageInYears(profile.dateOfBirth, this.now()) : null;
+    return age !== null && age >= L.minimumAgeYears ? null : 'ACCOUNT_INCOMPLETE';
   }
 
   async grantHealthDataConsent(userId: string, version: string): Promise<{ version: string; recordedAt: string }> {

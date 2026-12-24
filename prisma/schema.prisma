@@ -656,6 +656,8 @@ model IntakeEntry {
   scheduledTime    String?   @map("scheduled_time")
   /// T5-04: the zone scheduledDate and scheduledTime are in (the schedule version's). With them it names the dose.
   slotTimeZone     String?   @map("slot_time_zone")
+  /// T03-02: the instant of that dose. Null for a dose not on the schedule, and on rows made before this column.
+  scheduledAt      DateTime? @map("scheduled_at")
   actualAt         DateTime? @map("actual_at")
   occurredAt       DateTime  @map("occurred_at")
   /// FELT_UNWELL | DOCTOR_ADVISED | RAN_OUT | SIDE_EFFECTS | OTHER; only with skipped.

@@ -159,7 +159,7 @@ export function fieldDictionary(): string {
     'export-info.json: when the file was made, your time zone, whether genetic reports are included and how many were left out.',
     'account.json: your name, date of birth, gender, contact, phone, and the account state (ACTIVE, DEACTIVATED, PENDING_DELETION),',
     '  with deletionRequestedAt and purgeAfter when you asked for deletion.',
-    'consents.json: each consent given or withdrawn: kind, version of the text, action (GRANTED or WITHDRAWN) and time.',
+    'consents.json: each consent given or withdrawn: kind, version of the text, action (GRANTED or WITHDRAWN), time, and the SHA-256 and language of the text agreed to.',
     'devices.json: phones signed in to your account. Not included: install identifiers and push tokens.',
     'health-profile.json: current values (height in cm, weight in kg, blood group such as A_POS) and the history of changes.',
     'allergies.json: certainty is one of SUSPECTED or CONFIRMED; severity and category as you chose.',

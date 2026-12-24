@@ -10,6 +10,12 @@ import { DEFAULT_TIME_ZONE, isRealDate, isValidTimeZone } from './time.js';
 const optText = (max: number) =>
   z.string().max(max * 2).trim().max(max).transform((s) => (s === '' ? null : s)).nullable().optional();
 
+/** T03-05: an amount of zero or less is not a dose. Anything else is kept exactly as typed (never parsed or converted). */
+const NOT_POSITIVE = /^\s*(?:[-−]\s*[\d.,½¼¾⅓⅔]|(?:0+(?:[.,]0*)?|[.,]0+)(?!\d|[.,]\d|\s*[½¼¾⅓⅔]|\s+\d+\/|\/))/;
+const isPositiveAmount = (v: string | null | undefined): boolean => !v || !NOT_POSITIVE.test(v);
+const AMOUNT_MESSAGE = 'The amount must be more than 0';
+const amount = () => optText(100).refine(isPositiveAmount, AMOUNT_MESSAGE);
+
 const TIME = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Time must be HH:mm, 24-hour');
 /** A scheduled time may be "24:00": midnight at the end of the day (every few hours, until 12 AM). */
 const SLOT_TIME = z.union([TIME, z.literal('24:00')]);
@@ -24,7 +30,7 @@ const detailFields = {
   nameAsWritten: z.string().trim().min(1, 'Name is required').max(200),
   strength: optText(100),
   form: optText(50),
-  amountPerDose: optText(100),
+  amountPerDose: amount(),
   foodTiming: z.enum(['BEFORE_FOOD', 'WITH_FOOD', 'AFTER_FOOD', 'ANY_TIME']).nullable().optional(),
   instructions: optText(500),
   notes: optText(1000),
@@ -49,7 +55,7 @@ export const ScheduleSchema = z
     /** Phase 8 D6: only for every few hours. */
     everyHoursReminder: z.enum(['every_dose', 'first_dose']).optional(),
     /** Phase 8 D14 (RX-MAT-13): an amount as typed for some of `times`, keyed by time. Stored exactly as typed. */
-    amounts: z.record(z.string().max(5), z.string().max(200).trim().max(100)).optional(),
+    amounts: z.record(z.string().max(5), z.string().max(200).trim().max(100).refine(isPositiveAmount, AMOUNT_MESSAGE)).optional(),
   })
   .strict()
   .superRefine((v, ctx) => {
@@ -146,7 +152,7 @@ const RecordSchema = z
     nameAsWritten: detailFields.nameAsWritten,
     strength: optText(100),
     form: optText(50),
-    amountPerDose: optText(100),
+    amountPerDose: amount(),
     takenFor: text(200),
     suggestedBy: z.enum(['MYSELF', 'DOCTOR', 'PHARMACIST', 'FAMILY_FRIEND']).nullable().optional(),
     route: text(50),

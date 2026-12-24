@@ -220,7 +220,7 @@ export function renderItem(type: ItemType, params: Params, ctx: RenderCtx): { ti
     case 'recovery_code_used':
       return { title: 'Your recovery code was used', detail: 'Make a new one' };
     case 'recovery_code_changed':
-      return { title: 'Your recovery code was replaced', detail: "If this wasn't you, sign out the other phones" };
+      return { title: params.first === true ? 'A recovery code was made' : 'Your recovery code was replaced', detail: "If this wasn't you, sign out the other phones" };
     case 'schedule_back':
       return { title: 'Your schedule is back', detail: 'Check your times' };
     case 'account_restored':

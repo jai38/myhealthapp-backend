@@ -51,7 +51,7 @@ export interface NotificationView {
 export type AccountEvent =
   | { type: 'new_phone'; userId: string; patientProfileId: string; deviceId: string }
   | { type: 'recovery_code_used' | 'phone_changed' | 'account_restored' | 'schedule_back'; userId: string; patientProfileId: string; at: Date }
-  | { type: 'recovery_code_changed'; userId: string; patientProfileId: string; at: Date; currentDeviceId: string }
+  | { type: 'recovery_code_changed'; userId: string; patientProfileId: string; at: Date; currentDeviceId: string; first?: boolean }
   | { type: 'device_revoked'; userId: string; deviceId: string }
   | { type: 'other_devices_revoked'; userId: string; currentDeviceId: string };
 
@@ -571,17 +571,17 @@ export class NotificationService {
       await this.pushNewPhone(event.userId, event.deviceId, itemId);
       return;
     }
-    await runAsPatient(pid, () => createItem(p, { patientProfileId: pid, type: event.type, dedupeKey: `${event.type}:${event.at.getTime()}` }));
-    // H1: the recovery code was replaced: the account's other phones are told (ids and a fixed text, no health data).
-    if (event.type === 'recovery_code_changed') await this.pushRecoveryCodeChanged(event.userId, event.currentDeviceId);
+    await runAsPatient(pid, () => createItem(p, { patientProfileId: pid, type: event.type, dedupeKey: `${event.type}:${event.at.getTime()}`, ...(event.type === 'recovery_code_changed' && event.first ? { params: { first: true } } : {}) }));
+    // H1: a recovery code was made or replaced: the account's other phones are told (ids and a fixed text, no health data).
+    if (event.type === 'recovery_code_changed') await this.pushRecoveryCodeChanged(event.userId, event.currentDeviceId, event.first === true);
   }
 
-  private async pushRecoveryCodeChanged(userId: string, currentDeviceId: string): Promise<void> {
+  private async pushRecoveryCodeChanged(userId: string, currentDeviceId: string, first: boolean): Promise<void> {
     if (!this.push.enabled) return;
     const tokens = await this.prisma.devicePushToken.findMany({ where: { userId, deviceId: { not: currentDeviceId }, device: { revokedAt: null } }, select: { token: true } });
     if (tokens.length === 0) return;
     const outcome = await this.push.send(
-      tokens.map((t) => ({ to: t.token, title: 'Recovery code replaced', body: "If this wasn't you, open Ayoreni to sign out other phones.", data: { type: 'recovery_code_changed' }, channelId: 'account_security' })),
+      tokens.map((t) => ({ to: t.token, title: first ? 'Recovery code made' : 'Recovery code replaced', body: "If this wasn't you, open Ayoreni to sign out other phones.", data: { type: 'recovery_code_changed' }, channelId: 'account_security' })),
     );
     if (outcome.invalidTokens.length > 0) await this.prisma.devicePushToken.deleteMany({ where: { token: { in: outcome.invalidTokens } } });
   }

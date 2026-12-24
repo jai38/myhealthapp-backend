@@ -184,7 +184,7 @@ export async function collectExport(prisma: PrismaClient, input: { userId: strin
         recoveryCodeConfirmedAt: true,
       },
     });
-    const consents = await prisma.consentRecord.findMany({ where: { userId }, orderBy: { acceptedAt: 'asc' }, select: { kind: true, version: true, action: true, acceptedAt: true } });
+    const consents = await prisma.consentRecord.findMany({ where: { userId }, orderBy: { acceptedAt: 'asc' }, select: { kind: true, version: true, action: true, acceptedAt: true, textSha256: true, language: true } });
     const devices = await prisma.device.findMany({ where: { userId }, orderBy: { createdAt: 'asc' }, select: { name: true, platform: true, model: true, createdAt: true, lastSeenAt: true, revokedAt: true } });
     return { user, ownerUserId: userId as string | null, consents, devices };
   });

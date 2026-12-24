@@ -1,14 +1,18 @@
 import crypto from 'node:crypto';
+import { NOTICE_TEXTS } from './notice-texts.js';
 
 /**
  * EG-04: the server's own list of notice and consent versions. A consent receipt is only worth something if it
  * binds to a text, so the server (not the phone) says which versions exist. An unknown version is refused (400
  * `UNKNOWN_NOTICE_VERSION`) and every receipt stores the text hash and language of the version it accepted.
  *
- * `textSha256` is the SHA-256 of the canonical text of that version. Until counsel signs off the final wording
- * the hash is taken over a fixed registry label (`registryLabel`), so a receipt already names a stable entry.
- * When the final text is approved, add a NEW entry (new version, real hash) and keep the old one: old receipts
- * must keep resolving. Never edit the hash of a version that people have already accepted.
+ * `textSha256` is the SHA-256 of the exact wording of that version, kept in notice-texts.ts (which defines the
+ * canonical form). The wording is still a draft until counsel signs it off: the final text is a NEW entry (new
+ * version) and the old one stays, so old receipts keep resolving. Never edit the text of a version that people
+ * have already accepted.
+ *
+ * Receipts written before the content hashes hold the SHA-256 of the label `ayoreni-notice:<kind>:<version>:<language>`
+ * instead. Those rows are left as they are.
  */
 export type NoticeKind = 'TERMS' | 'HEALTH_DATA' | 'AI_READING' | 'FAMILY_ACCESS';
 
@@ -26,11 +30,17 @@ export interface NoticeVersion {
   coversAiReading?: true;
 }
 
-const registryLabel = (kind: NoticeKind, version: string, language: string): string => `ayoreni-notice:${kind}:${version}:${language}`;
+/** The exact text of a notice version, in its canonical form. Throws for a version listed without its text. */
+export function noticeText(kind: NoticeKind, version: string): string {
+  const lines = NOTICE_TEXTS[`${kind}:${version}`];
+  if (!lines) throw new Error(`No text for notice ${kind}:${version}`);
+  return lines.join('\n');
+}
+
 const sha256 = (text: string): string => crypto.createHash('sha256').update(text, 'utf8').digest('hex');
 
 function entry(kind: NoticeKind, version: string, effectiveFrom: string, current = true, language = 'en'): NoticeVersion {
-  return { kind, version, language, textSha256: sha256(registryLabel(kind, version, language)), effectiveFrom, current };
+  return { kind, version, language, textSha256: sha256(noticeText(kind, version)), effectiveFrom, current };
 }
 
 export const AI_READING_CONSENT_VERSION = 'ai-reading-1';
