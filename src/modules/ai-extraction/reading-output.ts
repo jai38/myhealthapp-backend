@@ -11,6 +11,7 @@ import {
   validIsoDate,
   type DocumentType,
 } from './document-types.js';
+import { medicineStopLine, parseChange, type StopLine } from '../reconcile/rules.js';
 
 /**
  * What a reading produces (D4), and the one place that turns a model's raw JSON into it.
@@ -21,7 +22,9 @@ import {
  *   - the literal wording is kept as written; nothing is expanded, converted, rounded or normalised
  *   - a date is kept only when it is a real calendar date; otherwise it is left empty and flagged unclear
  *   - a missing value stays missing, an item with no main value is dropped, a placeholder is never invented
- *   - a section is "none" only when the reading or the page says so; otherwise it is "unreadable" (RX-MAT-17)
+ *   - a section is "none" only when the reading or the page says so; otherwise it is "unreadable" (RX-MAT-17).
+ *     A bill's lines and amounts are stricter: only the page itself saying there are no items gives "none"
+ *   - a stop or hold line in a medicines list is an instruction, never a medicine to take
  *   - there is no confidence value anywhere
  */
 
@@ -101,6 +104,10 @@ export const ReadingOutputSchema = z.object({
 const PLACEHOLDER = /(unidentified|unknown|unreadable|illegible|unclear)\b.*\b(medicine|drug|name|item)|please specify|\bn\/a\b|^[-–—?\s.]*$/i;
 /** T05-04: the page itself saying there is nothing ("Nil", "None.", "No medicines prescribed"). Never a row. */
 const SAYS_NONE = /^(nil|none|no (medicines?|tests?|results?|doses?|diagnosis)( (prescribed|advised|required|given|recorded))?|none (prescribed|advised|required|given|recorded))[\s.]*$/i;
+/** T05-01: a bill saying in print that it has no items. */
+const BILL_NO_ITEMS = /^no (line )?(items?|charges?)( (billed|listed|charged|recorded))?[\s.]*$/i;
+/** Bill sections where the model's bare "none" is not trusted: a blurred bill gets the same answer. */
+const PRINTED_NONE_ONLY: ReadonlySet<string> = new Set(['amounts', 'lines']);
 /** T05-04: an empty-field mark. Never a row, but no claim that the page says "none". "NA" is also sodium, so it counts only alone. */
 const BLANK_MARK = /^(n\.?\s?a\.?|n\/a|not applicable|[-–—]+)[\s.]*$/i;
 /** Kinds where such a word is a real value ("Balance: Nil", "Restrictions: None"). */
@@ -250,11 +257,33 @@ function guardFields(type: DocumentType, kind: string, fields: ExtractedField[])
   });
 }
 
+/** Where a stop or hold instruction goes for each type with a medicines list (the reconcile step reads these). */
+const STOP_LINE_HOME: Partial<Record<DocumentType, { group: string; kind: string }>> = {
+  prescription: { group: 'diagnoses_notes', kind: 'note' },
+  consultation: { group: 'notes', kind: 'advice' },
+  hospitalization: { group: 'medicine_changes', kind: 'medicine_change' },
+};
+
+/** A medicine item that is only a stop or hold line, rewritten as that instruction. The printed wording is kept. */
+function asInstruction(item: ExtractedItem, stop: StopLine, home: { group: string; kind: string }): ExtractedItem {
+  // The printed line when it says it by itself; otherwise the verb and the name, flagged for the person to check.
+  const printed = parseChange(item.asWritten) ? item.asWritten : null;
+  const text = printed ?? `${stop.action === 'hold' ? 'Hold' : 'Stop'} ${stop.medicine}`;
+  const unclear = printed === null || ILLEGIBLE.test(printed) || item.fields.some((f) => f.key === 'medicineName' && f.unclear);
+  return { ...item, group: home.group, kind: home.kind, fields: [{ key: 'text', asWritten: text, readValue: text, unclear }] };
+}
+
 /**
  * The model's extraction JSON for `type` becomes a ReadingOutput. `pageCount` bounds page numbers.
  * Idempotent: running it over its own output changes nothing, so the API can re-check a worker's result.
+ * `printedNone` is only for that re-check: the groups an earlier pass already found printed as "none" on the page.
  */
-export function normalizeExtraction(type: DocumentType, raw: unknown, pageCount: number): Pick<ReadingOutput, 'sections' | 'items'> {
+export function normalizeExtraction(
+  type: DocumentType,
+  raw: unknown,
+  pageCount: number,
+  printedNone: ReadonlySet<string> = new Set(),
+): Pick<ReadingOutput, 'sections' | 'items'> {
   const def = typeDef(type);
   const root = asObject(raw) ?? {};
   const rawItems = Array.isArray(root.items) ? root.items : [];
@@ -282,7 +311,7 @@ export function normalizeExtraction(type: DocumentType, raw: unknown, pageCount:
       if (!primary || primary.readValue === null && primary.asWritten === null) continue;
       const main = primary.asWritten ?? '';
       if (!VALUE_KINDS.has(kind)) {
-        if (SAYS_NONE.test(main)) {
+        if (SAYS_NONE.test(main) || (type === 'medical_bill' && group === 'lines' && BILL_NO_ITEMS.test(main))) {
           saidNone.add(group);
           continue;
         }
@@ -310,6 +339,15 @@ export function normalizeExtraction(type: DocumentType, raw: unknown, pageCount:
       details ??= item;
       continue;
     }
+    const home = STOP_LINE_HOME[type];
+    if (home && group === 'medicines') {
+      const read = (key: string) => item.fields.find((f) => f.key === key)?.asWritten ?? null;
+      const stop = medicineStopLine(read('medicineName'), read('instructions'), item.asWritten);
+      if (stop && !stop.mixed) {
+        items.push(asInstruction(item, stop, home));
+        continue;
+      }
+    }
     items.push(item);
   }
 
@@ -326,7 +364,9 @@ export function normalizeExtraction(type: DocumentType, raw: unknown, pageCount:
     }
     const said = clean(rawSections[g.group])?.toLowerCase();
     // T05-01, rule 13: "none" only when the reading or the page says so. A group not reported is not read.
-    sections[g.group] = said === 'none' || (saidNone.has(g.group) && said !== 'unreadable') ? 'none' : 'unreadable';
+    const printed = saidNone.has(g.group) && said !== 'unreadable';
+    const none = type === 'medical_bill' && PRINTED_NONE_ONLY.has(g.group) ? printed || printedNone.has(g.group) : said === 'none' || printed;
+    sections[g.group] = none ? 'none' : 'unreadable';
   }
   return { sections, items: withDetails };
 }
@@ -412,7 +452,8 @@ export function reparseReadingOutput(payload: unknown, pageCount: number): Readi
   const parsed = ReadingOutputSchema.parse(payload);
   const out: ReadingOutput = { ...parsed, segments: parsed.segments };
   if (parsed.extractedType) {
-    const again = normalizeExtraction(parsed.extractedType, { items: parsed.items.map(toRawItem), sections: parsed.sections }, pageCount);
+    const printedNone = new Set(Object.entries(parsed.sections).filter(([, found]) => found === 'none').map(([g]) => g));
+    const again = normalizeExtraction(parsed.extractedType, { items: parsed.items.map(toRawItem), sections: parsed.sections }, pageCount, printedNone);
     out.items = parsed.contentRead ? again.items : [emptyDetailsItem(parsed.extractedType)];
     out.sections = parsed.contentRead ? again.sections : {};
   } else {
