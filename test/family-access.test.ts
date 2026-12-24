@@ -93,7 +93,8 @@ describe('Phase 12 B1: the acting-profile guard', () => {
   };
 
   beforeAll(async () => {
-    w = await buildWorld(undefined, {}, { familyProfilesEnabled: true });
+    // The guard sweeps send hundreds of writes as one account; the write limit (T14-02) has its own tests.
+    w = await buildWorld(undefined, {}, { familyProfilesEnabled: true, writeLimits: { writes: 100_000, doseWrites: 100_000 } });
     a = await seedPatientA(w);
     const prisma = getPrismaClient();
     // A is "Mom Test" with a finished profile; every grantee is a separate synthetic account.

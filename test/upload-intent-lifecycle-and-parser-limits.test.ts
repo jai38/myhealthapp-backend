@@ -13,6 +13,8 @@ import {
 } from '../src/modules/storage/file-parser-validator.js';
 import { PrismaDocumentRepository } from '../src/modules/documents/document-repository.js';
 import { PrismaUploadIntentRepository } from '../src/modules/documents/upload-intent-repository.js';
+import { DocumentService } from '../src/modules/documents/document-service.js';
+import { ServiceBusyError } from '../src/middleware/busy.js';
 import { asSystem } from '../src/modules/persistence/patient-context.js';
 import { createPatient, useDb } from './support/db.js';
 import { createApp } from '../src/app.js';
@@ -235,11 +237,9 @@ describe('Blocker A & C: Storage Key Validation, Upload Intent Lifecycle & Retry
           .send({ storageKey, mimeType: 'application/pdf' }),
       ]);
 
-      const statuses = [res1.status, res2.status];
-      // Exactly one request must succeed (201 Created)
-      expect(statuses).toContain(201);
-      // The other request must be rejected (400 Bad Request)
-      expect(statuses).toContain(400);
+      // T14-07: both get the same stored document; the database let only one create it.
+      expect([res1.status, res2.status]).toEqual([201, 201]);
+      expect(res2.body).toEqual(res1.body);
 
       // Verify in document repository: exactly 1 document was created
       const docs = await docRepo.listByPatient(patientA);
@@ -247,7 +247,7 @@ describe('Blocker A & C: Storage Key Validation, Upload Intent Lifecycle & Retry
       expect(matchingDocs).toHaveLength(1);
     });
 
-    it('rejects repeated finalization of an already-verified upload without duplicate document creation', async () => {
+    it('returns the stored document on a repeated confirm, without creating another (T14-07)', async () => {
       const validPdf = await createValidPdfBuffer(1);
       const intentRes = await request(app)
         .post('/api/v1/documents/upload-intent')
@@ -268,18 +268,42 @@ describe('Blocker A & C: Storage Key Validation, Upload Intent Lifecycle & Retry
         .send({ storageKey, mimeType: 'application/pdf' });
       expect(firstRes.status).toBe(201);
 
-      // Repeated finalization attempt -> 400 Bad Request
+      // Repeated confirm -> the same 2xx body, even after the ticket has expired or the file is gone.
       const secondRes = await request(app)
         .post('/api/v1/documents/confirm-upload')
         .set('Authorization', userAToken)
         .send({ storageKey, mimeType: 'application/pdf' });
-      expect(secondRes.status).toBe(400);
-      expect(secondRes.body.error.message).toContain('already been consumed');
+      expect(secondRes.status).toBe(201);
+      expect(secondRes.body).toEqual(firstRes.body);
+
+      // A repeat that claims different content is not the same upload.
+      for (const body of [{ storageKey, clientChecksum: 'f'.repeat(64) }, { storageKey, mimeType: 'image/png' }]) {
+        const wrong = await request(app).post('/api/v1/documents/confirm-upload').set('Authorization', userAToken).send(body);
+        expect(wrong.status).toBe(400);
+      }
+
+      // Another patient gets the same 404 for a finished upload.
+      const other = await request(app)
+        .post('/api/v1/documents/confirm-upload')
+        .set('Authorization', userBToken)
+        .send({ storageKey, mimeType: 'application/pdf' });
+      expect(other.status).toBe(404);
+      expect(other.body.error).toEqual({ code: 'NOT_FOUND', message: 'Upload not found' });
 
       // Verify exactly one document exists in repository
       const docs = await docRepo.listByPatient(patientA);
       const matching = docs.filter((d) => d.storageKey === storageKey);
       expect(matching).toHaveLength(1);
+    });
+
+    it('answers 503 BUSY while another confirm holds the upload past the wait, never 400 (T14-07)', async () => {
+      const validPdf = await createValidPdfBuffer(1);
+      const storageKey = `documents/${patientA}/${crypto.randomUUID()}`;
+      await uploadIntentRepo.createIntent({ patientProfileId: patientA, storageKey, mimeType: 'application/pdf', declaredSizeBytes: validPdf.length, expiresAt: new Date(Date.now() + 60000) });
+      await uploadIntentRepo.acquireVerificationLock(storageKey, patientA);
+
+      const busy = new DocumentService(new MemoryStorageProvider(uploadIntentRepo), docRepo, undefined, 250);
+      await expect(busy.confirmUpload(patientA, storageKey, 'application/pdf')).rejects.toBeInstanceOf(ServiceBusyError);
     });
 
     it('rejects finalization of expired intents', async () => {

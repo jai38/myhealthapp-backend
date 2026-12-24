@@ -34,6 +34,16 @@ export interface AcquireLockResult {
   intent?: UploadIntentRecord;
   reason?: string;
   retryable?: boolean;
+  /** Set when another confirm of this upload already has it: finished, or still being checked. */
+  claimed?: 'VERIFIED' | 'IN_PROGRESS';
+}
+
+/** Another confirm of the same upload finished or is running (T14-07): the caller returns the stored document. */
+export class UploadAlreadyClaimedError extends Error {
+  constructor(message: string, readonly state: 'VERIFIED' | 'IN_PROGRESS') {
+    super(message);
+    this.name = 'UploadAlreadyClaimedError';
+  }
 }
 
 export interface UploadIntentRepository {
@@ -125,7 +135,7 @@ export class PrismaUploadIntentRepository implements UploadIntentRepository {
       }
 
       if (existing.status === 'VERIFIED') {
-        return { success: false, reason: 'Upload intent has already been consumed. Duplicate confirmation rejected.', retryable: false };
+        return { success: false, reason: 'Upload intent has already been consumed. Duplicate confirmation rejected.', retryable: false, claimed: 'VERIFIED' };
       }
 
       if (existing.status === 'REJECTED') {
@@ -137,7 +147,7 @@ export class PrismaUploadIntentRepository implements UploadIntentRepository {
       }
 
       if (existing.status === 'VERIFYING' && existing.verifyingStartedAt && existing.verifyingStartedAt > leaseCutoff) {
-        return { success: false, reason: 'Upload verification is currently in progress. Please wait.', retryable: true };
+        return { success: false, reason: 'Upload verification is currently in progress. Please wait.', retryable: true, claimed: 'IN_PROGRESS' };
       }
 
       // Atomically transition to VERIFYING
@@ -163,7 +173,7 @@ export class PrismaUploadIntentRepository implements UploadIntentRepository {
       });
 
       if (updateResult.count === 0) {
-        return { success: false, reason: 'Upload verification is currently in progress. Please wait.', retryable: true };
+        return { success: false, reason: 'Upload verification is currently in progress. Please wait.', retryable: true, claimed: 'IN_PROGRESS' };
       }
 
       const updated = await tx.uploadIntent.findUniqueOrThrow({ where: { id: existing.id } });

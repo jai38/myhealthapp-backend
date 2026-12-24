@@ -16,13 +16,14 @@ const version = z.string().trim().min(1).max(40);
 
 const channel = z.enum(['WHATSAPP', 'SMS']);
 
+// T14-01: every sign-in, recovery and change-of-number body takes only the keys listed here.
 const RequestSchema = z.object({
   phone: z.string().max(32),
   installId: uuid,
   termsVersion: version,
   /** Optional; WhatsApp when left out (the earlier contract). SMS only as the backup. */
   channel: channel.optional(),
-});
+}).strict();
 
 const DeviceSchema = z.object({
   installId: uuid,
@@ -30,18 +31,18 @@ const DeviceSchema = z.object({
   platform: z.enum(['ios', 'android', 'web', 'other']),
   /** PR-04: the phone's model name, a label only. Cleaned and cut to 64 characters when stored. */
   model: z.string().max(256).nullish(),
-});
+}).strict();
 
 const VerifySchema = z.object({
   requestId: uuid,
   code: z.string().regex(/^\d{6}$/, 'code must be 6 digits'),
   device: DeviceSchema,
-});
+}).strict();
 
 const token = z.string().min(1).max(200);
 const sixDigits = z.string().regex(/^\d{6}$/, 'code must be 6 digits');
 
-const CurrentNumberRequestSchema = z.object({ installId: uuid, channel: channel.optional() });
+const CurrentNumberRequestSchema = z.object({ installId: uuid, channel: channel.optional() }).strict();
 /** Step 1 of a change of number is answered one of two ways: the code sent to the current number, or the recovery code. */
 const CurrentVerifySchema = z
   .object({
@@ -51,6 +52,7 @@ const CurrentVerifySchema = z
     /** Optional: adds a per-install limit on recovery-code tries. */
     installId: uuid.optional(),
   })
+  .strict()
   .superRefine((v, ctx) => {
     const byCode = v.requestId !== undefined && v.code !== undefined;
     const byRecovery = v.recoveryCode !== undefined;
@@ -58,12 +60,12 @@ const CurrentVerifySchema = z
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['recoveryCode'], message: 'Send { requestId, code } or { recoveryCode }, not both and not neither' });
     }
   });
-const PhoneChangeRequestSchema = z.object({ changeToken: token, newPhone: z.string().max(32), installId: uuid, channel: channel.optional() });
-const PhoneChangeConfirmSchema = z.object({ changeToken: token, requestId: uuid, code: sixDigits });
+const PhoneChangeRequestSchema = z.object({ changeToken: token, newPhone: z.string().max(32), installId: uuid, channel: channel.optional() }).strict();
+const PhoneChangeConfirmSchema = z.object({ changeToken: token, requestId: uuid, code: sixDigits }).strict();
 
-const RecoverStartSchema = z.object({ phone: z.string().max(32), recoveryCode: z.string().min(1).max(64), installId: uuid });
-const RecoverCodeSchema = z.object({ recoveryToken: token, newPhone: z.string().max(32), installId: uuid, channel: channel.optional() });
-const RecoverCompleteSchema = z.object({ recoveryToken: token, requestId: uuid, code: sixDigits, device: DeviceSchema });
+const RecoverStartSchema = z.object({ phone: z.string().max(32), recoveryCode: z.string().min(1).max(64), installId: uuid }).strict();
+const RecoverCodeSchema = z.object({ recoveryToken: token, newPhone: z.string().max(32), installId: uuid, channel: channel.optional() }).strict();
+const RecoverCompleteSchema = z.object({ recoveryToken: token, requestId: uuid, code: sixDigits, device: DeviceSchema }).strict();
 
 /** Phase 10 D4: the single-use action token of a sign-in that found a deactivated or pending-deletion account. */
 const ActionTokenSchema = z.object({ actionToken: z.string().min(1).max(200) }).strict();
@@ -71,7 +73,7 @@ const ActionTokenSchema = z.object({ actionToken: z.string().min(1).max(200) }).
 const SecondFactorSchema = z.object({
   secondFactorToken: z.string().min(1).max(200),
   recoveryCode: z.string().min(1).max(64),
-});
+}).strict();
 
 /** H1: replacing a recovery code needs the `changeToken` from a code sent to the current number. */
 const RecoveryCodeCreateSchema = z.object({ changeToken: z.string().min(1).max(200).optional() }).strict();

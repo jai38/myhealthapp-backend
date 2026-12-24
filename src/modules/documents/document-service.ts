@@ -10,6 +10,9 @@ import {
   DocumentStatus,
 } from './document-repository.js';
 import { Gate } from './confirm-gate.js';
+import { UploadAlreadyClaimedError } from './upload-intent-repository.js';
+import { StorageKeyError, validateStorageKey } from '../storage/storage-keys.js';
+import { ServiceBusyError } from '../../middleware/busy.js';
 import type { DuplicateOf, ExactCopyFinder } from './exact-copy.js';
 
 export { DocumentRecord, DocumentStatus };
@@ -21,6 +24,8 @@ export class DocumentService {
     private readonly storageProvider: StorageProvider,
     private readonly docRepository: DocumentRepository,
     private readonly exactCopies?: ExactCopyFinder,
+    /** How long a repeated confirm waits for the one that is still running (T14-07). */
+    private readonly confirmWaitMs = 10_000,
   ) {}
 
   /** The patient's own saved record that already holds these exact bytes, if any (S-RX-02 section 7). Never blocks. */
@@ -48,11 +53,36 @@ export class DocumentService {
   }
 
   /**
+   * The document an earlier confirm of this key stored, or null when there is none yet. A repeat that claims a
+   * different type or checksum is not the same upload and is refused; a page of a deleted record stays hidden.
+   */
+  private async storedUpload(
+    patientProfileId: string,
+    storageKey: string,
+    claimedMimeType?: string,
+    clientChecksum?: string
+  ): Promise<DocumentRecord | null> {
+    const doc = await this.docRepository.findByStorageKey(storageKey);
+    if (!doc || doc.patientProfileId !== patientProfileId || doc.kind === 'REPORT') return null;
+    if (await this.docRepository.isPageOfDeletedRecord(doc.id)) throw new StorageKeyError('Upload not found');
+    if (claimedMimeType && claimedMimeType !== doc.mimeType) {
+      throw new Error('File type mismatch: the claimed MIME type is not the stored one');
+    }
+    if (clientChecksum && clientChecksum.toLowerCase() !== doc.sha256Checksum.toLowerCase()) {
+      throw new Error('Integrity check failed: Client checksum does not match server-calculated SHA-256');
+    }
+    return doc;
+  }
+
+  /**
    * Confirms upload after client completes transmission to the pre-signed storage URL.
    * Retrieves the actual uploaded object server-side.
    * Performs magic bytes, parser-based validation, and SHA-256 verification.
    * Fails closed if object does not exist or is empty.
    * Persists an immutable DocumentRecord in the database.
+   *
+   * Idempotent (T14-07): a repeat by the same patient returns the stored document. The database decides the
+   * race: one confirm takes the intent (conditional update), and documents.storage_key is unique.
    */
   async confirmUpload(
     patientProfileId: string,
@@ -60,10 +90,32 @@ export class DocumentService {
     claimedMimeType: string,
     clientChecksum?: string
   ): Promise<DocumentRecord> {
+    validateStorageKey(storageKey, patientProfileId);
+    const deadline = Date.now() + this.confirmWaitMs;
+    let metadata: StorageObjectMetadata;
+
     // 1. Retrieve, parse, and verify actual object from private storage (a few at a time per task, T7-01)
-    const metadata: StorageObjectMetadata = await this.confirms.run(() =>
-      this.storageProvider.verifyAndFinalizeUpload(storageKey, patientProfileId, claimedMimeType, clientChecksum)
-    );
+    for (;;) {
+      const stored = await this.storedUpload(patientProfileId, storageKey, claimedMimeType, clientChecksum);
+      if (stored) return stored;
+      try {
+        metadata = await this.confirms.run(() =>
+          this.storageProvider.verifyAndFinalizeUpload(storageKey, patientProfileId, claimedMimeType, clientChecksum)
+        );
+        break;
+      } catch (err) {
+        if (!(err instanceof UploadAlreadyClaimedError)) throw err;
+        if (Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          continue;
+        }
+        const late = await this.storedUpload(patientProfileId, storageKey, claimedMimeType, clientChecksum);
+        if (late) return late;
+        if (err.state === 'IN_PROGRESS') throw new ServiceBusyError('This upload is still being checked');
+        // Verified, but its document is gone: there is nothing to return.
+        throw new StorageKeyError('Upload not found');
+      }
+    }
 
     // 2. Persist in authoritative database repository
     try {

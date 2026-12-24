@@ -423,7 +423,7 @@ describe('Storage, Document Upload Security & Integrity', () => {
       });
     expect(firstRes.status).toBe(201);
 
-    // Second confirmation on same storage key -> 400 Bad Request
+    // Second confirmation on same storage key -> the same document (T14-07)
     const secondRes = await request(app)
       .post('/api/v1/documents/confirm-upload')
       .set('Authorization', userAToken)
@@ -431,8 +431,8 @@ describe('Storage, Document Upload Security & Integrity', () => {
         storageKey,
         mimeType: 'application/pdf',
       });
-    expect(secondRes.status).toBe(400);
-    expect(secondRes.body.error.message).toContain('already been consumed');
+    expect(secondRes.status).toBe(201);
+    expect(secondRes.body).toEqual(firstRes.body);
   });
 
   it('ensures upload intent survives service reinitialization (simulating backend restart)', async () => {

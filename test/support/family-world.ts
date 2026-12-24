@@ -81,6 +81,8 @@ export function buildFamilyWorld(opts: { childSwitch?: boolean; familyEnabled?: 
     now: () => clock.now,
     familyProfilesEnabled: opts.familyEnabled ?? true,
     familyChildProfilesEnabled: opts.childSwitch ?? false,
+    // The guard sweeps send hundreds of writes as one account; the write limit (T14-02) has its own tests.
+    writeLimits: { writes: 100_000, doseWrites: 100_000 },
   });
   const advance = (s: number) => {
     clock.now = new Date(clock.now.getTime() + s * 1000);

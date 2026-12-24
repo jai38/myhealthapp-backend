@@ -21,16 +21,18 @@ const signupSchema = z.object({
   // H3: the same terms and health-data consent a phone account gives, checked against the server's notice registry (EG-04).
   termsVersion: z.string().trim().min(1).max(40),
   healthDataConsentVersion: z.string().trim().min(1).max(40),
-});
+}).strict();
 
 const loginSchema = z.object({
   email: z.string().email('Invalid email address').max(254),
   password: z.string().min(1, 'Password is required').max(1024),
-});
+}).strict();
 
 const refreshSchema = z.object({
   refreshToken: z.string().min(1, 'Refresh token is required').max(512),
-});
+}).strict();
+/** Sign-out always succeeds and must not be skipped over an extra key. */
+const logoutSchema = refreshSchema.strip();
 
 export interface AuthRouterOptions {
   /** Supplies fullName for GET /auth/me. Without it, fullName is left out. */
@@ -192,7 +194,7 @@ export function createAuthRouter(
   // POST /auth/logout - revokes the refresh-token family; always succeeds
   router.post('/logout', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const parsed = refreshSchema.safeParse(req.body);
+      const parsed = logoutSchema.safeParse(req.body);
       if (parsed.success) {
         const wasPhone = options.phoneAuth ? await options.phoneAuth.signOut(parsed.data.refreshToken) : false;
         if (!wasPhone) await authAdapter.signOut(parsed.data.refreshToken);

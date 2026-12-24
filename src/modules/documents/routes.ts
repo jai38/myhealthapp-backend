@@ -4,6 +4,17 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { DocumentService } from './document-service.js';
 import { StorageKeyError } from '../storage/storage-keys.js';
 import { requireUuidParams } from '../../middleware/ids.js';
+import { isBusy } from '../../middleware/busy.js';
+import { fieldErrors } from '../../middleware/validation.js';
+import { z } from 'zod';
+
+// T14-01: only these keys. Types and values are checked by the handlers, with their own messages.
+const UploadIntentBody = z.object({ filename: z.unknown().optional(), mimeType: z.unknown().optional(), fileSizeBytes: z.unknown().optional() }).strict();
+const ConfirmUploadBody = z.object({ storageKey: z.unknown().optional(), mimeType: z.unknown().optional(), clientChecksum: z.string().max(128).nullish() }).strict();
+
+function refuseBody(res: Response, error: z.ZodError): void {
+  res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid request', fields: fieldErrors(error) } });
+}
 
 const getParamString = (param: string | string[] | undefined): string => {
   if (Array.isArray(param)) return param[0] || '';
@@ -17,7 +28,9 @@ export function createDocumentRouter(documentService: DocumentService): Router {
   // POST /upload-intent
   router.post('/upload-intent', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const { filename, mimeType, fileSizeBytes } = req.body;
+      const body = UploadIntentBody.safeParse(req.body ?? {});
+      if (!body.success) return refuseBody(res, body.error);
+      const { filename, mimeType, fileSizeBytes } = req.body ?? {};
       if (!filename || !mimeType || !Number.isInteger(fileSizeBytes)) {
         res.status(400).json({
           error: { code: 'BAD_REQUEST', message: 'Missing required upload parameters: filename, mimeType, and numeric fileSizeBytes' },
@@ -59,7 +72,9 @@ export function createDocumentRouter(documentService: DocumentService): Router {
   // Missing uploaded bytes or absent storage object fails closed.
   router.post('/confirm-upload', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const { storageKey, mimeType, clientChecksum } = req.body;
+      const body = ConfirmUploadBody.safeParse(req.body ?? {});
+      if (!body.success) return refuseBody(res, body.error);
+      const { storageKey, mimeType, clientChecksum } = req.body ?? {};
       if (!storageKey || typeof storageKey !== 'string') {
         res.status(400).json({
           error: { code: 'BAD_REQUEST', message: 'storageKey is required' },
@@ -73,7 +88,7 @@ export function createDocumentRouter(documentService: DocumentService): Router {
         patientProfileId,
         storageKey,
         mimeType,
-        clientChecksum
+        clientChecksum ?? undefined
       );
 
       const duplicateOf = await documentService.findExactCopy(patientProfileId, record);
@@ -86,6 +101,8 @@ export function createDocumentRouter(documentService: DocumentService): Router {
         res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Upload not found' } });
         return;
       }
+      // 503 BUSY (with Retry-After) from the error handler: it can be sent again.
+      if (isBusy(err)) return next(err);
       const msg = err instanceof Error ? err.message : 'Upload confirmation failed';
       if (
         msg.includes('Integrity check failed') ||
