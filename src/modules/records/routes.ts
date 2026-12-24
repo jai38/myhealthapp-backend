@@ -10,7 +10,7 @@ import type { ReviewService, Out } from './review-service.js';
 import { DOCUMENT_TYPES } from '../ai-extraction/document-types.js';
 
 const CreateRecordSchema = z
-  .object({ documentIds: z.array(z.string().uuid()).min(1) })
+  .object({ documentIds: z.array(z.string().uuid()).min(1), read: z.boolean().default(true) })
   .strict();
 const RenameRecordSchema = z.object({ title: z.string().trim().min(1).max(MAX_TITLE_LENGTH) }).strict();
 
@@ -77,7 +77,7 @@ export function createRecordRouter(service: RecordService, review: ReviewService
       const parsed = CreateRecordSchema.safeParse(req.body);
       if (!parsed.success) return invalid(res, parsed.error);
       const { userId, pid } = who(req);
-      const r = await service.create(userId, pid, parsed.data.documentIds);
+      const r = await service.create(userId, pid, parsed.data.documentIds, { read: parsed.data.read });
       if (!r.ok) return fail(res, r);
       res.status(201).json({ data: r.value });
     } catch (err) {

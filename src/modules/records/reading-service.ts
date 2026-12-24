@@ -107,7 +107,11 @@ export class ReadingService {
     const genetic = input.requestedType !== null && !typeDef(input.requestedType).contentRead;
     // D7: with AI reading off, nothing is queued. The reading is made already failed (AI_READING_OFF), which is the state
     // the existing "Save Without Reading" path works from: the person types the details themselves.
-    const off = !genetic && !(await this.aiReadingOn(tx, input.userId, input.patientProfileId));
+    // A record the person asked not to be read is never queued either; it carries no failure code, so "Try Again"
+    // (POST /records/:id/read) stays available.
+    const { readingDeclined: declined } = await tx.healthRecord.findUniqueOrThrow({ where: { id: input.recordId }, select: { readingDeclined: true } });
+    const off = !genetic && !declined && !(await this.aiReadingOn(tx, input.userId, input.patientProfileId));
+    const skip = !genetic && (declined || off);
     const now = new Date();
     await tx.recordReading.create({
       data: {
@@ -115,7 +119,7 @@ export class ReadingService {
         recordId: input.recordId,
         patientProfileId: input.patientProfileId,
         requestedByUserId: input.userId,
-        status: genetic ? 'read' : off ? 'failed' : 'queued',
+        status: genetic ? 'read' : skip ? 'failed' : 'queued',
         requestedType: input.requestedType,
         suggestedType: input.carry?.suggestedType ?? (genetic ? input.requestedType : null),
         typeUncertain: input.carry?.typeUncertain ?? false,
@@ -123,16 +127,16 @@ export class ReadingService {
         contentRead: false,
         providerName: this.providerName,
         failureCode: off ? 'AI_READING_OFF' : null,
-        completedAt: genetic || off ? now : null,
+        completedAt: genetic || skip ? now : null,
       },
     });
     if (genetic && input.requestedType) {
       await this.writeItems(tx, { id, recordId: input.recordId, patientProfileId: input.patientProfileId }, [emptyDetailsItem(input.requestedType)]);
       await tx.healthRecord.update({ where: { id: input.recordId }, data: { isRestricted: true } });
-    } else if (!off) {
+    } else if (!skip) {
       await recordAudit(tx, { userId: input.userId, kind: 'READING_QUEUED', resourceId: input.recordId });
     }
-    return { id, needsJob: !genetic && !off };
+    return { id, needsJob: !genetic && !skip };
   }
 
   /** Starts a created reading after its transaction committed. Never throws. */
