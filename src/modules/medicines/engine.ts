@@ -13,6 +13,9 @@ import { addDays, daysBetween, isoWeekday, localDate, localTime, zonedToInstant 
 
 export const DUE_NOW_WINDOW_MS = 2 * 60 * 60 * 1000;
 
+/** T03-13: how long before its time a dose can be recorded as Taken or Skipped. The app uses the same window (EARLY_RECORD_WINDOW). */
+export const EARLY_RECORD_WINDOW_MS = 2 * 60 * 60 * 1000;
+
 export type DoseStatus = 'UPCOMING' | 'DUE_NOW' | 'TAKEN' | 'SKIPPED' | 'MISSED' | 'NOT_CONFIRMED';
 export type CourseStatus = 'ACTIVE' | 'PAUSED' | 'DISCONTINUED' | 'COMPLETED' | 'INACTIVE';
 
