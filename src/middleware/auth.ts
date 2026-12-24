@@ -190,22 +190,28 @@ export const requireCompletedAccount = (req: Request, res: Response, next: NextF
 };
 
 /**
- * H3: the same gate for sessions that are not phone sessions (email accounts). Their account must have a recorded
- * terms and health-data consent, as every phone account does by the end of S03. `enforce` is false only for the mock
- * adapter (local runs and tests), whose sessions are not database accounts and which can't be built in production.
+ * H3 and T01-23: the same gate for sessions that are not phone sessions (email accounts). Their account needs what every
+ * phone account has by the end of S03: recorded terms and health-data consent, and finished details with a date of birth
+ * of 18 or over. It does not depend on configuration. `enforce` is false only for the mock adapter (local runs and
+ * tests), whose sessions are not database accounts and which can't be built in production.
  */
-export type ConsentLookup = (userId: string) => Promise<boolean>;
-export const createRequireCompletedAccount = (hasConsents: ConsentLookup, enforce = true) => {
+export type SignupGap = 'CONSENT_REQUIRED' | 'ACCOUNT_INCOMPLETE';
+export type SignupGapLookup = (userId: string) => Promise<SignupGap | null>;
+export const createRequireCompletedAccount = (signupGap: SignupGapLookup, enforce = true) => {
+  const consentRequired = { error: { code: 'CONSENT_REQUIRED', message: 'Accept the terms and health-data consent first' } };
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const ctx = req.authContext;
-      if (enforce && ctx && ctx.authMethod !== 'phone' && isUuid(ctx.userId) && !(await hasConsents(ctx.userId))) {
-        res.status(403).json({ error: { code: 'CONSENT_REQUIRED', message: 'Accept the terms and health-data consent first' } });
-        return;
+      if (enforce && ctx && ctx.authMethod !== 'phone' && isUuid(ctx.userId)) {
+        const gap = await signupGap(ctx.userId);
+        if (gap) {
+          res.status(403).json(gap === 'CONSENT_REQUIRED' ? consentRequired : { error: { code: 'ACCOUNT_INCOMPLETE', message: 'Finish creating your account first' } });
+          return;
+        }
       }
     } catch (err) {
       if (isBusy(err)) return next(err);
-      res.status(403).json({ error: { code: 'CONSENT_REQUIRED', message: 'Accept the terms and health-data consent first' } });
+      res.status(403).json(consentRequired);
       return;
     }
     requireCompletedAccount(req, res, next);

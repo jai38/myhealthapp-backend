@@ -83,6 +83,11 @@ describe('Phase 10 T3: data export', () => {
       expect(names, n).toContain(n);
     }
     expect(names.some((n) => /^files\/\d{4}-\d{2}-\d{2}_[a-z_]+_[0-9a-f]{8}\/page-01\.pdf$/.test(n))).toBe(true);
+    // T01-20: a receipt reads back with its text hash and language (null on receipts made before the registry).
+    for (const row of JSON.parse(zip.readAsText('data/consents.json'))) {
+      expect(row).toHaveProperty('textSha256');
+      expect(row).toHaveProperty('language');
+    }
     expect(JSON.parse(zip.readAsText('data/implants.json'))[0].name).toBe('Testmed pacemaker A');
     expect(JSON.parse(zip.readAsText('data/emergency-contact.json')).name).toBe('Ravi Test');
     expect(zip.getEntry('summary.pdf')!.getData().subarray(0, 5).toString()).toBe('%PDF-');

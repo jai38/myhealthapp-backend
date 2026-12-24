@@ -743,6 +743,25 @@ describe('Phase 5: phone sign-in with WhatsApp codes', () => {
       expect(replay.status).toBe(410);
     });
 
+    it('an account locked for wrong recovery codes says when to try again, in the header too (T01-02)', async () => {
+      await withRecoveryCode();
+      const wrong = async () => {
+        const req = await requestCode(w);
+        const res = await verify(w, req.body.data.requestId, w.sender.lastCodeFor(E164)!, device());
+        return (n: number) =>
+          Array.from({ length: n }).reduce<Promise<request.Response | null>>(
+            (before) => before.then(() => request(w.app).post(`${API}/auth/second-factor`).send({ secondFactorToken: res.body.data.secondFactorToken, recoveryCode: 'AAAA-BBBB-CCCC-DDDD' })),
+            Promise.resolve(null),
+          );
+      };
+      await (await wrong())(4);
+      advance(w, 31);
+      const locked = (await (await wrong())(2))!;
+      expect(locked.status).toBe(429);
+      expect(locked.body.error.details.retryAfterSeconds).toBeGreaterThan(0);
+      expect(locked.headers['retry-after']).toBe(String(locked.body.error.details.retryAfterSeconds));
+    });
+
     it('locks the challenge after five wrong recovery codes', async () => {
       const { code } = await withRecoveryCode();
       const req = await requestCode(w);

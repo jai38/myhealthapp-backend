@@ -351,8 +351,8 @@ export const createApp = (options?: AppOptions): Express => {
   ];
   const afterProfile = [
     enforceAccessLevel(env.API_PREFIX),
-    // H3: phone sessions need S03 done; any other session needs recorded terms and health-data consent.
-    createRequireCompletedAccount((userId) => phoneAuth.hasRequiredConsents(userId), !(authAdapter instanceof MockAuthProviderAdapter)),
+    // Every account, however it signed up, needs terms and health-data consent and finished details (S03, 18 or over).
+    createRequireCompletedAccount((userId) => phoneAuth.signupGap(userId), !(authAdapter instanceof MockAuthProviderAdapter)),
     // Phase 12 B3: ids of who recorded, added or checked something become names, for people who may see them.
     attributeActors,
   ];

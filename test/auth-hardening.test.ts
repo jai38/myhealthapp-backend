@@ -212,6 +212,9 @@ describe('Security review PR A', () => {
     it('an email account with no recorded consent cannot reach health-data routes', async () => {
       const ok = await signup('asha@seed.ayoreni.test');
       const token = ok.body.data.session.accessToken as string;
+      // T01-23: the account also needs its details finished (S03) before health data.
+      const s03 = { fullName: 'Asha Test', dateOfBirth: '1990-05-01', gender: 'FEMALE', healthDataConsentVersion: HEALTH };
+      expect((await request(db.app).put(`${API}/auth/account`).set(bearer(token)).send(s03)).status).toBe(200);
       expect((await request(db.app).get(`${API}/records`).set(bearer(token))).status).toBe(200);
       await sys(() => getPrismaClient().consentRecord.deleteMany());
       const blocked = await request(db.app).get(`${API}/records`).set(bearer(token));
