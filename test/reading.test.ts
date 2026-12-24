@@ -376,14 +376,14 @@ describe('Plan v2 Phase 5 T1: reading', () => {
       expect(res.body.error.code).toBe('TYPE_NOT_CONFIRMED');
     });
 
-    it('?pending=true lists saved records that still need checking, and not verified or unsaved ones', async () => {
+    it('?pending=true lists records that still need checking (saved, or read and never saved), and not verified ones', async () => {
       const unsaved = await newRecord(a);
       await post(a, `/records/${id}/save`, { nameDecision: 'mine' });
       let pending = (await get(a, '/records?pending=true')).body.data.map((r: any) => r.id);
-      expect(pending).toEqual([id]);
+      expect(pending.sort()).toEqual([id, unsaved].sort());
       await checkAll(a, id);
       pending = (await get(a, '/records?pending=true')).body.data.map((r: any) => r.id);
-      expect(pending).toEqual([]);
+      expect(pending).toEqual([unsaved]);
       expect((await get(a, '/records')).body.data.map((r: any) => r.id).sort()).toEqual([id, unsaved].sort());
       expect((await get(a, '/records?pending=maybe')).status).toBe(400);
     });

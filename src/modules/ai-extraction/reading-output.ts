@@ -104,6 +104,34 @@ const GOVT_ID = /\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b|aadh?aa?r|passport\s*(no|number
 /** A card number or a UPI id: never extracted from a bill (DOC-07 BIL-A04). */
 const PAYMENT_ID = /\b(?:\d[ -]?){13,19}\b|[a-z0-9._-]{2,}@[a-z]{2,}/i;
 
+/** A sign in the as-written text that part of it could not be read. */
+const ILLEGIBLE = /[?？\uFFFD]|\b(illegible|unreadable)\b|[[(]\s*(unclear|\.{2,}|…)\s*[\])]/i;
+
+/** The numbers in a text, in order ("1,50,000" is one number). */
+const numbersIn = (text: string): string[] => text.replace(/(?<=\p{Nd}),(?=\p{Nd})/gu, '').match(/\p{Nd}+(\.\p{Nd}+)?/gu) ?? [];
+
+/** Whether every number of `value` appears in `source`, in the same order. */
+function numbersAppearIn(value: string, source: string): boolean {
+  const have = numbersIn(source);
+  let from = 0;
+  return numbersIn(value).every((n) => {
+    const at = have.indexOf(n, from);
+    from = at + 1;
+    return at >= 0;
+  });
+}
+
+/**
+ * Rule 13 safety net for medicine fields: flag, never change. A field is unclear when its as-written text has an
+ * illegible marker, when the model's value has a number that text does not, or when the printed line has a marker
+ * and the field has a number the line does not.
+ */
+function doubtfulMedicineField(asWritten: string, modelValue: string | null, line: string | null): boolean {
+  if (ILLEGIBLE.test(asWritten)) return true;
+  if (modelValue !== null && !numbersAppearIn(modelValue, asWritten)) return true;
+  return line !== null && ILLEGIBLE.test(line) && !numbersAppearIn(asWritten, line);
+}
+
 function clean(value: unknown): string | null {
   if (typeof value === 'number' && Number.isFinite(value)) return String(value);
   if (typeof value !== 'string') return null;
@@ -144,7 +172,7 @@ export function emptyDetailsItem(type: DocumentType): ExtractedItem {
   };
 }
 
-function normalizeFields(type: DocumentType, group: string, kind: string, raw: unknown): ExtractedField[] {
+function normalizeFields(type: DocumentType, group: string, kind: string, raw: unknown, line: string | null): ExtractedField[] {
   const def = kindDef(type, group, kind);
   if (!def) return [];
   const rawFields = asObject(raw) ?? {};
@@ -171,7 +199,8 @@ function normalizeFields(type: DocumentType, group: string, kind: string, raw: u
       const iso = validIsoDate(rawValue ?? literal ?? '');
       out.push({ key, asWritten: literal, readValue: iso, unclear: iso === null || flaggedUnclear });
     } else {
-      out.push({ key, asWritten: literal, readValue: literal, unclear: flaggedUnclear });
+      const doubtful = group === 'medicines' && literal !== null && doubtfulMedicineField(literal, rawValue, line);
+      out.push({ key, asWritten: literal, readValue: literal, unclear: flaggedUnclear || doubtful });
     }
   }
   return out;
@@ -217,7 +246,8 @@ export function normalizeExtraction(type: DocumentType, raw: unknown, pageCount:
     if (!kd) continue; // not a group or kind of this type
 
     const rawFields = obj.fields;
-    const fields = guardFields(type, kind, normalizeFields(type, group, kind, Array.isArray(rawFields) ? fieldsFromList(rawFields) : rawFields));
+    const line = clean(obj.line ?? obj.asWritten);
+    const fields = guardFields(type, kind, normalizeFields(type, group, kind, Array.isArray(rawFields) ? fieldsFromList(rawFields) : rawFields, line));
     const primary = kd.primary ? fields.find((f) => f.key === kd.primary) : undefined;
     if (kd.primary) {
       // No main value, or a placeholder in its place: no row (B4). The section then reads as unreadable, not as "none".
@@ -234,7 +264,7 @@ export function normalizeExtraction(type: DocumentType, raw: unknown, pageCount:
       section: clean(obj.section)?.slice(0, 200) ?? null,
       sourcePage: normalizePage(obj.page ?? obj.sourcePage, pageCount),
       crop: normalizeCrop(obj.box ?? obj.crop),
-      asWritten: clean(obj.line ?? obj.asWritten),
+      asWritten: line,
       fields,
     };
     if (group === 'details') {

@@ -1049,6 +1049,8 @@ model HealthRecord {
   /// Phase 12 (B3): who added it and who checked it (plain user ids; null for older rows).
   createdByUserId    String?   @map("created_by_user_id") @db.Uuid
   checkedByUserId    String?   @map("checked_by_user_id") @db.Uuid
+  /// The person asked for this record not to be read (`read: false`). Nothing goes to the AI provider until they ask.
+  readingDeclined    Boolean   @default(false) @map("reading_declined")
 
   patientProfile  PatientProfile       @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
   previousVersion HealthRecord?        @relation("RecordVersions", fields: [previousVersionId], references: [id], onDelete: SetNull)

@@ -204,8 +204,9 @@ export class RecordService {
     private readonly renderer: PdfPageRenderer = new PopplerPageRenderer(),
   ) {}
 
-  /** `documentIds` are confirmed uploads, in page order. */
-  async create(userId: string, patientProfileId: string, documentIds: string[]): Promise<RecordResult<RecordDetail>> {
+  /** `documentIds` are confirmed uploads, in page order. With `read: false` the record is not read at all. */
+  async create(userId: string, patientProfileId: string, documentIds: string[], options: { read?: boolean } = {}): Promise<RecordResult<RecordDetail>> {
+    const read = options.read ?? true;
     if (documentIds.length < 1) return { ok: false, status: 400, code: 'VALIDATION_ERROR', message: 'Add at least one page' };
     if (new Set(documentIds).size !== documentIds.length) {
       return { ok: false, status: 400, code: 'VALIDATION_ERROR', message: 'The same upload is listed twice' };
@@ -248,13 +249,16 @@ export class RecordService {
           data: {
             patientProfileId,
             createdByUserId: userId,
+            readingDeclined: !read,
             pages: { create: ordered.map((d, i) => ({ patientProfileId, documentId: d.id, position: i + 1 })) },
           },
         });
         await recordAudit(tx, { userId, kind: 'CREATED', resourceId: record.id });
         // D2: reading starts by itself. The job starts after this transaction commits. Phase 10 D7: with AI reading
         // off, no reading is queued at all (readingStatus stays 'not_read') and the person types the details.
-        const reading = (await this.readings.aiReadingOn(tx, userId, patientProfileId))
+        // `read: false` takes the same path.
+        if (!read) await recordAudit(tx, { userId, kind: 'READING_DECLINED', resourceId: record.id });
+        const reading = read && (await this.readings.aiReadingOn(tx, userId, patientProfileId))
           ? await this.readings.createReading(tx, { recordId: record.id, patientProfileId, userId, requestedType: null })
           : null;
         const row = await tx.healthRecord.findUniqueOrThrow({ where: { id: record.id }, include: recordInclude });
@@ -275,7 +279,8 @@ export class RecordService {
   }
 
   /**
-   * `pending` = saved records still to review (unverified or partially verified): S06 Records to Review.
+   * `pending` = records still to check (S06 Records to Review): saved ones that are unverified or partially verified,
+   * and ones whose reading finished but were never saved.
    * Newest first. With `limit` (or a `cursor`) one page is returned (T3-25); without, every record, as before.
    * The cursor is the last row's time and id, so a record added or deleted meanwhile neither repeats nor skips one.
    */
@@ -284,13 +289,18 @@ export class RecordService {
     opts: { pending?: boolean; limit?: number; after?: RecordCursor } = {},
   ): Promise<{ records: RecordSummary[]; nextCursor: string | null }> {
     const limit = opts.limit ?? (opts.after ? DEFAULT_PAGE_SIZE : undefined);
+    const filters: Prisma.HealthRecordWhereInput[] = [];
+    if (opts.pending) {
+      filters.push({
+        OR: [
+          { savedAt: { not: null }, verificationStatus: { in: ['unverified', 'partially_verified'] } },
+          { savedAt: null, readings: { some: { supersededAt: null, status: 'read' } } },
+        ],
+      });
+    }
+    if (opts.after) filters.push({ OR: [{ createdAt: { lt: opts.after.at } }, { createdAt: opts.after.at, id: { lt: opts.after.id } }] });
     const found = await this.prisma.healthRecord.findMany({
-      where: {
-        patientProfileId,
-        deletedAt: null,
-        ...(opts.pending ? { savedAt: { not: null }, verificationStatus: { in: ['unverified', 'partially_verified'] } } : {}),
-        ...(opts.after ? { OR: [{ createdAt: { lt: opts.after.at } }, { createdAt: opts.after.at, id: { lt: opts.after.id } }] } : {}),
-      },
+      where: { patientProfileId, deletedAt: null, AND: filters },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       include: recordInclude,
       ...(limit ? { take: limit + 1 } : {}),

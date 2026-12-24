@@ -206,6 +206,8 @@ export class ReviewService {
         return fail(409, 'READING_HAS_CHECKED_ITEMS', 'Some items are already checked');
       }
       if (cur) await tx.recordReading.update({ where: { id: cur.id }, data: { supersededAt: new Date() } });
+      // Asking for the reading withdraws an earlier `read: false`.
+      if (record.readingDeclined) await tx.healthRecord.update({ where: { id: recordId }, data: { readingDeclined: false } });
       const created = await this.readings.createReading(tx, {
         recordId,
         patientProfileId: pid,
@@ -254,6 +256,7 @@ export class ReviewService {
             documentType: seg.type,
             typeConfirmedAt: new Date(),
             splitFromRecordId: recordId,
+            readingDeclined: record.readingDeclined,
             isRestricted: genetic,
             pages: {
               create: isPdf
