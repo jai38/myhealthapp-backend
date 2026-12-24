@@ -1,3 +1,4 @@
+import { BEFORE_BIRTH_MESSAGE, DATE_BEFORE_BIRTH, beforeBirth, birthDateOf } from '../access/birth-date.js';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { runTransaction } from '../persistence/database.js';
 import { recordAudit } from './audit.js';
@@ -49,6 +50,8 @@ export interface ImplantStore {
   remove(patientProfileId: string, id: string, reason: ImplantRemovalReason | null, now: Date, userId: string, removedOn?: { year: number | null; month: number | null }): Promise<boolean>;
   /** Null when it isn't this patient's or isn't removed. */
   restore(patientProfileId: string, id: string, userId: string): Promise<ImplantRow | null>;
+  /** YYYY-MM-DD, for the "not before birth" check. */
+  getBirthDate(patientProfileId: string): Promise<string | null>;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -100,6 +103,10 @@ export class PrismaImplantStore implements ImplantStore {
     });
   }
 
+  async getBirthDate(patientProfileId: string): Promise<string | null> {
+    return birthDateOf(this.prisma, patientProfileId);
+  }
+
   async restore(patientProfileId: string, id: string, userId: string): Promise<ImplantRow | null> {
     if (!UUID.test(id)) return null;
     return runTransaction(this.prisma, async (tx) => {
@@ -145,6 +152,12 @@ export function checkMonthYear(year: number | null, month: number | null, now: D
   return [];
 }
 
+/** T06-02: null when the year (and month) are not before the person was born. */
+export function implantBeforeBirth(year: number | null, month: number | null, dob: string | null, yearPath: string) {
+  if (year === null || !beforeBirth(year, month, dob)) return null;
+  return { ok: false as const, status: 400 as const, code: DATE_BEFORE_BIRTH, message: BEFORE_BIRTH_MESSAGE, fields: [{ path: yearPath, message: BEFORE_BIRTH_MESSAGE }] };
+}
+
 export class ImplantService {
   constructor(private readonly store: ImplantStore, private readonly clock: () => Date = () => new Date()) {}
 
@@ -168,6 +181,8 @@ export class ImplantService {
     };
     const fields = this.checkDate(input.placedYear, input.placedMonth);
     if (fields.length > 0) return { ok: false, status: 400, code: 'VALIDATION_ERROR', message: 'Invalid implant', fields };
+    const early = implantBeforeBirth(input.placedYear, input.placedMonth, await this.store.getBirthDate(patientProfileId), 'placedYear');
+    if (early) return early;
     return { ok: true, value: implantView(await this.store.create(patientProfileId, input, userId)) };
   }
 
@@ -182,6 +197,10 @@ export class ImplantService {
     if (body.placedYear === null && body.placedMonth === undefined) patch.placedMonth = null;
     const fields = this.checkDate(year, patch.placedMonth !== undefined ? patch.placedMonth : month);
     if (fields.length > 0) return { ok: false, status: 400, code: 'VALIDATION_ERROR', message: 'Invalid implant', fields };
+    if (body.placedYear !== undefined || body.placedMonth !== undefined) {
+      const early = implantBeforeBirth(year, patch.placedMonth !== undefined ? patch.placedMonth : month, await this.store.getBirthDate(patientProfileId), 'placedYear');
+      if (early) return early;
+    }
     const row = await this.store.update(patientProfileId, id, patch, userId);
     return row ? { ok: true, value: implantView(row) } : NOT_FOUND;
   }
@@ -204,6 +223,8 @@ export class ImplantService {
       }
     }
     if (fields.length > 0) return { ok: false, status: 400, code: 'VALIDATION_ERROR', message: 'Invalid implant', fields };
+    const early = implantBeforeBirth(year, month, await this.store.getBirthDate(patientProfileId), 'removedYear');
+    if (early) return early;
     const removed = await this.store.remove(patientProfileId, id, reason, this.clock(), userId, { year, month });
     return removed ? { ok: true, value: null } : NOT_FOUND;
   }

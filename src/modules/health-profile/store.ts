@@ -1,3 +1,4 @@
+import { birthDateOf } from '../access/birth-date.js';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import { runTransaction } from '../persistence/database.js';
 import { assertFresh, type IfMatch } from '../../middleware/if-match.js';
@@ -93,6 +94,8 @@ export type AllergyInput = Pick<AllergyRow, 'allergenAsTyped' | 'matchedName' | 
  */
 export interface HealthProfileStore {
   getProfile(patientProfileId: string): Promise<HealthProfileRow | null>;
+  /** YYYY-MM-DD, for the "not before birth" check. */
+  getBirthDate(patientProfileId: string): Promise<string | null>;
   /** Fields left out stay as they are; null clears. With `audit`, the audit row is written in the same transaction. */
   upsertProfile(patientProfileId: string, patch: Partial<HealthProfileRow>, audit?: Omit<AuditTarget, 'resourceId'>, extras?: ProfileWriteExtras): Promise<HealthProfileRow>;
   /** The latest change of height and of blood group (D13); null for a field that never changed. */
@@ -125,6 +128,10 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export class PrismaHealthProfileStore implements HealthProfileStore {
   constructor(private readonly prisma: PrismaClient) {}
+
+  async getBirthDate(patientProfileId: string): Promise<string | null> {
+    return birthDateOf(this.prisma, patientProfileId);
+  }
 
   async getProfile(patientProfileId: string): Promise<HealthProfileRow | null> {
     const p = await this.prisma.healthProfile.findUnique({ where: { patientProfileId } });

@@ -1,4 +1,5 @@
 import type { PrismaClient } from '@prisma/client';
+import { inOneScope } from '../persistence/database.js';
 import { isUuid } from '../../middleware/ids.js';
 import { eligibleItems } from '../conditions/suggestions.js';
 import { fold } from '../conditions/rules.js';
@@ -60,7 +61,8 @@ export interface Loaded {
 
 /** Everything the timeline is built from, for one patient. Read only; nothing is written. */
 export async function loadTimeline(prisma: PrismaClient, pid: string): Promise<Loaded> {
-  const [recordRows, eventRows, conditionRows, reactionRows] = await Promise.all([
+  // One scope for the four reads (one transaction, not one each).
+  const [recordRows, eventRows, conditionRows, reactionRows] = await inOneScope(prisma, () => Promise.all([
     prisma.healthRecord.findMany({
       where: { patientProfileId: pid, deletedAt: null, savedAt: { not: null }, documentType: { notIn: ['medical_bill'] } },
       select: recordSelect,
@@ -68,7 +70,7 @@ export async function loadTimeline(prisma: PrismaClient, pid: string): Promise<L
     prisma.courseEvent.findMany({ where: { patientProfileId: pid }, include: { course: { select: { nameAsWritten: true, strength: true } } } }),
     prisma.condition.findMany({ where: { patientProfileId: pid, deletedAt: null, mergedIntoId: null } }),
     listDatedReactions(prisma, pid),
-  ]);
+  ]));
   const records = recordRows.map(toLRecord).filter((r): r is LRecord => r !== null);
   const builts: Built[] = [];
   for (const r of records) builts.push(...recordEntries(r));

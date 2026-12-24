@@ -4,7 +4,8 @@ import { runTransaction } from '../persistence/database.js';
 import { defaultRecordTitle } from '../records/records.js';
 import { effectiveValue } from '../records/review-rules.js';
 import { recordAudit } from './audit.js';
-import { checkMonthYear, implantView, type FieldError, type ImplantBody, type ImplantResult, type ImplantRow } from './implants.js';
+import { birthDateOf } from '../access/birth-date.js';
+import { checkMonthYear, implantBeforeBirth, implantView, type FieldError, type ImplantBody, type ImplantResult, type ImplantRow } from './implants.js';
 
 /**
  * Plan v2 Phase 9 D16 (PR-03 v1.2 Screen D): "Your hospital record mentions 1 implant". A suggestion comes only from a
@@ -121,6 +122,8 @@ export class ImplantSuggestionService {
     if (!item || item.added || item.dismissed) return NOT_FOUND;
     const fields: FieldError[] = checkMonthYear(body.placedYear ?? null, body.placedMonth ?? null, this.clock(), 'placedYear', 'placedMonth');
     if (fields.length > 0) return { ok: false, status: 400, code: 'VALIDATION_ERROR', message: 'Invalid implant', fields };
+    const early = implantBeforeBirth(body.placedYear ?? null, body.placedMonth ?? null, await birthDateOf(this.prisma, pid), 'placedYear');
+    if (early) return early;
     const row = await runTransaction(this.prisma, async (tx) => {
       const created = await tx.implant.create({
         data: {

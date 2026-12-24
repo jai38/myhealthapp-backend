@@ -155,6 +155,8 @@ export interface RecordCtx {
   createdAt: Date;
   documentDate: Date | null;
   documentType: string | null;
+  isRestricted: boolean;
+  savedAt: Date | null;
 }
 export interface DeviceCtx {
   name: string;
@@ -174,17 +176,21 @@ const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFi
 export function renderItem(type: ItemType, params: Params, ctx: RenderCtx): { title: string; detail: string | null } {
   const rec = ctx.record ?? null;
   // The record's own title, only when the person or Records chose one (the default title is just the date).
-  const recTitle = rec?.title ?? null;
+  // T05-07: a restricted (genetic) record is never named, by its title or its kind, exactly as Records shows it.
+  const restricted = rec?.isRestricted === true || (rec?.documentType ?? params.documentType) === 'genetic_report';
+  const recTitle = restricted ? 'Restricted record' : (rec?.title ?? null);
+  const kindNoun = (type: unknown): string => (restricted ? 'record' : nounOf(type));
   switch (type) {
     case 'record_ready': {
       const n = num(params.count);
-      const noun = nounOf(rec?.documentType ?? params.documentType);
+      const noun = kindNoun(rec?.documentType ?? params.documentType);
       const parts = [recTitle, rec ? dayLabel(rec.createdAt) : null, n !== null ? `${n} ${n === 1 ? 'item' : 'items'} to check` : null].filter(Boolean);
       return { title: `Your ${noun} is ready to check`, detail: parts.join(' · ') || null };
     }
     case 'record_check_reminder': {
-      const noun = nounOf(rec?.documentType ?? params.documentType);
-      const date = rec ? dayLabel(rec.documentDate ?? rec.createdAt) : null;
+      const noun = kindNoun(rec?.documentType ?? params.documentType);
+      // Records shows no document date for a restricted record.
+      const date = rec ? dayLabel((restricted ? null : rec.documentDate) ?? rec.createdAt) : null;
       return { title: `Finish checking your ${noun}`, detail: [recTitle, date].filter(Boolean).join(' · ') || null };
     }
     case 'reading_failed': {
@@ -194,8 +200,13 @@ export function renderItem(type: ItemType, params: Params, ctx: RenderCtx): { ti
       const detail = [added ? `${files} added ${added}` : files, pages !== null ? `${pages} ${pages === 1 ? 'page' : 'pages'}` : null].filter(Boolean).join(' · ');
       return { title: "We couldn't read your document", detail };
     }
-    case 'reading_nothing_to_check':
-      return { title: `Your ${nounOf(rec?.documentType ?? params.documentType)} is saved`, detail: null };
+    case 'reading_nothing_to_check': {
+      // T05-06: "saved" only once the person has saved it.
+      const type = rec?.documentType ?? params.documentType;
+      if (rec?.savedAt) return { title: `Your ${kindNoun(type)} is saved`, detail: null };
+      if (!restricted && !isDocumentType(type)) return { title: "We couldn't tell what this document is", detail: 'Open it to check' };
+      return { title: `Your ${kindNoun(type)} is not saved yet`, detail: 'Open it to check' };
+    }
     case 'course_ended': {
       const end = str(params.endDate);
       const yesterday = end ? new Date(Date.parse(`${ctx.today}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10) : null;
@@ -228,6 +239,7 @@ export function renderItem(type: ItemType, params: Params, ctx: RenderCtx): { ti
     case 'family_access_removed': {
       const who = str(params.name) ?? 'Someone';
       if (params.direction === 'you_were_removed') return { title: `Your access to ${who}'s profile was removed`, detail: null };
+      if (params.direction === 'guardian_stopped') return { title: `${who} is no longer a guardian of ${str(params.childName) ?? 'your child'}`, detail: null };
       if (params.direction === 'declined') return { title: `${who} declined your request`, detail: null };
       return { title: `${who} stopped managing your profile`, detail: null };
     }

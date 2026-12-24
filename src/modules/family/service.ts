@@ -1,3 +1,4 @@
+import { activityLabel } from './activity-labels.js';
 import { REVIEWER_ACCOUNT_CREATED } from '../phone-auth/reviewer.js';
 import { indiaDate, eighteenthBirthday, guardianAccessEnded, GUARDIAN_LINK, TURNED_18 } from './age.js';
 import crypto from 'node:crypto';
@@ -724,6 +725,7 @@ export class FamilyService {
     if (!g || (g.role === 'GUARDIAN' && (await this.dependentTurned18(this.prisma, g.patientProfileId)))) throw notFound();
     const myName = await this.nameOf(granteeUserId);
     let ownerPid: string | null = null;
+    const otherGuardianPids: string[] = [];
     await runTransaction(this.prisma, async (tx) => {
       if (g.role === 'GUARDIAN') {
         await this.lockProfile(tx, g.patientProfileId);
@@ -738,8 +740,20 @@ export class FamilyService {
           ownerPid = ownerProfile.id;
         }
       }
+      // T07-08: the child's other guardian hears it on their own profile.
+      if (g.role === 'GUARDIAN' && g.status === 'ACTIVE') {
+        const child = await tx.patientProfile.findUnique({ where: { id: g.patientProfileId }, select: { fullName: true } });
+        const others = await tx.profileGrant.findMany({ where: { patientProfileId: g.patientProfileId, role: 'GUARDIAN', status: 'ACTIVE', id: { not: g.id } }, select: { granteeUserId: true } });
+        for (const o of others) {
+          const profile = await tx.patientProfile.findUnique({ where: { userId: o.granteeUserId }, select: { id: true } });
+          if (!profile) continue;
+          await this.item(tx, profile.id, 'family_access_removed', `family_guardian_stopped:${g.id}`, { direction: 'guardian_stopped', name: myName ?? '', childName: child?.fullName ?? '' });
+          otherGuardianPids.push(profile.id);
+        }
+      }
     });
     if (ownerPid && g.status === 'ACTIVE') void this.opts.ownerPush?.(ownerPid).catch(() => undefined);
+    for (const pid of otherGuardianPids) void this.opts.ownerPush?.(pid).catch(() => undefined);
     return { grantId: g.id, status: 'REVOKED' as const };
   }
 
@@ -1005,7 +1019,7 @@ export class FamilyService {
     const rows = await this.prisma.auditEvent.findMany({ where: { patientProfileId: own }, orderBy: { createdAt: 'desc' }, take: Math.min(Math.max(limit, 1), 100), select: { userId: true, action: true, createdAt: true } });
     const names = new Map<string, string | null>();
     for (const r of rows) if (!names.has(r.userId)) names.set(r.userId, await this.nameOf(r.userId));
-    return rows.map((r) => ({ actorId: r.userId, actorName: names.get(r.userId) ?? null, isYou: r.userId === userId, action: r.action, at: r.createdAt.toISOString() }));
+    return rows.map((r) => ({ actorId: r.userId, actorName: names.get(r.userId) ?? null, isYou: r.userId === userId, action: r.action, label: activityLabel(r.action), at: r.createdAt.toISOString() }));
   }
 
   // ---------------------------------------------------------------- 3. children

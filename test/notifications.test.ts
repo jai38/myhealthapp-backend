@@ -154,7 +154,7 @@ describe('Phase 8 T1: notifications', () => {
       const f = await feed(c, c.a.token);
       expect(f.count).toBe(0);
       expect(f.attention).toEqual([]);
-      expect(f.updates[0]).toMatchObject({ type: 'reading_nothing_to_check', group: 'updates', title: 'Your scan report is saved', detail: null, opens: 'record_check' });
+      expect(f.updates[0]).toMatchObject({ type: 'reading_nothing_to_check', group: 'updates', title: 'Your scan report is not saved yet', detail: 'Open it to check', opens: 'record_check' });
     });
 
     it('a reading failed names the upload by date and page count, never content', async () => {
