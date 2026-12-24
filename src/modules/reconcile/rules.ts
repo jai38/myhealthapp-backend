@@ -267,6 +267,8 @@ export interface DecisionFacts {
   primary: 'none' | 'active' | 'paused' | 'finished';
   /** Matching worked. */
   matchingOk: boolean;
+  /** The person tracks (active or paused) some medicine they could say this line is, whatever its name. */
+  hasTracked?: boolean;
 }
 
 /**
@@ -310,6 +312,9 @@ export function allowedDecisions(f: DecisionFacts): Decision[] {
     menu = menu.filter((d) => d !== 'change' && d !== 'restart' && d !== 'new_course' && d !== 'link');
     if (f.primary === 'none' && !menu.includes('track')) menu.unshift('track');
   }
+  // Nothing matched by name: the person may still say it is one they track ("This is the same as..."). Linking changes
+  // nothing on that medicine; which one is theirs to choose.
+  if (f.primary === 'none' && f.hasTracked) menu.splice(1, 0, 'link');
   // The person's other doctor disagrees with what they track: no change until they say they checked (enforced on confirm).
   if (f.labels.includes('different_instructions_other_doctor') && !menu.includes('keep_existing')) menu.splice(1, 0, 'keep_existing');
   return menu;

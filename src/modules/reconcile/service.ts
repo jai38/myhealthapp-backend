@@ -453,7 +453,7 @@ export class ReconcileService {
       const currentUseNeeded = ready && ctx ? needsCurrentUse({ labels: codes, primary: primaryKind }) : false;
       const basis = this.basisOf(matches, { allergies: allergyMatches.map((a) => a.id).sort(), unavailable: !ctx, newer: Boolean(codes.includes('older_prescription')), ...(disagrees.length > 0 ? { disagrees: true } : {}) });
       const allowed = ready
-        ? allowedDecisions({ kind: 'medicine', labels: codes, hasLiveMatch: matches.some((c) => c.status === 'ACTIVE' || c.status === 'PAUSED'), primary: primaryKind, matchingOk: Boolean(ctx) })
+        ? allowedDecisions({ kind: 'medicine', labels: codes, hasLiveMatch: matches.some((c) => c.status === 'ACTIVE' || c.status === 'PAUSED'), primary: primaryKind, matchingOk: Boolean(ctx), hasTracked: ctx?.courses.some((c) => c.status === 'ACTIVE' || c.status === 'PAUSED') })
         : (['record_only', 'decide_later'] as Decision[]);
       return {
         item, name, fields, regimen, injection, matches, primary, primaryKind, labels: sorted, allowed,

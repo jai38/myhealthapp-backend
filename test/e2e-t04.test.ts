@@ -393,6 +393,35 @@ describe('e2e T04: records and reconcile', () => {
     });
   });
 
+  describe('T04-14: saying a line is the same as a tracked medicine', () => {
+    const tracked = async (p: TestPatient) => (await as(p).post('/courses', { kind: 'medicine', nameAsWritten: 'Testbrand Q', schedule: { times: ['08:00'], days: [], asNeeded: false } })).body.data.id as string;
+    const lineOf = async () => {
+      const { recordId } = await seed(a, 'prescription', [med('Testmed A')]);
+      return { recordId, line: (await reconcileOf(recordId)).medicines[0] };
+    };
+
+    it('offers link on an unmatched line and records it without a new course or any change', async () => {
+      const id = await tracked(a);
+      const { recordId, line } = await lineOf();
+      expect(line.allowedDecisions).toEqual(['track', 'link', 'record_only', 'decide_later']);
+      const before = await courses();
+      const res = await confirm(recordId, [{ lineId: line.lineId, decision: 'link', basis: line.basis, courseId: id }]);
+      expect(res.body.data.results[0]).toMatchObject({ status: 'applied', courseId: id });
+      expect(await courses()).toEqual(before);
+      expect((await reconcileOf(recordId)).medicines[0].decision).toMatchObject({ decision: 'link', courseId: id });
+    });
+
+    it('is not offered with nothing tracked, and never takes another patient\'s medicine', async () => {
+      const theirs = await tracked(b);
+      const first = await lineOf();
+      expect(first.line.allowedDecisions).not.toContain('link');
+      await tracked(a);
+      const { recordId, line } = await lineOf();
+      const res = await confirm(recordId, [{ lineId: line.lineId, decision: 'link', basis: line.basis, courseId: theirs }]);
+      expect(res.body.data.results[0]).toMatchObject({ status: 'rejected', code: 'COURSE_NOT_FOUND' });
+    });
+  });
+
   describe('T04-12: one medicine on two lines is one schedule with several doses', () => {
     const two = (second: Record<string, FieldSpec> = {}) =>
       seed(a, 'prescription', [med('Testmed A', { amount: '1 tablet', frequency: 'morning' }), med('Testmed A', { amount: '2 tablets', frequency: 'night', ...second })]);
