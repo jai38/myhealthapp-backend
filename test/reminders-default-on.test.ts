@@ -63,16 +63,28 @@ describe('medicine reminders are on by default', () => {
   };
   const counts = () => sys(async () => ({ versions: await getBasePrismaClient().scheduleVersion.count(), intakes: await getBasePrismaClient().intakeEntry.count() }));
 
-  async function signIn(installId: string) {
+  async function signIn(installId: string, platform: 'android' | 'web' = 'android') {
     const r = await request(app).post(`${API}/auth/otp/request`).set('X-Forwarded-For', `10.8.0.${++ip}`).send({ phone: PHONE, installId, termsVersion: '2026-11-terms-privacy-v1' });
     expect(r.status).toBe(200);
-    const v = await request(app).post(`${API}/auth/otp/verify`).send({ requestId: r.body.data.requestId, code: wa.lastCodeFor(PHONE), device: { installId, name: 'Test phone', platform: 'android' } });
+    const v = await request(app).post(`${API}/auth/otp/verify`).send({ requestId: r.body.data.requestId, code: wa.lastCodeFor(PHONE), device: { installId, name: platform === 'web' ? 'Web browser' : 'Test phone', platform } });
     expect(v.status).toBe(200);
     clock = new Date(clock.getTime() + 31_000);
     return v.body.data.accessToken as string;
   }
   const state = async (token: string) => (await request(app).get(`${API}/auth/devices/current/reminders`).set('Authorization', `Bearer ${token}`)).body.data;
   const setPhone = (token: string, enabled: boolean) => request(app).put(`${API}/auth/devices/current/reminders`).set('Authorization', `Bearer ${token}`).send({ enabled });
+
+  it('a web sign-in never takes reminders from a phone, before or after the phone signs in', async () => {
+    const web = await signIn('0b8a2c1e-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'web');
+    expect(await state(web)).toMatchObject({ remindersEnabled: false, ringsOn: null });
+    const phone = await signIn('0b8a2c1e-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
+    expect(await state(phone)).toMatchObject({ remindersEnabled: true, ringsOn: { current: true } });
+    // Neither turning it on nor the first-use claim gives it to a browser.
+    const again = await signIn('0b8a2c1e-cccc-4ccc-8ccc-cccccccccccc', 'web');
+    expect((await setPhone(again, true)).body.data).toMatchObject({ remindersEnabled: false });
+    const claim = await request(app).put(`${API}/auth/devices/current/reminders`).set('Authorization', `Bearer ${again}`).send({ useDefault: true });
+    expect(claim.body.data).toMatchObject({ remindersEnabled: false, claimed: false, ringsOn: { name: 'Test phone' } });
+  });
 
   it('a new timed schedule has reminders on; off stays off; when-needed has none and gets them when it becomes timed', async () => {
     expect((await create({ times: ['08:00'] })).schedule.remindersOn).toBe(true);

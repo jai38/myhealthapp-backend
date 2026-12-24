@@ -1,3 +1,4 @@
+import { canRing } from '../persistence/reminder-phone.js';
 import type { Prisma, PrismaClient, Notification } from '@prisma/client';
 import { inOneScope, runTransaction } from '../persistence/database.js';
 import { isUuid } from '../../middleware/ids.js';
@@ -492,12 +493,14 @@ export class NotificationService {
   }
 
   async reminders(userId: string, deviceId: string): Promise<RemindersState> {
-    const devices = await this.prisma.device.findMany({ where: { userId, revokedAt: null }, orderBy: { createdAt: 'asc' }, select: { id: true, name: true, model: true, remindersEnabled: true, lockScreenNames: true } });
+    const devices = await this.prisma.device.findMany({ where: { userId, revokedAt: null }, orderBy: { createdAt: 'asc' }, select: { id: true, name: true, model: true, platform: true, remindersEnabled: true, lockScreenNames: true } });
     const me = devices.find((d) => d.id === deviceId);
     if (!me) throw notFound('Device');
-    const ringing = me.remindersEnabled ? me : devices.find((d) => d.remindersEnabled);
+    // A web sign-in from before this rule may still carry the flag: it never counts.
+    const rings = (d: (typeof devices)[number]) => canRing(d.platform) && d.remindersEnabled;
+    const ringing = rings(me) ? me : devices.find(rings);
     return {
-      remindersEnabled: me.remindersEnabled,
+      remindersEnabled: rings(me),
       lockScreenNames: me.lockScreenNames,
       phonesSignedIn: devices.length,
       ringsOn: ringing ? { id: ringing.id, name: ringing.name, model: ringing.model, current: ringing.id === deviceId } : null,
@@ -519,13 +522,13 @@ export class NotificationService {
     let claimed: boolean | undefined;
     await runTransaction(this.prisma, async (tx) => {
       await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId}::uuid FOR UPDATE`;
-      const devices = await tx.device.findMany({ where: { userId, revokedAt: null }, select: { id: true, remindersEnabled: true } });
+      const devices = await tx.device.findMany({ where: { userId, revokedAt: null }, select: { id: true, platform: true, remindersEnabled: true } });
       const me = devices.find((d) => d.id === deviceId);
       if (!me) throw notFound('Device');
       let value: boolean;
-      if ('enabled' in input) value = input.enabled;
+      if ('enabled' in input) value = input.enabled && canRing(me.platform);
       else {
-        value = me.remindersEnabled || !devices.some((d) => d.id !== deviceId && d.remindersEnabled);
+        value = canRing(me.platform) && (me.remindersEnabled || !devices.some((d) => d.id !== deviceId && canRing(d.platform) && d.remindersEnabled));
         claimed = value;
       }
       if (value !== me.remindersEnabled) {

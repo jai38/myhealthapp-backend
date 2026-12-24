@@ -24,7 +24,7 @@ import {
   type RefreshRow,
 } from './phone-auth-store.js';
 import { runTransaction, inOneScope } from '../persistence/database.js';
-import { noPhoneRings } from '../persistence/reminder-phone.js';
+import { canRing, noPhoneRings } from '../persistence/reminder-phone.js';
 import { assertFresh, type IfMatch } from '../../middleware/if-match.js';
 
 const FINAL_DELIVERY: OtpDelivery[] = ['DELIVERED', 'WHATSAPP_UNAVAILABLE', 'FAILED'];
@@ -343,7 +343,7 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
         await tx.refreshToken.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: now } });
 
         const device = await tx.device.create({
-          data: { userId, installIdHmac: input.device.installIdHmac, name: input.device.name, platform: input.device.platform, model: input.device.model, createdAt: now, lastSeenAt: now, remindersEnabled: true },
+          data: { userId, installIdHmac: input.device.installIdHmac, name: input.device.name, platform: input.device.platform, model: input.device.model, createdAt: now, lastSeenAt: now, remindersEnabled: canRing(input.device.platform) },
         });
         await tx.refreshToken.create({ data: { userId, deviceId: device.id, ...input.refresh } });
 
@@ -540,7 +540,7 @@ export class PrismaPhoneAuthStore implements PhoneAuthStore {
 
   async createDevice(row: { userId: string; installIdHmac: string; name: string; platform: string; model: string | null }, now: Date): Promise<DeviceRow> {
     return runTransaction(this.prisma, async (tx) => {
-      const remindersEnabled = await noPhoneRings(tx, row.userId);
+      const remindersEnabled = canRing(row.platform) && (await noPhoneRings(tx, row.userId));
       return tx.device.create({ data: { ...row, createdAt: now, lastSeenAt: now, remindersEnabled } });
     });
   }
